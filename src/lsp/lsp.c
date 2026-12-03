@@ -274,6 +274,8 @@ static void collect_idents(LspDocument *doc, Node *n) {
     case NODE_LIT_ARRAY:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             collect_idents(doc, n->lit_array.elems.items[i]);
+        if (n->lit_array.repeat_val) collect_idents(doc, n->lit_array.repeat_val);
+        if (n->lit_array.repeat_cnt) collect_idents(doc, n->lit_array.repeat_cnt);
         break;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++) {
@@ -869,6 +871,10 @@ static int find_refs_in_ast(Node *n, const char *name, LspRef *refs, int max_ref
     case NODE_LIT_ARRAY:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             count = find_refs_in_ast(n->lit_array.elems.items[i], name, refs, max_refs, count);
+        if (n->lit_array.repeat_val)
+            count = find_refs_in_ast(n->lit_array.repeat_val, name, refs, max_refs, count);
+        if (n->lit_array.repeat_cnt)
+            count = find_refs_in_ast(n->lit_array.repeat_cnt, name, refs, max_refs, count);
         break;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++) {

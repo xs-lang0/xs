@@ -46,12 +46,11 @@ static Value *native_io_read_line(Interp *i, Value **args, int argc) {
     (void)i;
     if (argc >= 1 && VAL_TAG(args[0]) == XS_STR) printf("%s", args[0]->s);
     fflush(stdout);
-    char buf[1024]; buf[0] = '\0';
-    if (fgets(buf, sizeof(buf), stdin)) {
-        int len = (int)strlen(buf);
-        while (len > 0 && (buf[len-1]=='\n'||buf[len-1]=='\r')) buf[--len]='\0';
-    }
-    return xs_str(buf);
+    char *line = xs_read_line(xs_stdin());
+    if (!line) return value_incref(XS_NULL_VAL);
+    Value *v = xs_str(line);
+    free(line);
+    return v;
 }
 static Value *native_io_get_key_nowait(Interp *ig, Value **args, int argc) {
     (void)ig;
@@ -237,12 +236,11 @@ static Value *native_io_stdin_read(Interp *ig, Value **a, int n) {
 }
 static Value *native_io_stdin_readline(Interp *ig, Value **a, int n) {
     (void)ig;(void)a;(void)n;
-    char buf[4096]; buf[0]='\0';
-    if (fgets(buf,sizeof(buf),stdin)){
-        int len=(int)strlen(buf);
-        while(len>0&&(buf[len-1]=='\n'||buf[len-1]=='\r')) buf[--len]='\0';
-    }
-    return xs_str(buf);
+    char *line = xs_read_line(xs_stdin());
+    if (!line) return value_incref(XS_NULL_VAL);
+    Value *v = xs_str(line);
+    free(line);
+    return v;
 }
 static Value *native_io_stdin_read_n(Interp *ig, Value **a, int n) {
     (void)ig;

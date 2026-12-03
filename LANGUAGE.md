@@ -481,6 +481,9 @@ arr.max()                        -- maximum value
 
 -- repeat syntax
 let zeros = [0; 10]              -- [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+let row = [false; len(grid[0])]  -- the count can be any int expression
+-- the value is evaluated once and every slot holds it, so [[]; 3] is
+-- three references to one array; build nested rows in a loop instead
 
 -- spread
 let combined = [...arr, 6, 7, 8]
@@ -2454,12 +2457,19 @@ let p2 = Point { ...p, y: 30 }
 | `print(args...)` | Print without trailing newline |
 | `eprint(args...)` | Print to stderr without newline |
 | `eprintln(args...)` | Print to stderr with newline |
-| `input(prompt?)` | Read line from stdin |
+| `input(prompt?)` | Read a line from stdin, without its line ending; `null` once input has run out |
 | `clear()` | Clear terminal screen |
 
 ```xs
 println("x = {}", 42)           -- x = 42  (positional {} placeholder)
 println("hi", "there")          -- hi there (space-separated if no {})
+
+-- read stdin until it runs out
+loop {
+    let line = input()
+    if line == null { break }
+    println(line.upper())
+}
 ```
 
 ### Type Checking
@@ -2751,10 +2761,10 @@ let sw = time.stopwatch()
 
 | Function | Description |
 |----------|-------------|
-| `read_line(prompt?)` | Read a line from stdin |
+| `read_line(prompt?)` | Read a line from stdin (`null` at end of input) |
 | `wait_for_key(prompt?)` | Wait for user to press enter |
 | `stdin_read()` | Read all of stdin |
-| `stdin_readline()` | Read one line from stdin |
+| `stdin_readline()` | Read one line from stdin (`null` at end of input) |
 | `stdin_read_n(n)` | Read n bytes from stdin |
 | `stdin_lines()` | Read all stdin lines as array |
 
@@ -3241,10 +3251,14 @@ Filesystem and path operations. Reads return strings (text mode), `read_bytes` r
 | `read(path)` | Read whole file as a string |
 | `read_bytes(path)` | Read whole file as a byte array |
 | `read_lines(path)` | Read file split on `\n` |
-| `read_stream(path)` | Open a streaming reader (`.read(n)`, `.close()`) |
+| `read_stream(path)` | Open a file for streaming reads; returns a handle for the `stream_*` functions |
 | `write(path, str)` | Write string, replacing the file |
 | `write_bytes(path, arr)` | Write a byte array |
-| `write_stream(path)` | Open a streaming writer (`.write(s)`, `.close()`) |
+| `write_stream(path)` | Open (and truncate) a file for streaming writes; returns a handle |
+| `stream_read(h, n)` / `stream_read_bytes(h, n)` | Next `n` bytes as a string / byte array, `null` at end of file |
+| `stream_read_line(h)` / `stream_read_all(h)` | Next line (no newline) / the rest of the file |
+| `stream_write(h, data)` | Write a string or a byte array |
+| `stream_flush(h)` / `stream_close(h)` | Flush / close a stream |
 | `append(path, str)` | Append to a file |
 | `exists(path)` | Whether the path exists |
 | `is_file(path)` / `is_dir(path)` | Type checks |

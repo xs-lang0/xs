@@ -5400,11 +5400,20 @@ Value *interp_eval(Interp *i, Node *n) {
     case NODE_LIT_ARRAY: {
         Value *arr = xs_array_new();
         /* [expr; N] repeat literal */
-        if (n->lit_array.repeat_val && n->lit_array.repeat_cnt > 0) {
+        if (n->lit_array.repeat_val) {
             Value *fill = EVAL(i, n->lit_array.repeat_val);
-            for (int64_t j = 0; j < n->lit_array.repeat_cnt; j++)
+            Value *cnt = i->cf.signal ? value_incref(XS_NULL_VAL) : EVAL(i, n->lit_array.repeat_cnt);
+            if (i->cf.signal) { value_decref(fill); value_decref(cnt); return arr; }
+            if (VAL_TAG(cnt) != XS_INT || VAL_INT(cnt) < 0) {
+                xs_runtime_error(n->lit_array.repeat_cnt->span, "TypeError", NULL,
+                                 "array repeat count must be a non-negative int");
+                value_decref(fill); value_decref(cnt);
+                return arr;
+            }
+            for (int64_t j = 0; j < VAL_INT(cnt); j++)
                 array_push(arr->arr, value_incref(fill));
             value_decref(fill);
+            value_decref(cnt);
             return arr;
         }
         for (int j = 0; j < n->lit_array.elems.len; j++) {
@@ -7606,22 +7615,34 @@ static Value *load_xs_module_file(Interp *i, const char *filepath) {
     fclose(f);
 
     char *filepath_owned = xs_strdup(filepath);
+    /* a module that doesn't parse says why, not just that it failed */
+    DiagContext *dctx = diag_context_new();
+    diag_context_add_source(dctx, filepath_owned, src);
     Lexer lex;
     lexer_init(&lex, src, filepath_owned);
     TokenArray ta = lexer_tokenize(&lex);
     Parser p;
     parser_init(&p, &ta, filepath_owned);
+    p.source = src;
+    p.diag = dctx;
     Node *prog = parser_parse(&p);
     token_array_free(&ta);
-    if (!prog || p.had_error) {
+    if (!prog || p.had_error || diag_context_error_count(dctx) > 0 || lex.n_errors > 0) {
+        diag_render_all(dctx);
+        diag_context_free(dctx);
         free(src);
         free(filepath_owned);
         if (prog) node_free(prog);
         return NULL;
     }
+    diag_context_free(dctx);
 
     Env *saved = i->env;
     i->env = env_new(i->globals);
+    /* a `use` inside the module resolves against the module's own
+       directory, like the VM (which gives each module its own Interp) */
+    const char *saved_filename = i->filename;
+    i->filename = filepath_owned;
     /* Hoist top-level fn decls so wrapping decorators and @export
        aliases run, same as interp_run does for the main program.
        Without this, `pub fn` lands in env but @export("name") never
@@ -7636,6 +7657,7 @@ static Value *load_xs_module_file(Interp *i, const char *filepath) {
     }
     if (i->cf.signal == CF_ERROR || i->cf.signal == CF_PANIC || i->cf.signal == CF_THROW)
         CF_CLEAR(i);
+    i->filename = saved_filename;
 
     int has_exports = 0;
     PubName *pubs = collect_public_names(prog, &has_exports);

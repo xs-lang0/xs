@@ -1207,9 +1207,7 @@ static Node *parse_primary(Parser *p) {
             Node *n = node_new(NODE_LIT_ARRAY, span);
             n->lit_array.elems = nodelist_new();
             n->lit_array.repeat_val = first;
-            n->lit_array.repeat_cnt = (cnt_expr && VAL_TAG(cnt_expr) == NODE_LIT_INT)
-                                       ? cnt_expr->lit_int.ival : 0;
-            if (cnt_expr) node_free(cnt_expr);
+            n->lit_array.repeat_cnt = cnt_expr;
             return n;
         }
         /* [expr for ident in iter (for ident in iter)* (if cond)?] list comprehension */

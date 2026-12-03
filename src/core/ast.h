@@ -279,7 +279,9 @@ struct Node {
 
         struct { int bval; } lit_bool;
         struct { char cval; } lit_char;
-        struct { NodeList elems; Node *repeat_val; int64_t repeat_cnt; } lit_array;
+        /* [repeat_val; repeat_cnt] when repeat_val is set; the count is any
+           expression, evaluated once, like the value */
+        struct { NodeList elems; Node *repeat_val; Node *repeat_cnt; } lit_array;
         struct { NodeList keys; NodeList vals; } lit_map;
         struct { char *name; } ident;
         struct { char op[8]; Node *left; Node *right; } binop;

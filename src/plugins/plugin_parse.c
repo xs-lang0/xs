@@ -84,7 +84,7 @@ static Node *parse_meta_section(Parser *p) {
             val_node = node_new(NODE_LIT_ARRAY, val_tok->span);
             val_node->lit_array.elems = elems;
             val_node->lit_array.repeat_val = NULL;
-            val_node->lit_array.repeat_cnt = 0;
+            val_node->lit_array.repeat_cnt = NULL;
         } else {
             /* fallback: just treat as identifier string */
             val_node = node_new(NODE_LIT_STRING, val_tok->span);

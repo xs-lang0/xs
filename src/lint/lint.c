@@ -413,6 +413,8 @@ static void lint_expr(XSLint *l, Node *n) {
     case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             lint_expr(l, n->lit_array.elems.items[i]);
+        if (n->lit_array.repeat_val) lint_expr(l, n->lit_array.repeat_val);
+        if (n->lit_array.repeat_cnt) lint_expr(l, n->lit_array.repeat_cnt);
         break;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++) {

@@ -320,6 +320,14 @@ static void fmt_expr(SB *s, Node *n, int depth) {
         sb_printf(s, "'%c'", n->lit_char.cval);
         break;
     case NODE_LIT_ARRAY: {
+        if (n->lit_array.repeat_val) {
+            sb_addc(s, '[');
+            fmt_expr(s, n->lit_array.repeat_val, depth);
+            sb_add(s, "; ");
+            fmt_expr(s, n->lit_array.repeat_cnt, depth);
+            sb_addc(s, ']');
+            break;
+        }
         /* check if multi-line is needed based on max_width */
         SB tmp; sb_init(&tmp);
         sb_addc(&tmp, '[');

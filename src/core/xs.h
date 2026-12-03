@@ -303,6 +303,12 @@ struct XSClosure {
     struct XSProto *proto;
     Upvalue       **upvalues;
     int             refcount;
+    /* Global table of the module this closure was defined in. A file
+       pulled in with `use` runs on its own globals; its functions,
+       methods and struct types have to keep resolving against that file,
+       not whoever imported them. NULL means the main program's globals.
+       Kept last so the JIT's hardcoded proto/upvalues offsets stay put. */
+    XSMap          *globals;
 };
 #endif /* XSC_ENABLE_VM */
 

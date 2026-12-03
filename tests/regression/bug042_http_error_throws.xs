@@ -32,6 +32,16 @@ try {
 }
 assert(caught, "unreachable host should throw HttpError")
 
+-- refused connection throws (no dns involved)
+caught = false
+try {
+    http.get("http://127.0.0.1:1/")
+} catch e {
+    caught = true
+    assert_eq(e.kind, "HttpError")
+}
+assert(caught, "refused connection should throw HttpError")
+
 -- the error has a usable message field
 caught = false
 try {

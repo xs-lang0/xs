@@ -195,6 +195,7 @@ void node_free(Node *n) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         nodelist_free(&n->lit_array.elems);
         if (n->lit_array.repeat_val) node_free(n->lit_array.repeat_val);
+        if (n->lit_array.repeat_cnt) node_free(n->lit_array.repeat_cnt);
         break;
     case NODE_LIT_MAP:
         nodelist_free(&n->lit_map.keys);

@@ -539,6 +539,8 @@ static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx) {
         resolve_list(&n->lit_array.elems, st, ctx);
         if (n->lit_array.repeat_val)
             resolve_node(n->lit_array.repeat_val, st, ctx);
+        if (n->lit_array.repeat_cnt)
+            resolve_node(n->lit_array.repeat_cnt, st, ctx);
         break;
 
     case NODE_LIT_MAP:

@@ -1018,6 +1018,13 @@ static int lower_expr(LowerCtx *ctx, Node *node) {
     }
 
     case NODE_LIT_ARRAY: {
+        if (node->lit_array.repeat_val) {
+            /* [value; count] is a call to the VM's __array_repeat */
+            IROperand args[2];
+            args[0] = irop_reg(lower_expr(ctx, node->lit_array.repeat_val));
+            args[1] = irop_reg(lower_expr(ctx, node->lit_array.repeat_cnt));
+            return ir_emit_call(ctx->block, ctx->func, "__array_repeat", args, 2, IRT_ANY);
+        }
         int n = node->lit_array.elems.len;
         IROperand *elems = NULL;
         if (n > 0)

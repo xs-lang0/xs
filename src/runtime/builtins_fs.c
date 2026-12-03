@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <errno.h>
+#include <time.h>
 #if !defined(__MINGW32__) && !defined(__wasi__)
 #  include <unistd.h>
 #  include <fcntl.h>
@@ -115,12 +116,15 @@ static Value *native_fs_stat(Interp *ig, Value **a, int n) {
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     struct stat st;
     if (stat(a[0]->s, &st) != 0) return value_incref(XS_NULL_VAL);
-    XSMap *m = map_new();
+    /* a plain map, so both info.size and info["size"] work */
+    Value *r = xs_map_new();
+    XSMap *m = r->map;
     map_take(m, "size", xs_int((int64_t)st.st_size));
     map_set(m, "is_file", S_ISREG(st.st_mode) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
     map_set(m, "is_dir", S_ISDIR(st.st_mode) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
     map_take(m, "mtime", xs_int((int64_t)st.st_mtime));
-    return xs_module(m);
+    map_take(m, "mode", xs_int((int64_t)(st.st_mode & 07777)));
+    return r;
 }
 
 static Value *native_fs_read_bytes(Interp *ig, Value **a, int n) {
@@ -290,10 +294,28 @@ static Value *native_fs_temp_file(Interp *ig, Value **a, int n) {
     char tmpl[4096];
     snprintf(tmpl, sizeof(tmpl), "%.*s/xs_tmp_XXXXXX",
              (int)(sizeof(tmpl) - 24), t);
+#ifdef __wasi__
+    /* no mkstemp here, and a wasi program only sees the directories it
+       was given, which rarely include /tmp: claim a fresh name with an
+       exclusive create, in TMPDIR if it works, else the current dir */
+    (void)tmpl;
+    static unsigned seq = 0;
+    for (int tries = 0; tries < 200; tries++) {
+        const char *dir = tries < 100 ? t : ".";
+        snprintf(tmpl, sizeof(tmpl), "%.*s/xs_tmp_%08x%04x",
+                 (int)(sizeof(tmpl) - 32), dir,
+                 (unsigned)time(NULL) ^ (unsigned)(uintptr_t)&seq, seq++ & 0xffff);
+        FILE *f = fopen(tmpl, "wx");
+        if (f) { fclose(f); return xs_str(tmpl); }
+        if (errno != EEXIST && tries < 100) tries = 99;   /* dir unusable: try "." */
+    }
+    return xs_str("");
+#else
     int fd = mkstemp(tmpl);
     if (fd < 0) return xs_str("");
     close(fd);
     return xs_str(tmpl);
+#endif
 #endif
 }
 
@@ -314,6 +336,27 @@ static Value *native_fs_reader_read(Interp *ig, Value **a, int n) {
     if (nr == 0) { free(buf); return value_incref(XS_NULL_VAL); }
     buf[nr] = '\0';
     Value *v = xs_str_n(buf, nr); free(buf); return v;
+}
+
+/* r.read_bytes(n) - next n bytes as a byte array, null at end of file */
+static Value *native_fs_reader_read_bytes(Interp *ig, Value **a, int n) {
+    (void)ig;
+    if (n < 1 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE)) return value_incref(XS_NULL_VAL);
+    Value *fdv = map_get(a[0]->map, "_fd");
+    if (!fdv || VAL_TAG(fdv) != XS_INT) return value_incref(XS_NULL_VAL);
+    FILE *f = (FILE*)(uintptr_t)VAL_INT(fdv);
+    if (!f) return value_incref(XS_NULL_VAL);
+    int count = 4096;
+    if (n >= 2 && VAL_TAG(a[1]) == XS_INT) count = (int)VAL_INT(a[1]);
+    if (count <= 0) count = 1;
+    if (count > 16777216) count = 16777216;
+    unsigned char *buf = xs_malloc((size_t)count);
+    size_t nr = fread(buf, 1, (size_t)count, f);
+    if (nr == 0) { free(buf); return value_incref(XS_NULL_VAL); }
+    Value *arr = xs_array_new();
+    for (size_t j = 0; j < nr; j++) array_push(arr->arr, xs_int(buf[j]));
+    free(buf);
+    return arr;
 }
 
 static Value *native_fs_reader_read_line(Interp *ig, Value **a, int n) {
@@ -363,14 +406,18 @@ static Value *native_fs_reader_close(Interp *ig, Value **a, int n) {
     return value_incref(XS_NULL_VAL);
 }
 
+/* the handle goes to the fs.stream_* functions, or to its own entries with
+   the handle passed explicitly (r.read(r, n)); binary mode so windows
+   doesn't translate line endings */
 static Value *native_fs_read_stream(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
-    FILE *f = fopen(a[0]->s, "r");
+    FILE *f = fopen(a[0]->s, "rb");
     if (!f) return value_incref(XS_NULL_VAL);
     XSMap *m = map_new();
     map_take(m, "_fd", xs_int((int64_t)(uintptr_t)f));
     map_take(m, "read", xs_native(native_fs_reader_read));
+    map_take(m, "read_bytes", xs_native(native_fs_reader_read_bytes));
     map_take(m, "read_line", xs_native(native_fs_reader_read_line));
     map_take(m, "read_all", xs_native(native_fs_reader_read_all));
     map_take(m, "close", xs_native(native_fs_reader_close));
@@ -386,6 +433,15 @@ static Value *native_fs_writer_write(Interp *ig, Value **a, int n) {
     FILE *f = (FILE*)(uintptr_t)VAL_INT(fdv);
     if (!f) return value_incref(XS_FALSE_VAL);
     if (VAL_TAG(a[1]) == XS_STR) fputs(a[1]->s, f);
+    else if (VAL_TAG(a[1]) == XS_ARRAY) {
+        /* byte arrays, as read_bytes returns them */
+        XSArray *arr = a[1]->arr;
+        unsigned char *buf = xs_malloc((size_t)arr->len + 1);
+        for (int j = 0; j < arr->len; j++) buf[j] = (unsigned char)(VAL_INT(arr->items[j]) & 255);
+        size_t nw = fwrite(buf, 1, (size_t)arr->len, f);
+        free(buf);
+        if (nw != (size_t)arr->len) return value_incref(XS_FALSE_VAL);
+    }
     return value_incref(XS_TRUE_VAL);
 }
 
@@ -402,7 +458,7 @@ static Value *native_fs_writer_flush(Interp *ig, Value **a, int n) {
 static Value *native_fs_write_stream(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
-    FILE *f = fopen(a[0]->s, "w");
+    FILE *f = fopen(a[0]->s, "wb");
     if (!f) return value_incref(XS_NULL_VAL);
     XSMap *m = map_new();
     map_take(m, "_fd", xs_int((int64_t)(uintptr_t)f));
@@ -701,6 +757,14 @@ Value *make_fs_module(void) {
     map_take(m, "temp_file",    xs_native(native_fs_temp_file));
     map_take(m, "read_stream",  xs_native(native_fs_read_stream));
     map_take(m, "write_stream", xs_native(native_fs_write_stream));
+    /* streams are handles passed to these, like net sockets and db handles */
+    map_take(m, "stream_read",       xs_native(native_fs_reader_read));
+    map_take(m, "stream_read_bytes", xs_native(native_fs_reader_read_bytes));
+    map_take(m, "stream_read_line",  xs_native(native_fs_reader_read_line));
+    map_take(m, "stream_read_all",   xs_native(native_fs_reader_read_all));
+    map_take(m, "stream_write",      xs_native(native_fs_writer_write));
+    map_take(m, "stream_flush",      xs_native(native_fs_writer_flush));
+    map_take(m, "stream_close",      xs_native(native_fs_reader_close));
     map_take(m, "read_lines",   xs_native(native_fs_read_lines));
     map_take(m, "walk",         xs_native(native_fs_walk));
     map_take(m, "glob",         xs_native(native_fs_glob));

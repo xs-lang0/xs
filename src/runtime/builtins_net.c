@@ -42,6 +42,21 @@
 #include <fcntl.h>
 #endif
 
+#if !defined(__MINGW32__) && !defined(__wasi__)
+/* `.invalid` is reserved (RFC 6761) and must never resolve, but a resolver
+   with a search domain will happily try `x.invalid.<search>` and a
+   wildcard dns answers that. Fail those names before asking. */
+static int net_getaddrinfo(const char *host, const char *port,
+                           const struct addrinfo *hints, struct addrinfo **res) {
+    size_t n = strlen(host);
+    while (n > 0 && host[n - 1] == '.') n--;
+    if (n >= 7 && strncasecmp(host + n - 7, "invalid", 7) == 0 &&
+        (n == 7 || host[n - 8] == '.'))
+        return EAI_NONAME;
+    return getaddrinfo(host, port, hints, res);
+}
+#endif
+
 static Value *native_net_tcp_connect(Interp *ig, Value **a, int n) {
     (void)ig;
 #if !defined(__MINGW32__) && !defined(__wasi__)
@@ -55,7 +70,7 @@ static Value *native_net_tcp_connect(Interp *ig, Value **a, int n) {
     hints.ai_socktype = SOCK_STREAM;
     char port_str[16];
     snprintf(port_str, sizeof port_str, "%d", port);
-    if (getaddrinfo(host, port_str, &hints, &res) != 0)
+    if (net_getaddrinfo(host, port_str, &hints, &res) != 0)
         return value_incref(XS_NULL_VAL);
 
     int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
@@ -114,7 +129,7 @@ static Value *native_net_resolve(Interp *ig, Value **a, int n) {
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(a[0]->s, NULL, &hints, &res) != 0)
+    if (net_getaddrinfo(a[0]->s, NULL, &hints, &res) != 0)
         return xs_array_new();
 
     Value *arr = xs_array_new();
@@ -242,7 +257,7 @@ static int http_connect(const char *host, int port) {
     hints.ai_socktype = SOCK_STREAM;
     char port_str[16];
     snprintf(port_str, sizeof port_str, "%d", port);
-    if (getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
+    if (net_getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
 
     int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) { freeaddrinfo(res); return -1; }

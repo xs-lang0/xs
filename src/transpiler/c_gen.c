@@ -184,6 +184,12 @@ static const char *find_unsupported_for_c(Node *n) {
             const char *r = find_unsupported_for_c(n->lit_array.elems.items[i]);
             if (r) return r;
         }
+        if (n->lit_array.repeat_val) {
+            const char *r = find_unsupported_for_c(n->lit_array.repeat_val);
+            if (r) return r;
+            r = find_unsupported_for_c(n->lit_array.repeat_cnt);
+            if (r) return r;
+        }
         return NULL;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.vals.len; i++) {
@@ -763,6 +769,8 @@ static void collect_idents(Node *n, const char **out, int *nout, int max) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             collect_idents(n->lit_array.elems.items[i], out, nout, max);
+        collect_idents(n->lit_array.repeat_val, out, nout, max);
+        collect_idents(n->lit_array.repeat_cnt, out, nout, max);
         break;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.vals.len; i++)
@@ -1252,6 +1260,21 @@ static void emit_expr(SB *s, Node *n, int depth) {
         break;
     case NODE_LIT_ARRAY:
     case NODE_LIT_TUPLE: {
+        if (n->lit_array.repeat_val) {
+            /* [value; count]: both evaluated once, the value shared */
+            int rid = defer_label_counter++;
+            sb_printf(s, "({ xs_val __rv_%d = ", rid);
+            emit_expr(s, n->lit_array.repeat_val, depth);
+            sb_printf(s, "; xs_val __rn_%d = ", rid);
+            emit_expr(s, n->lit_array.repeat_cnt, depth);
+            sb_printf(s, "; if (__rn_%d.tag != 0 || __rn_%d.i < 0) { "
+                         "xs_throw_arith(\"TypeError\", \"array repeat count must be a non-negative int\"); } "
+                         "xs_val __ra_%d = xs_array(0); "
+                         "for (long long __ri = 0; __ri < __rn_%d.i; __ri++) xs_arr_push(__ra_%d, __rv_%d); "
+                         "__ra_%d; })",
+                      rid, rid, rid, rid, rid, rid, rid);
+            break;
+        }
         const char *ctor = (VAL_TAG(n) == NODE_LIT_TUPLE) ? "xs_tuple" : "xs_array";
         sb_printf(s, "%s(%d", ctor, n->lit_array.elems.len);
         for (int i = 0; i < n->lit_array.elems.len; i++) {
@@ -1589,6 +1612,11 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 emit_expr(s, n->call.args.items[an - 1], depth);
                 sb_add(s, "))");
             }
+        } else if (is_callee_name(n->call.callee, "input")) {
+            sb_add(s, "xs_input(");
+            if (n->call.args.len >= 1) emit_expr(s, n->call.args.items[0], depth);
+            else sb_add(s, "XS_NULL");
+            sb_addc(s, ')');
         } else if (is_callee_name(n->call.callee, "print")) {
             int an = n->call.args.len;
             if (an <= 1) {
@@ -1886,7 +1914,8 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 strcmp(on, "random") == 0 || strcmp(on, "os") == 0 ||
                 strcmp(on, "fmt") == 0 || strcmp(on, "fs") == 0 ||
                 strcmp(on, "collections") == 0 ||
-                strcmp(on, "process") == 0 || strcmp(on, "db") == 0)
+                strcmp(on, "process") == 0 || strcmp(on, "db") == 0 ||
+                strcmp(on, "base64") == 0)
                 mod_name = on;
         }
         /* check if receiver is a known struct/class instance whose impl
@@ -1994,6 +2023,15 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 sb_addc(s, ')');
             } else {
                 sb_printf(s, "XS_NULL /* process.%s unsupported on --emit c */", meth);
+            }
+        } else if (mod_name && strcmp(mod_name, "base64") == 0) {
+            if (strcmp(meth, "encode") == 0 || strcmp(meth, "decode") == 0) {
+                sb_add(s, strcmp(meth, "encode") == 0 ? "xs_base64_encode(" : "xs_base64_decode(");
+                if (n->method_call.args.len > 0) emit_expr(s, n->method_call.args.items[0], depth);
+                else sb_add(s, "XS_NULL");
+                sb_addc(s, ')');
+            } else {
+                sb_printf(s, "XS_NULL /* base64.%s unsupported on --emit c */", meth);
             }
         } else if (mod_name && strcmp(mod_name, "db") == 0) {
             const char *fn = NULL;
@@ -5392,6 +5430,8 @@ static void c_rename_main_refs(Node *n) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             c_rename_main_refs(n->lit_array.elems.items[i]);
+        c_rename_main_refs(n->lit_array.repeat_val);
+        c_rename_main_refs(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
@@ -5557,6 +5597,8 @@ static Node *c_lower_node(Node *n) {
         return n;
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         c_lower_nodelist(&n->lit_array.elems);
+        n->lit_array.repeat_val = c_lower_node(n->lit_array.repeat_val);
+        n->lit_array.repeat_cnt = c_lower_node(n->lit_array.repeat_cnt);
         return n;
     case NODE_LIT_MAP:
         c_lower_nodelist(&n->lit_map.keys);
@@ -5782,7 +5824,7 @@ static Node *c_clone_node(Node *src) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         n->lit_array.elems = c_clone_nodelist(src->lit_array.elems);
         n->lit_array.repeat_val = c_clone_node(src->lit_array.repeat_val);
-        n->lit_array.repeat_cnt = src->lit_array.repeat_cnt;
+        n->lit_array.repeat_cnt = c_clone_node(src->lit_array.repeat_cnt);
         break;
     case NODE_LIT_MAP:
         n->lit_map.keys = c_clone_nodelist(src->lit_map.keys);
@@ -6301,6 +6343,8 @@ static void c_lower_yields(Node *n) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             c_lower_yields(n->lit_array.elems.items[i]);
+        c_lower_yields(n->lit_array.repeat_val);
+        c_lower_yields(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
@@ -6354,7 +6398,7 @@ static void c_lower_generator_body(Node *fn) {
     Node *empty_arr = node_new(NODE_LIT_ARRAY, span_zero());
     empty_arr->lit_array.elems = nodelist_new();
     empty_arr->lit_array.repeat_val = NULL;
-    empty_arr->lit_array.repeat_cnt = 0;
+    empty_arr->lit_array.repeat_cnt = NULL;
     Node *init_let = mkc_let("__gen_buf", empty_arr, 0);
 
     if (body->block.expr) {
@@ -6826,6 +6870,8 @@ static void c_rewrite_ns_method_calls(Node *n) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             c_rewrite_ns_method_calls(n->lit_array.elems.items[i]);
+        c_rewrite_ns_method_calls(n->lit_array.repeat_val);
+        c_rewrite_ns_method_calls(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
@@ -6874,6 +6920,12 @@ static void c_lower_use_stmt(Node *u, NodeList *out_stmts) {
     }
 
     if (first) {
+        /* nested `use` paths are relative to the module, not the program */
+        char saved_dir[sizeof g_c_src_dir];
+        memcpy(saved_dir, g_c_src_dir, sizeof saved_dir);
+        const char *msl = strrchr(resolved, '/');
+        if (msl) snprintf(g_c_src_dir, sizeof g_c_src_dir, "%.*s", (int)(msl - resolved), resolved);
+        else g_c_src_dir[0] = '\0';
         for (int i = 0; i < modprog->program.stmts.len; i++) {
             Node *st = modprog->program.stmts.items[i];
             if (!st) continue;
@@ -6884,6 +6936,7 @@ static void c_lower_use_stmt(Node *u, NodeList *out_stmts) {
             }
             nodelist_push(out_stmts, st);
         }
+        memcpy(g_c_src_dir, saved_dir, sizeof saved_dir);
         /* mark spliced */
         for (int i = 0; i < g_n_c_use_mods; i++) {
             if (g_c_use_mods[i].prog == modprog) {
@@ -7770,12 +7823,18 @@ char *transpile_c(Node *program, const char *filename) {
         "        default: return \"null\";\n"
         "    }\n"
         "}\n\n"
+        "/* sized to fit: interpolated strings can be any length */\n"
         "static xs_val xs_sprintf(const char *fmt, ...) {\n"
-        "    char buf[4096];\n"
-        "    va_list ap; va_start(ap, fmt);\n"
-        "    vsnprintf(buf, sizeof buf, fmt, ap);\n"
+        "    va_list ap, ap2;\n"
+        "    va_start(ap, fmt);\n"
+        "    va_copy(ap2, ap);\n"
+        "    int n = vsnprintf(NULL, 0, fmt, ap);\n"
         "    va_end(ap);\n"
-        "    return XS_STR(strdup(buf));\n"
+        "    if (n < 0) n = 0;\n"
+        "    char *buf = malloc((size_t)n + 1);\n"
+        "    vsnprintf(buf, (size_t)n + 1, fmt, ap2);\n"
+        "    va_end(ap2);\n"
+        "    return XS_STR(buf);\n"
         "}\n\n"
         "static xs_val xs_println(xs_val v) {\n"
         "    if (v.tag == 4) printf(\"null\\n\");\n"
@@ -7786,6 +7845,23 @@ char *transpile_c(Node *program, const char *filename) {
         "    if (v.tag == 4) printf(\"null\");\n"
         "    else printf(\"%s\", xs_to_str(v));\n"
         "    return (xs_val){.tag=4};\n"
+        "}\n\n"
+        "/* input(): a line from stdin without its newline, null at end of input */\n"
+        "static xs_val xs_input(xs_val prompt) {\n"
+        "    if (prompt.tag != 4) { printf(\"%s\", xs_to_str(prompt)); fflush(stdout); }\n"
+        "    size_t cap = 128, n = 0;\n"
+        "    char *b = malloc(cap);\n"
+        "    int c, got = 0;\n"
+        "    while ((c = getchar()) != EOF) {\n"
+        "        got = 1;\n"
+        "        if (c == '\\n') break;\n"
+        "        if (n + 1 >= cap) { cap *= 2; b = realloc(b, cap); }\n"
+        "        b[n++] = (char)c;\n"
+        "    }\n"
+        "    if (!got) { free(b); return XS_NULL; }\n"
+        "    if (n > 0 && b[n - 1] == '\\r') n--;\n"
+        "    b[n] = 0;\n"
+        "    return XS_STR(b);\n"
         "}\n\n"
         "/* exception handling runtime */\n"
         "#define XS_MAX_HANDLERS 64\n"
@@ -9448,6 +9524,46 @@ char *transpile_c(Node *program, const char *filename) {
             "static xs_val xs_process_popen(xs_val cmd) {\n"
             "    xs_val r = xs_process_run(cmd);\n"
             "    return xs_index(r, XS_STR(\"stdout\"));\n"
+            "}\n"
+        );
+    }
+
+    /* base64: same contract as the native module. Strings encode their
+     * bytes, byte arrays their values; decode returns a string. */
+    if (program_imports_module(program, "base64")) {
+        sb_add(&s,
+            "static const char __xs_b64[] = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\n"
+            "static xs_val xs_base64_encode(xs_val v) {\n"
+            "    const unsigned char *src; unsigned char *tmp = NULL; size_t n;\n"
+            "    if (v.tag == 2 && v.s) { src = (const unsigned char*)v.s; n = strlen(v.s); }\n"
+            "    else if (v.tag == 5 && v.p) {\n"
+            "        xs_arr *a = (xs_arr*)v.p;\n"
+            "        tmp = (unsigned char*)malloc((size_t)a->len + 1);\n"
+            "        for (int i = 0; i < a->len; i++) tmp[i] = (unsigned char)(a->items[i].tag == 0 ? (a->items[i].i & 255) : 0);\n"
+            "        src = tmp; n = (size_t)a->len;\n"
+            "    } else return XS_NULL;\n"
+            "    char *r = (char*)malloc(((n + 2) / 3) * 4 + 1); size_t ri = 0;\n"
+            "    for (size_t j = 0; j < n; j += 3) {\n"
+            "        unsigned v3 = (unsigned)src[j] << 16 | (j + 1 < n ? (unsigned)src[j + 1] : 0) << 8 | (j + 2 < n ? (unsigned)src[j + 2] : 0);\n"
+            "        r[ri++] = __xs_b64[(v3 >> 18) & 63]; r[ri++] = __xs_b64[(v3 >> 12) & 63];\n"
+            "        r[ri++] = j + 1 < n ? __xs_b64[(v3 >> 6) & 63] : '=';\n"
+            "        r[ri++] = j + 2 < n ? __xs_b64[v3 & 63] : '=';\n"
+            "    }\n"
+            "    r[ri] = 0; free(tmp);\n"
+            "    return XS_STR(r);\n"
+            "}\n"
+            "static xs_val xs_base64_decode(xs_val v) {\n"
+            "    if (v.tag != 2 || !v.s) return XS_NULL;\n"
+            "    size_t n = strlen(v.s), ri = 0; char *r = (char*)malloc(n + 1);\n"
+            "    unsigned acc = 0; int bits = 0;\n"
+            "    for (size_t j = 0; j < n; j++) {\n"
+            "        const char *k = strchr(__xs_b64, v.s[j]);\n"
+            "        if (!k || !v.s[j]) continue;\n"
+            "        acc = (acc << 6) | (unsigned)(k - __xs_b64); bits += 6;\n"
+            "        if (bits >= 8) { bits -= 8; r[ri++] = (char)((acc >> bits) & 255); }\n"
+            "    }\n"
+            "    r[ri] = 0;\n"
+            "    return XS_STR(r);\n"
             "}\n"
         );
     }

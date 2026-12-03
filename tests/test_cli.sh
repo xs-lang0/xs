@@ -134,6 +134,24 @@ check_output "explain T0001" "mismatched types" ./xs explain T0001
 echo 'let x =' > /tmp/xs_cli_parse_err.xs
 check_fail "parse error exits nonzero" ./xs /tmp/xs_cli_parse_err.xs
 
+# input(): whole lines (CRLF too, longer than any buffer), null at end of input
+cat > /tmp/xs_cli_input.xs <<'EOF'
+var n = 0
+var longest = 0
+loop {
+    let line = input()
+    if line == null { break }
+    n = n + 1
+    if len(line) > longest { longest = len(line) }
+}
+println("{n} {longest}")
+EOF
+long_line=$(head -c 6000 /dev/zero | tr '\0' 'x')
+for b in --interp --vm --jit; do
+    got=$(printf 'a\r\n\n%s\nlast' "$long_line" | ./xs $b /tmp/xs_cli_input.xs 2>&1 | tr -d '\r')
+    if [ "$got" = "4 6000" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "  FAIL  input() to end of input ($b): got '$got'"; fi
+done
+
 # runtime errors caught
 echo 'assert(false, "boom")' > /tmp/xs_cli_rt_err.xs
 check_fail "runtime error exits nonzero" ./xs /tmp/xs_cli_rt_err.xs

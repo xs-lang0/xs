@@ -1622,6 +1622,14 @@ static RType cgen_infer_expr(CGen *cg, Node *expr) {
     /* Collections */
     case NODE_LIT_ARRAY: {
         int n = expr->lit_array.elems.len;
+        if (expr->lit_array.repeat_val) {
+            cgen_infer_expr(cg, expr->lit_array.repeat_cnt);
+            TVar *rep_tv = cgen_fresh();
+            cgen_emit(cg, rt_var(rep_tv), cgen_infer_expr(cg, expr->lit_array.repeat_val),
+                      expr->span, "array element");
+            result = rt_type(ty_array(rt_to_xstype(rt_var(rep_tv))));
+            break;
+        }
         if (n == 0) {
             result = rt_type(ty_array(ty_unknown()));
             break;
@@ -2407,6 +2415,11 @@ XsType *infer_expr(InferCtx *ctx, Node *expr) {
     case NODE_LIT_CHAR:   return ty_char();
 
     case NODE_LIT_ARRAY: {
+        if (expr->lit_array.repeat_val) {
+            infer_expr(ctx, expr->lit_array.repeat_cnt);
+            XsType *elem_type = infer_expr(ctx, expr->lit_array.repeat_val);
+            return ty_array(elem_type ? elem_type : ty_unknown());
+        }
         if (expr->lit_array.elems.len > 0 && expr->lit_array.elems.items[0]) {
             XsType *elem_type = infer_expr(ctx, expr->lit_array.elems.items[0]);
             if (elem_type) return ty_array(elem_type);

@@ -1004,6 +1004,10 @@ CkType *ck_check_expr(CkContext *ctx, Node *expr) {
     case NODE_LIT_REGEX:  return ck_struct("Regex", NULL, NULL, 0);
 
     case NODE_LIT_ARRAY: {
+        if (expr->lit_array.repeat_val) {
+            ck_check_expr(ctx, expr->lit_array.repeat_cnt);
+            return ck_array(ck_check_expr(ctx, expr->lit_array.repeat_val));
+        }
         if (expr->lit_array.elems.len > 0) {
             CkType *elem = ck_check_expr(ctx, expr->lit_array.elems.items[0]);
             for (int i = 1; i < expr->lit_array.elems.len; i++)

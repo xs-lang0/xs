@@ -152,6 +152,10 @@ XsType *tc_synth(Node *n, SymTab *st, SemaCtx *ctx) {
         case NODE_LIT_CHAR:   return ty_char();
         case NODE_LIT_NULL:   return ty_unit();
         case NODE_LIT_ARRAY: {
+            if (n->lit_array.repeat_val) {
+                tc_synth(n->lit_array.repeat_cnt, st, ctx);
+                return ty_array(tc_synth(n->lit_array.repeat_val, st, ctx));
+            }
             if (n->lit_array.elems.len > 0 && n->lit_array.elems.items[0])
                 return ty_array(tc_synth(n->lit_array.elems.items[0], st, ctx));
             return ty_array(ty_unknown());

@@ -13,6 +13,17 @@ let p = P { x: 3, y: 4 }
 assert_eq(p.x, 3)
 assert_eq(p.y, 4)
 
+-- A struct handed back by a library function keeps its methods, even
+-- though it was constructed inside the library's own scope.
+let v = util.make_vec(3, 4)
+assert_eq(v.sum(), 7)
+let w = util.make_vec(10, 20)
+assert_eq(w.sum(), 30)
+
+-- A method reaching a module that lives in the library file resolves it
+-- against the file it was written in, not the importer.
+assert_eq(v.tag(), "origin")
+
 -- `export { local as public }` rebinds the public name.
 assert_eq(util.rgbToHex(1, 2, 3), 6)
 -- Local name is no longer visible under the original spelling.

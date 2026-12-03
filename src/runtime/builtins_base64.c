@@ -12,9 +12,20 @@
 static const char b64_table[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static Value *native_b64_encode(Interp *i, Value **a, int n) {
     (void)i;
-    if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
-    const unsigned char *s=(const unsigned char*)a[0]->s;
-    int slen=(int)strlen(a[0]->s);
+    if (n<1) return value_incref(XS_NULL_VAL);
+    const unsigned char *s;
+    unsigned char *bytes=NULL;
+    int slen;
+    if (VAL_TAG(a[0])==XS_STR) {
+        s=(const unsigned char*)a[0]->s;
+        slen=(int)strlen(a[0]->s);
+    } else if (VAL_TAG(a[0])==XS_ARRAY) {
+        /* byte arrays, as fs.read_bytes returns them */
+        XSArray *arr=a[0]->arr;
+        bytes=xs_malloc(arr->len+1);
+        for(int j=0;j<arr->len;j++) bytes[j]=(unsigned char)(VAL_INT(arr->items[j])&255);
+        s=bytes; slen=arr->len;
+    } else return value_incref(XS_NULL_VAL);
     int rlen=((slen+2)/3)*4; char *r=xs_malloc(rlen+1); int ri=0;
     for(int j=0;j<slen;j+=3){
         unsigned int v=(unsigned)s[j]<<16|(j+1<slen?(unsigned)s[j+1]:0)<<8|(j+2<slen?(unsigned)s[j+2]:0);
@@ -22,6 +33,7 @@ static Value *native_b64_encode(Interp *i, Value **a, int n) {
         r[ri++]=(j+1<slen)?b64_table[(v>>6)&63]:'=';
         r[ri++]=(j+2<slen)?b64_table[v&63]:'=';
     }
+    free(bytes);
     r[ri]='\0'; Value *v2=xs_str(r); free(r); return v2;
 }
 static Value *native_b64_decode(Interp *i, Value **a, int n) {

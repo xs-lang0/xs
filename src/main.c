@@ -262,6 +262,7 @@ static void cov_register_node(XSCoverage *cov, Node *n) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         cov_register_nodelist(cov, &n->lit_array.elems);
         cov_register_node(cov, n->lit_array.repeat_val);
+        cov_register_node(cov, n->lit_array.repeat_cnt);
         break;
     case NODE_LIT_MAP:
         cov_register_nodelist(cov, &n->lit_map.keys);
@@ -746,7 +747,14 @@ static void ast_dump(Node *n, int depth) {
         case NODE_LIT_STRING: fprintf(stdout, "STRING \"%s\"\n", n->lit_string.sval ? n->lit_string.sval : ""); break;
         case NODE_LIT_BOOL: fprintf(stdout, "BOOL %s\n", n->lit_bool.bval ? "true" : "false"); break;
         case NODE_LIT_NULL: fprintf(stdout, "NULL\n"); break;
-        case NODE_LIT_ARRAY: fprintf(stdout, "ARRAY len=%d\n", n->lit_array.elems.len); for (int i = 0; i < n->lit_array.elems.len; i++) ast_dump(n->lit_array.elems.items[i], depth+1); break;
+        case NODE_LIT_ARRAY:
+            if (n->lit_array.repeat_val) {
+                fprintf(stdout, "ARRAY repeat\n");
+                ast_dump(n->lit_array.repeat_val, depth+1);
+                ast_dump(n->lit_array.repeat_cnt, depth+1);
+                break;
+            }
+            fprintf(stdout, "ARRAY len=%d\n", n->lit_array.elems.len); for (int i = 0; i < n->lit_array.elems.len; i++) ast_dump(n->lit_array.elems.items[i], depth+1); break;
         case NODE_LIT_TUPLE: fprintf(stdout, "TUPLE len=%d\n", n->lit_array.elems.len); for (int i = 0; i < n->lit_array.elems.len; i++) ast_dump(n->lit_array.elems.items[i], depth+1); break;
         case NODE_LIT_MAP: fprintf(stdout, "MAP\n"); break;
         case NODE_ASSIGN: fprintf(stdout, "ASSIGN op=%s\n", n->assign.op); ast_dump(n->assign.target, depth+1); ast_dump(n->assign.value, depth+1); break;

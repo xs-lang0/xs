@@ -32,9 +32,10 @@ one_diff() {
     local xsfile="$tmp/prog.xs"
     printf '%s\n' "$src" > "$xsfile"
 
+    # windows binaries write CRLF; node and gcc output here don't
     local interp_out vm_out c_out js_out
-    interp_out=$(./xs "$xsfile" 2>&1)
-    vm_out=$(./xs --vm "$xsfile" 2>&1)
+    interp_out=$(./xs "$xsfile" 2>&1 | tr -d '\r')
+    vm_out=$(./xs --vm "$xsfile" 2>&1 | tr -d '\r')
 
     if [ "$interp_out" != "$vm_out" ]; then
         fail=$((fail + 1))
@@ -47,7 +48,7 @@ one_diff() {
     # C backend at -O0: transpile, compile, run
     if ./xs --emit c "$xsfile" > "$tmp/prog.c" 2>/dev/null \
         && gcc -o "$tmp/prog_c" "$tmp/prog.c" -lm 2>/dev/null; then
-        c_out=$("$tmp/prog_c" 2>&1)
+        c_out=$("$tmp/prog_c" 2>&1 | tr -d '\r')
         if [ "$interp_out" != "$c_out" ]; then
             fail=$((fail + 1))
             echo "  FAIL  $desc (interp vs c -O0)"
@@ -60,7 +61,7 @@ one_diff() {
         # `--emit c` output with whatever flags they like.
         if gcc -O2 -o "$tmp/prog_co" "$tmp/prog.c" -lm 2>/dev/null; then
             local co_out
-            co_out=$("$tmp/prog_co" 2>&1)
+            co_out=$("$tmp/prog_co" 2>&1 | tr -d '\r')
             if [ "$interp_out" != "$co_out" ]; then
                 fail=$((fail + 1))
                 echo "  FAIL  $desc (interp vs c -O2)"
@@ -74,7 +75,7 @@ one_diff() {
     # JS backend: transpile and run if node is present
     if [ "$have_node" = "1" ]; then
         if ./xs --emit js "$xsfile" > "$tmp/prog.js" 2>/dev/null; then
-            js_out=$(node "$tmp/prog.js" 2>&1)
+            js_out=$(node "$tmp/prog.js" 2>&1 | tr -d '\r')
             if [ "$interp_out" != "$js_out" ]; then
                 fail=$((fail + 1))
                 echo "  FAIL  $desc (interp vs js)"
@@ -89,7 +90,7 @@ one_diff() {
     if [ "$have_wasmtime" = "1" ]; then
         if ./xs --emit wasm "$xsfile" > "$tmp/prog.wasm" 2>/dev/null; then
             local wa_out
-            wa_out=$(wasmtime "$tmp/prog.wasm" 2>&1)
+            wa_out=$(wasmtime "$tmp/prog.wasm" 2>&1 | tr -d '\r')
             if [ "$interp_out" != "$wa_out" ]; then
                 fail=$((fail + 1))
                 echo "  FAIL  $desc (interp vs wasm)"

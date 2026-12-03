@@ -2,10 +2,17 @@
 #define BUILTINS_H
 
 #include "core/value.h"
+#include <stdio.h>
 
 struct Interp;
 
 void stdlib_register(struct Interp *i);
+
+/* One line from f, without its \n or \r\n, however long; NULL at end of
+   input. The caller frees it. input(), io.read_line and friends use it. */
+char *xs_read_line(FILE *f);
+/* stdin, or the file --stdin pointed it at */
+FILE *xs_stdin(void);
 
 /* Lazy stdlib lookup. Returns a fresh module Value (caller owns the
    ref), or NULL if the name isn't a stdlib module. Called by

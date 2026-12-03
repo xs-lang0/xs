@@ -1251,18 +1251,37 @@ Value *builtin_format(Interp *i, Value **args, int argc) {
 /* global stdin override for WASM playground */
 FILE *g_xs_stdin_override = NULL;
 
+FILE *xs_stdin(void) {
+    return g_xs_stdin_override ? g_xs_stdin_override : stdin;
+}
+
+char *xs_read_line(FILE *f) {
+    size_t cap = 128, n = 0;
+    char *b = xs_malloc(cap);
+    int c, got = 0;
+    while ((c = fgetc(f)) != EOF) {
+        got = 1;
+        if (c == '\n') break;
+        if (n + 1 >= cap) { cap *= 2; b = xs_realloc(b, cap); }
+        b[n++] = (char)c;
+    }
+    if (!got) { free(b); return NULL; }
+    if (n > 0 && b[n - 1] == '\r') n--;
+    b[n] = '\0';
+    return b;
+}
+
+/* input(prompt?): a line from stdin, null at end of input */
 static Value *builtin_input(Interp *i, Value **args, int argc) {
     (void)i;
-    FILE *in = g_xs_stdin_override ? g_xs_stdin_override : stdin;
     if (argc>0) {
         char *s=value_str(args[0]); printf("%s",s); free(s); fflush(stdout);
     }
-    char buf[4096]; buf[0]='\0';
-    if (fgets(buf,sizeof(buf),in)) {
-        int n=(int)strlen(buf);
-        if (n>0&&buf[n-1]=='\n') buf[n-1]='\0';
-    }
-    return xs_str(buf);
+    char *line = xs_read_line(xs_stdin());
+    if (!line) return value_incref(XS_NULL_VAL);
+    Value *v = xs_str(line);
+    free(line);
+    return v;
 }
 
 static Value *builtin_exit(Interp *i, Value **args, int argc) {

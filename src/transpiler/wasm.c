@@ -299,7 +299,8 @@ static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
    module the way they do on the other backends. */
 #define IMPORT_FD_WRITE  0
 #define IMPORT_PROC_EXIT 1
-#define NUM_IMPORTS      2
+#define IMPORT_FD_READ   2
+#define NUM_IMPORTS      3
 
 /* Runtime function indices (base = NUM_IMPORTS) */
 #define RT_ALLOC         (NUM_IMPORTS + 0)
@@ -390,8 +391,9 @@ static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
 #define RT_DUR_NEW       (NUM_IMPORTS + 85)
 #define RT_DUR_NS        (NUM_IMPORTS + 86)
 #define RT_DUR_TO_STR    (NUM_IMPORTS + 87)
+#define RT_INPUT         (NUM_IMPORTS + 88)
 
-#define NUM_RT_FUNCS     88
+#define NUM_RT_FUNCS     89
 #define USER_FUNC_BASE   (NUM_IMPORTS + NUM_RT_FUNCS)
 
 /* ========================================================================
@@ -952,6 +954,8 @@ static void wasm_bind_collect_idents(Node *n, WasmBindEntry *e) {
     case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             wasm_bind_collect_idents(n->lit_array.elems.items[i], e);
+        wasm_bind_collect_idents(n->lit_array.repeat_val, e);
+        wasm_bind_collect_idents(n->lit_array.repeat_cnt, e);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
@@ -2421,8 +2425,10 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 break;
             }
             if (strcmp(name, "input") == 0) {
-                /* No stdin in WASI minimal - return empty string */
-                emit_str_val(code, strtab_add(ctx->strtab, ""), 0);
+                /* a line from stdin, null at end of input */
+                if (nargs >= 1) compile_expr(node->call.args.items[0], code, locals, ctx);
+                else emit_i32(code, 0);
+                emit_call(code, RT_INPUT);
                 break;
             }
             if (strcmp(name, "__pure?") == 0) {
@@ -10205,6 +10211,166 @@ static void emit_rt_val_to_str(WasmBuf *body) {
     buf_byte(body, OP_END); /* null ptr */
 }
 
+static void emit_store32(WasmBuf *body) {
+    buf_byte(body, OP_I32_STORE);
+    buf_leb128_u(body, 2);
+    buf_leb128_u(body, 0);
+}
+
+/* $input(prompt) -> a line from stdin without its newline, or null at
+   end of input. prompt is 0 when input() was called without one. Reads
+   one byte per fd_read, into a buffer that doubles as it fills. */
+static void emit_rt_input(WasmBuf *body) {
+    int scratch = 1, bp = 2, len = 3, cap = 4, got = 5, b = 6, nb = 7, i = 8;
+
+    emit_local_get(body, 0);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_call(body, RT_PRINT_VAL);
+    buf_byte(body, OP_END);
+
+    /* scratch: iov {ptr, len} at 0, nread at 8, the byte itself at 12 */
+    emit_i32(body, 16);
+    emit_call(body, RT_ALLOC);
+    emit_local_set(body, scratch);
+    emit_local_get(body, scratch);
+    emit_local_get(body, scratch);
+    emit_i32(body, 12);
+    buf_byte(body, OP_I32_ADD);
+    emit_store32(body);
+    emit_local_get(body, scratch);
+    emit_i32(body, 4);
+    buf_byte(body, OP_I32_ADD);
+    emit_i32(body, 1);
+    emit_store32(body);
+
+    emit_i32(body, 64);
+    emit_local_set(body, cap);
+    emit_local_get(body, cap);
+    emit_call(body, RT_ALLOC);
+    emit_local_set(body, bp);
+    emit_i32(body, 0);
+    emit_local_set(body, len);
+    emit_i32(body, 0);
+    emit_local_set(body, got);
+
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP);  buf_byte(body, WASM_TYPE_VOID);
+    /* fd_read(0, iov, 1, &nread); an error counts as end of input */
+    emit_i32(body, 0);
+    emit_local_get(body, scratch);
+    emit_i32(body, 1);
+    emit_local_get(body, scratch);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    emit_call(body, IMPORT_FD_READ);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_local_get(body, scratch);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD);
+    buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    buf_byte(body, OP_I32_EQZ);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_i32(body, 1);
+    emit_local_set(body, got);
+    emit_local_get(body, scratch);
+    emit_i32(body, 12);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD8_U);
+    buf_leb128_u(body, 0); buf_leb128_u(body, 0);
+    emit_local_tee(body, b);
+    emit_i32(body, 10);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+
+    /* full: copy into a buffer twice the size */
+    emit_local_get(body, len);
+    emit_local_get(body, cap);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, cap);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_SHL);
+    emit_local_tee(body, cap);
+    emit_call(body, RT_ALLOC);
+    emit_local_set(body, nb);
+    emit_i32(body, 0);
+    emit_local_set(body, i);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP);  buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, i);
+    emit_local_get(body, len);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_local_get(body, nb);
+    emit_local_get(body, i);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, bp);
+    emit_local_get(body, i);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD8_U);
+    buf_leb128_u(body, 0); buf_leb128_u(body, 0);
+    buf_byte(body, OP_I32_STORE8);
+    buf_leb128_u(body, 0); buf_leb128_u(body, 0);
+    emit_local_get(body, i);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, i);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    emit_local_get(body, nb);
+    emit_local_set(body, bp);
+    buf_byte(body, OP_END);
+
+    emit_local_get(body, bp);
+    emit_local_get(body, len);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, b);
+    buf_byte(body, OP_I32_STORE8);
+    buf_leb128_u(body, 0); buf_leb128_u(body, 0);
+    emit_local_get(body, len);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, len);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+
+    /* nothing at all came in: end of input */
+    emit_local_get(body, got);
+    buf_byte(body, OP_I32_EQZ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_null(body);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+
+    /* a line ending in \r\n loses the \r too */
+    emit_local_get(body, len);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, bp);
+    emit_local_get(body, len);
+    buf_byte(body, OP_I32_ADD);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_SUB);
+    buf_byte(body, OP_I32_LOAD8_U);
+    buf_leb128_u(body, 0); buf_leb128_u(body, 0);
+    emit_i32(body, 13);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, len);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_SUB);
+    emit_local_set(body, len);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+
+    emit_local_get(body, bp);
+    emit_local_get(body, len);
+    emit_call(body, RT_STR_NEW);
+}
+
 /* $print_newline() -> void */
 static void emit_rt_print_newline(WasmBuf *body) {
     /* Write a newline byte via fd_write */
@@ -13643,6 +13809,8 @@ static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < node->lit_array.elems.len; i++)
             collect_free_vars(node->lit_array.elems.items[i], params, funcs, out, n, max);
+        collect_free_vars(node->lit_array.repeat_val, params, funcs, out, n, max);
+        collect_free_vars(node->lit_array.repeat_cnt, params, funcs, out, n, max);
         break;
     case NODE_LIT_MAP:
         for (int i = 0; i < node->lit_map.keys.len; i++) {
@@ -13864,6 +14032,8 @@ static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, in
     case NODE_LIT_ARRAY:
     case NODE_LIT_TUPLE:
         count = collect_nested_list(&node->lit_array.elems, out, max, funcs, count);
+        count = collect_nested(node->lit_array.repeat_val, out, max, funcs, count);
+        count = collect_nested(node->lit_array.repeat_cnt, out, max, funcs, count);
         break;
     case NODE_LIT_MAP:
         count = collect_nested_list(&node->lit_map.keys, out, max, funcs, count);
@@ -14193,6 +14363,7 @@ typedef struct {
 
 static WasmUseMod g_wasm_use_mods[MAX_WASM_USE_MODS];
 static int g_n_wasm_use_mods = 0;
+static int g_wasm_repeat_used = 0;   /* some [value; count] needs __xs_array_repeat */
 
 static int  g_wasm_unique_ctr = 0;
 
@@ -14501,6 +14672,8 @@ static void wasm_rename_ident_refs(Node *n, const char *from, const char *to) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             wasm_rename_ident_refs(n->lit_array.elems.items[i], from, to);
+        wasm_rename_ident_refs(n->lit_array.repeat_val, from, to);
+        wasm_rename_ident_refs(n->lit_array.repeat_cnt, from, to);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
@@ -14634,14 +14807,30 @@ static void lower_use_stmt(Node *use, Node **extra, int *n_extra) {
             }
         }
 
-        /* Splice the renamed top-level statements (skip exports). */
+        /* Splice the renamed top-level statements (skip exports). A
+           `use` inside the module is lowered in place, resolved against
+           the module's own directory. */
         if (prog && VAL_TAG(prog) == NODE_PROGRAM) {
-            for (int i = 0; i < prog->program.stmts.len; i++) {
+            for (int i = 0; i < prog->program.stmts.len && *n_extra < 511; i++) {
                 Node *st = prog->program.stmts.items[i];
                 if (!st) continue;
                 if (VAL_TAG(st) == NODE_EXPORT) continue;
+                if (VAL_TAG(st) == NODE_USE && !st->use_.is_plugin && st->use_.path) {
+                    char saved_dir[sizeof g_wasm_src_dir];
+                    memcpy(saved_dir, g_wasm_src_dir, sizeof saved_dir);
+                    const char *msl = strrchr(resolved, '/');
+                    if (msl) snprintf(g_wasm_src_dir, sizeof g_wasm_src_dir, "%.*s",
+                                      (int)(msl - resolved), resolved);
+                    else g_wasm_src_dir[0] = '\0';
+                    Node *sub[512];
+                    int n_sub = 0;
+                    lower_use_stmt(st, sub, &n_sub);
+                    memcpy(g_wasm_src_dir, saved_dir, sizeof saved_dir);
+                    for (int j = 0; j < n_sub && *n_extra < 511; j++)
+                        extra[(*n_extra)++] = sub[j];
+                    continue;
+                }
                 extra[(*n_extra)++] = st;
-                if (*n_extra >= 511) break;
             }
         }
 
@@ -15195,6 +15384,30 @@ static Node *wasm_build_json_helpers(void) {
    CREATE TABLE / INSERT INTO, query handles SELECT * with an optional
    `WHERE col = value` clause. Implemented in xs source so the parser
    is robust and the wasm side stays one map of three lambdas. */
+static Node *wasm_build_repeat_helper(void) {
+    static const char *src =
+        "fn __xs_array_repeat(v, n) {\n"
+        "    if type(n) != \"int\" or n < 0 {\n"
+        "        throw #{\"kind\": \"TypeError\", \"message\": \"array repeat count must be a non-negative int\"}\n"
+        "    }\n"
+        "    var out = []\n"
+        "    var i = 0\n"
+        "    while i < n { out.push(v); i = i + 1 }\n"
+        "    return out\n"
+        "}\n";
+    Lexer lex; lexer_init(&lex, src, "<wasm-repeat-helper>");
+    TokenArray ta = lexer_tokenize(&lex);
+    Parser p; parser_init(&p, &ta, "<wasm-repeat-helper>");
+    Node *prog = parser_parse(&p);
+    token_array_free(&ta);
+    comment_list_free(&lex.comments);
+    if (!prog || p.had_error) {
+        if (prog) node_free(prog);
+        return NULL;
+    }
+    return prog;
+}
+
 static Node *wasm_build_db_helpers(void) {
     static const char *db_src =
         "fn __xs_db_strip_quotes(s) {\n"
@@ -15458,6 +15671,8 @@ static void wasm_rename_main_refs(Node *n) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             wasm_rename_main_refs(n->lit_array.elems.items[i]);
+        wasm_rename_main_refs(n->lit_array.repeat_val);
+        wasm_rename_main_refs(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
@@ -15618,6 +15833,14 @@ static Node *lower_node(Node *n) {
         return n;
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         lower_nodelist(&n->lit_array.elems);
+        if (n->lit_array.repeat_val) {
+            /* [value; count] -> __xs_array_repeat(value, count) */
+            Node *args[2] = { lower_node(n->lit_array.repeat_val), lower_node(n->lit_array.repeat_cnt) };
+            n->lit_array.repeat_val = NULL;
+            n->lit_array.repeat_cnt = NULL;
+            g_wasm_repeat_used = 1;
+            return mk_call_named("__xs_array_repeat", args, 2);
+        }
         return n;
     case NODE_LIT_MAP:
         lower_nodelist(&n->lit_map.keys);
@@ -15792,6 +16015,8 @@ static void wasm_rewrite_ns_method_calls(Node *n) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             wasm_rewrite_ns_method_calls(n->lit_array.elems.items[i]);
+        wasm_rewrite_ns_method_calls(n->lit_array.repeat_val);
+        wasm_rewrite_ns_method_calls(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
@@ -15947,6 +16172,8 @@ static void wasm_lower_resumes(Node *n) {
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
             wasm_lower_resumes(n->lit_array.elems.items[i]);
+        wasm_lower_resumes(n->lit_array.repeat_val);
+        wasm_lower_resumes(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
@@ -16615,7 +16842,7 @@ static void wasm_lower_generator_body(Node *fn) {
     Node *empty_arr = node_new(NODE_LIT_ARRAY, span_zero());
     empty_arr->lit_array.elems = nodelist_new();
     empty_arr->lit_array.repeat_val = NULL;
-    empty_arr->lit_array.repeat_cnt = 0;
+    empty_arr->lit_array.repeat_cnt = NULL;
     Node *init_let = mk_let("__gen_buf", empty_arr, 0);
 
     /* If the body had a trailing expr, demote it to an expr_stmt. */
@@ -18155,6 +18382,7 @@ static void wasm_lower_program(Node *program, const char *src_filename) {
     g_wasm_unique_ctr = 0;
     g_wasm_json_helpers_added = 0;
     g_wasm_db_helpers_added = 0;
+    g_wasm_repeat_used = 0;
     for (int i = 0; i < g_n_wasm_ns_names; i++) free(g_wasm_ns_names[i]);
     g_n_wasm_ns_names = 0;
     for (int i = 0; i < g_n_eff_ops; i++) {
@@ -18257,11 +18485,9 @@ static void wasm_lower_program(Node *program, const char *src_filename) {
             int n_extra = 0;
             lower_use_stmt(s, extra_buf, &n_extra);
             for (int j = 0; j < n_extra; j++) {
-                /* Recursively lower the spliced statement before adding. */
+                /* Recursively lower the spliced statement before adding.
+                   Nested `use` was already flattened by lower_use_stmt. */
                 Node *low = lower_node(extra_buf[j]);
-                /* If the spliced stmt is itself a USE or IMPORT we need
-                   another rewrite pass; for now the conformance suite
-                   doesn't transitively import. */
                 nodelist_push(&new_stmts, low);
             }
             /* Don't free `s` -- we don't own its children any more after
@@ -18345,6 +18571,24 @@ static void wasm_lower_program(Node *program, const char *src_filename) {
        eagerly fills an items array and returns a generator value, inject
        the helpers, wrap every for-in iter in __gen_iter so we drive
        generators transparently as if they were arrays. */
+    if (g_wasm_repeat_used) {
+        /* lowering met a [value; count]: its helper goes first */
+        Node *helpers = wasm_build_repeat_helper();
+        if (helpers && VAL_TAG(helpers) == NODE_PROGRAM) {
+            NodeList combined = nodelist_new();
+            for (int i = 0; i < helpers->program.stmts.len; i++)
+                nodelist_push(&combined, lower_node(helpers->program.stmts.items[i]));
+            for (int i = 0; i < program->program.stmts.len; i++)
+                nodelist_push(&combined, program->program.stmts.items[i]);
+            free(helpers->program.stmts.items);
+            helpers->program.stmts.items = NULL;
+            helpers->program.stmts.len = 0;
+            helpers->program.stmts.cap = 0;
+            node_free(helpers);
+            free(program->program.stmts.items);
+            program->program.stmts = combined;
+        }
+    }
     if (wasm_program_has_generators(program)) {
         wasm_lower_all_generators(program);
         wasm_wrap_for_iters(program);
@@ -18887,6 +19131,12 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         buf_byte(&sec, 0x00);
         buf_leb128_u(&sec, 8);
 
+        /* import 2: wasi_snapshot_preview1.fd_read -> type 0, same shape as fd_write */
+        buf_name(&sec, "wasi_snapshot_preview1");
+        buf_name(&sec, "fd_read");
+        buf_byte(&sec, 0x00);
+        buf_leb128_u(&sec, 0);
+
         buf_section(&output, 2, &sec);
         buf_free(&sec);
     }
@@ -19040,6 +19290,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         /* RT_DUR_NS: (i32) -> i32 = type 2 */
         buf_leb128_u(&sec, 2);
         /* RT_DUR_TO_STR: (i32) -> i32 = type 2 */
+        buf_leb128_u(&sec, 2);
+        /* RT_INPUT: (i32 prompt) -> i32 = type 2 */
         buf_leb128_u(&sec, 2);
 
         /* User function type indices - use arity-based types.
@@ -19418,6 +19670,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
             buf_append(&sec, &func);
             buf_free(&func); buf_free(&body);
         }
+        /* 88: RT_INPUT (1 param, 8 extras) */
+        build_rt_func(&sec, 1, 8, emit_rt_input);
 
         /* User function bodies */
         for (int i = 0; i < total_user_funcs; i++) {

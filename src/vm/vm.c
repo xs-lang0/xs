@@ -29,6 +29,20 @@
 #define CL       (FRAME->closure_val->cl)
 #define PROTO    (CL->proto)
 
+/* Globals the executing frame resolves names against. A closure brought
+   in from a `use`d file carries that file's global table, so its body
+   sees the file it was written in; the main program (and any frame whose
+   closure didn't capture a module) falls back to vm->globals. Mirrors the
+   tree-walker, where a function closes over its defining Env. */
+static inline XSMap *frame_globals(VM *vm, CallFrame *frame) {
+    if (frame) {
+        Value *cv = frame->closure_val;
+        if (cv && VAL_TAG(cv) == XS_CLOSURE && cv->cl->globals)
+            return cv->cl->globals;
+    }
+    return vm->globals;
+}
+
 static int vm_dispatch(VM *vm, int stop_frame);
 static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc);
 
@@ -483,13 +497,11 @@ static Value *vm_pause(Interp *interp, Value **args, int argc) {
 static Value *vm_input(Interp *interp, Value **args, int argc) {
     (void)interp;
     if (argc >= 1) { char *s = value_str(args[0]); printf("%s", s); free(s); fflush(stdout); }
-    char buf[4096];
-    if (fgets(buf, sizeof buf, stdin)) {
-        size_t n = strlen(buf);
-        if (n > 0 && buf[n-1] == '\n') buf[n-1] = '\0';
-        return xs_str(buf);
-    }
-    return xs_str("");
+    char *line = xs_read_line(xs_stdin());
+    if (!line) return value_incref(XS_NULL_VAL);
+    Value *v = xs_str(line);
+    free(line);
+    return v;
 }
 
 static Value *vm_bool_fn(Interp *interp, Value **args, int argc) {
@@ -957,17 +969,25 @@ static Value *vm_load_user_module_file(const char *filepath) {
     fclose(f);
 
     char *path_owned = xs_strdup(filepath);
+    /* a module that doesn't parse says why, not just that it failed */
+    DiagContext *dctx = diag_context_new();
+    diag_context_add_source(dctx, path_owned, src);
     Lexer lex;  lexer_init(&lex, src, path_owned);
     TokenArray ta = lexer_tokenize(&lex);
     Parser psr; parser_init(&psr, &ta, path_owned);
+    psr.source = src;
+    psr.diag = dctx;
     Node *prog = parser_parse(&psr);
     token_array_free(&ta);
     comment_list_free(&lex.comments);
-    if (!prog || psr.had_error) {
+    if (!prog || psr.had_error || diag_context_error_count(dctx) > 0 || lex.n_errors > 0) {
+        diag_render_all(dctx);
+        diag_context_free(dctx);
         if (prog) node_free(prog);
         free(src); free(path_owned);
         return NULL;
     }
+    diag_context_free(dctx);
 
     PubList pubs = {0};
     publist_collect(prog, &pubs);
@@ -1055,6 +1075,21 @@ static Value *vm_load_user_module_file(const char *filepath) {
     return mod;
 }
 
+/* `[value; count]`: the compiler hands both, evaluated once, to here */
+static Value *vm_array_repeat(Interp *interp, Value **args, int argc) {
+    (void)interp;
+    Value *arr = xs_array_new();
+    if (argc < 2) return arr;
+    if (VAL_TAG(args[1]) != XS_INT || VAL_INT(args[1]) < 0) {
+        xs_runtime_error(vm_current_span(g_vm_for_invoke), "TypeError", NULL,
+                         "array repeat count must be a non-negative int");
+        return arr;
+    }
+    for (int64_t j = 0; j < VAL_INT(args[1]); j++)
+        array_push(arr->arr, value_incref(args[0]));
+    return arr;
+}
+
 /* `use "file.xs"` lowering. The compiler emits:
        __use_file(use_path, source_file_or_null)
    We do the same path resolution the AST interp does (relative to the
@@ -1127,9 +1162,15 @@ static Value *vm_use_file(Interp *interp, Value **args, int argc) {
             snprintf(bare_buf, sizeof(bare_buf), "%.*s", (int)(blen - 3), bare);
             bare = bare_buf;
         }
-        static const char *lib_dirs[] = { ".xs_lib", "xs_lib", NULL };
-        static const char *entries[]  = { "main.xs", "lib.xs", NULL };
-        for (int d = 0; lib_dirs[d]; d++) {
+        /* same places, same order as the interpreter's try_load_xs_module */
+        char home_lib[PATH_MAX] = "";
+        const char *home = getenv("HOME");
+        if (home) snprintf(home_lib, sizeof(home_lib), "%s/.xs/lib", home);
+        const char *lib_dirs[] = { ".xs_lib", "xs_lib", home ? home_lib : NULL,
+                                   getenv("XS_LIB_PATH"), NULL };
+        static const char *entries[]  = { "main.xs", "lib.xs", "src/lib.xs", "src/main.xs", NULL };
+        for (int d = 0; d < 4; d++) {
+            if (!lib_dirs[d]) continue;
             for (int e = 0; entries[e]; e++) {
                 int n = snprintf(pkg, sizeof(pkg), "%s/%s/%s", lib_dirs[d], bare, entries[e]);
                 if (n > 0 && (size_t)n < sizeof(pkg) && stat(pkg, &st) == 0) {
@@ -1450,6 +1491,7 @@ static void vm_register_stdlib(VM *vm) {
     }
     REG("__load_plugin", vm_load_plugin);
     REG("__use_file",    vm_use_file);
+    REG("__array_repeat", vm_array_repeat);
     REG("is_int",      vm_is_int);
     REG("is_float",    vm_is_float);
     REG("is_str",      vm_is_str);
@@ -1989,6 +2031,7 @@ int vm_run(VM *vm, XSProto *proto) {
     top_cl->proto        = proto; proto->refcount++;
     top_cl->upvalues     = NULL;
     top_cl->refcount     = 1;
+    top_cl->globals      = vm->globals;
     Value *top_val       = xs_malloc(sizeof *top_val);
     top_val->tag = XS_CLOSURE;
     top_val->refcount    = 1;
@@ -2166,7 +2209,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 /* ip out of range (e.g., proto executing via cached
                    closure after reload) -- take the non-cached path. */
                 const char *name = cur_consts[INSTR_Bx(instr)]->s;
-                Value *v = map_get(vm->globals, name);
+                Value *v = map_get(frame_globals(vm, frame), name);
                 PUSH(v ? value_incref(v) : value_incref(XS_NULL_VAL));
                 break;
             }
@@ -2188,7 +2231,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 break;
             }
             const char *name = cur_consts[INSTR_Bx(instr)]->s;
-            Value *v = map_get(vm->globals, name);
+            Value *v = map_get(frame_globals(vm, frame), name);
             if (!v) v = XS_NULL_VAL;
             if (chk->ic[ip_idx]) value_decref(chk->ic[ip_idx]);
             chk->ic[ip_idx] = value_incref(v);
@@ -2198,6 +2241,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
         case OP_STORE_GLOBAL: {
             vm->global_version++;
+            XSMap *g = frame_globals(vm, frame);
             const char *name = cur_consts[INSTR_Bx(instr)]->s;
             Value *v = POP();
             /* Overload accumulation: if a user function with the same
@@ -2208,7 +2252,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                built-in `sum`, not co-exist with it (otherwise the
                arity-pick would route some calls back to the builtin). */
             if (VAL_TAG(v) == XS_CLOSURE || VAL_TAG(v) == XS_FUNC) {
-                Value *existing = map_get(vm->globals, name);
+                Value *existing = map_get(g, name);
                 if (existing && VAL_TAG(existing) == XS_OVERLOAD) {
                     array_push(existing->overload, value_incref(v));
                     value_decref(v);
@@ -2219,13 +2263,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *oset = xs_overload_new();
                     array_push(oset->overload, value_incref(existing));
                     array_push(oset->overload, value_incref(v));
-                    map_set(vm->globals, name, oset);
+                    map_set(g, name, oset);
                     value_decref(oset);
                     value_decref(v);
                     break;
                 }
             }
-            map_set(vm->globals, name, v);
+            map_set(g, name, v);
             value_decref(v);
             break;
         }
@@ -2864,6 +2908,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             XSClosure *cl = xs_malloc(sizeof *cl);
             cl->proto    = inner; inner->refcount++;
             cl->upvalues = uvs;  cl->refcount = 1;
+            /* Capture the module this closure is born in so its body keeps
+               resolving globals there once it's called from elsewhere. */
+            cl->globals  = frame_globals(vm, frame);
             Value *v     = xs_malloc(sizeof *v);
             v->tag = XS_CLOSURE; v->refcount = 1; v->cl = cl;
             PUSH(v); break;
@@ -4294,7 +4341,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if (!fn) {
                         Value *type_name = map_get(mc_obj->map, "__type");
                         if (type_name && VAL_TAG(type_name) == XS_STR) {
-                            Value *type_val = map_get(vm->globals, type_name->s);
+                            Value *type_val = map_get(frame_globals(vm, frame), type_name->s);
                             if (type_val && VAL_TAG(type_val) == XS_MAP) {
                                 Value *tm = map_get(type_val->map, "__methods");
                                 if (tm && VAL_TAG(tm) == XS_MAP)
@@ -7889,10 +7936,11 @@ Value *vm_load_global_ic(VM *vm, int ip_idx, uint16_t const_idx) {
     CallFrame *frame = &vm->frames[vm->frame_count - 1];
     XSProto *proto = frame->closure_val->cl->proto;
     XSChunk *chk = &proto->chunk;
+    XSMap *g = frame_globals(vm, frame);
     if (ip_idx < 0 || ip_idx >= chk->len) {
         /* ip out of range -- shouldn't happen but be safe */
         const char *name = chk->consts[const_idx]->s;
-        Value *v = map_get(vm->globals, name);
+        Value *v = map_get(g, name);
         return value_incref(v ? v : XS_NULL_VAL);
     }
     if (!chk->ic) {
@@ -7905,7 +7953,7 @@ Value *vm_load_global_ic(VM *vm, int ip_idx, uint16_t const_idx) {
         return value_incref(cached);
     }
     const char *name = chk->consts[const_idx]->s;
-    Value *v = map_get(vm->globals, name);
+    Value *v = map_get(g, name);
     if (!v) v = XS_NULL_VAL;
     if (chk->ic[ip_idx]) value_decref(chk->ic[ip_idx]);
     chk->ic[ip_idx] = value_incref(v);
@@ -8186,6 +8234,7 @@ int vm_run_with(VM *vm, XSProto *proto, int (*entry)(VM *)) {
     top_cl->proto    = proto; proto->refcount++;
     top_cl->upvalues = NULL;
     top_cl->refcount = 1;
+    top_cl->globals  = vm->globals;
     Value *top_val = xs_malloc(sizeof *top_val);
     top_val->tag = XS_CLOSURE;
     top_val->refcount = 1;

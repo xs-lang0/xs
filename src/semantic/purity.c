@@ -482,6 +482,7 @@ static void walk_for_fn(FnRec *r, Node *n) {
         for (int i = 0; i < n->lit_array.elems.len; i++)
             walk_for_fn(r, n->lit_array.elems.items[i]);
         if (n->lit_array.repeat_val) walk_for_fn(r, n->lit_array.repeat_val);
+        if (n->lit_array.repeat_cnt) walk_for_fn(r, n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
@@ -642,6 +643,7 @@ static void collect_fns(Node *n) {
     case NODE_LIT_ARRAY:
         for (int i = 0; i < n->lit_array.elems.len; i++) collect_fns(n->lit_array.elems.items[i]);
         collect_fns(n->lit_array.repeat_val);
+        collect_fns(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++) collect_fns(n->lit_array.elems.items[i]);
