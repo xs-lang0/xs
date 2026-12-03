@@ -98,6 +98,8 @@
 #include "optimizer/optimizer.h"
 #include "ir/ir.h"
 #include "repl/repl.h"
+#include "exe_run.h"
+#include "everywhere.h"
 
 int g_no_color = 0;
 
@@ -839,6 +841,9 @@ static void xs_shutdown(void) {
 }
 
 int main(int argc, char **argv) {
+    /* a file made by `xs build --everywhere` becomes `xs -- main.xs args` */
+    xs_app_prepare(&argc, &argv);
+    xs_console_init();
     signal(SIGINT, sigint_handler);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -904,6 +909,7 @@ int main(int argc, char **argv) {
     int file_arg = 1;
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) break;
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
             printf("%s\n", XS_VERSION_TAG);
             return 0;
@@ -917,7 +923,7 @@ int main(int argc, char **argv) {
             if (topic) {
                 #define H(cmd, text) if (strcmp(topic, cmd) == 0) { printf("%s", text); fflush(stdout); return 0; }
                 /* Subcommands */
-                H("run",       "Usage: xs run <file.xs> [args...]\n\n"
+                H("run",       "Usage: xs run <file.xs | program.exe> [args...]\n\n"
                                "Run an XS script. The full pipeline runs:\n"
                                "  lexer -> parser -> semantic analysis -> interpreter\n\n"
                                "Flags:\n"
@@ -927,7 +933,9 @@ int main(int argc, char **argv) {
                                "  --watch          Watch file and re-run on changes\n"
                                "  --record <file>  Record execution trace\n"
                                "  --profile        Enable sampling profiler\n"
-                               "  --coverage       Enable line coverage tracking\n")
+                               "  --coverage       Enable line coverage tracking\n\n"
+                               "A .exe is started as a program with the remaining\n"
+                               "arguments, and xs exits with its exit code.\n")
                 H("test",      "Usage: xs test [file.xs | pattern]\n\n"
                                "Run tests. Two modes:\n"
                                "  xs test file.xs    Run #[test] functions in a specific file\n"
@@ -946,9 +954,16 @@ int main(int argc, char **argv) {
                                "Runs the full pipeline: lexer -> parser -> semantic analysis.\n"
                                "Errors are displayed with error codes (e.g. T0001).\n"
                                "Use `xs --explain <code>` to learn more about an error.\n")
-                H("build",     "Usage: xs build <file.xs>\n\n"
-                               "Compile a file to bytecode and dump the instruction listing.\n"
-                               "Useful for debugging the VM compiler.\n")
+                H("build",     "Usage: xs build <file.xs> [-o out.xsc]\n"
+                               "       xs build --everywhere <file.xs> [-o app.exe] [--include path]...\n"
+                               "                [--runtimes dir] [--offline]\n\n"
+                               "Compile a file to bytecode (.xsc), runnable with `xs run`.\n\n"
+                               "--everywhere writes one file that runs on Windows, Linux and\n"
+                               "macOS and opens as a web page, with the program and every file\n"
+                               "it uses inside. --include adds data files or folders; the app\n"
+                               "then starts in the folder it was built from. Runtimes for other\n"
+                               "platforms come from --runtimes, ~/.xs/runtimes/<version> or this\n"
+                               "version's release downloads.\n")
                 H("lint",      "Usage: xs lint [file|dir] [--fix]\n\n"
                                "Lint XS source files for style and correctness issues.\n\n"
                                "Checks:\n"
@@ -1167,6 +1182,8 @@ int main(int argc, char **argv) {
     const char *sub = NULL;
     int sub_idx = 0;
     for (int i = 1; i < argc; i++) {
+        /* after `--` comes a script and its own args, never a subcommand */
+        if (strcmp(argv[i], "--") == 0) break;
         if (argv[i][0] == '-') {
             if ((strcmp(argv[i], "--backend") == 0 ||
                  strcmp(argv[i], "--emit") == 0 ||
@@ -1190,6 +1207,14 @@ int main(int argc, char **argv) {
     #define sub_arg(n) (argv[sub_idx + 1 + (n)])
     #define sub_argc   (argc - sub_idx - 1)
 
+    /* `xs game.exe` / `xs run game.exe` start the program itself */
+    if (sub) {
+        if (xs_is_exe_path(sub))
+            return xs_run_exe(sub, sub_argc, argv + sub_idx + 1);
+        if (strcmp(sub, "run") == 0 && sub_argc >= 1 && xs_is_exe_path(sub_arg(0)))
+            return xs_run_exe(sub_arg(0), sub_argc - 1, argv + sub_idx + 2);
+    }
+
     if (sub) {
 
         if (strcmp(sub, "--explain") == 0 || strcmp(sub, "explain") == 0) {
@@ -1204,13 +1229,44 @@ int main(int argc, char **argv) {
             goto run_file;
 
         } else if (strcmp(sub, "build") == 0) {
-            if (sub_argc < 1) { fprintf(stderr, "xs build: missing file\n"); return 1; }
+            const char *src = NULL, *out = NULL, *runtimes = NULL;
+            int everywhere = 0, offline = 0, nincludes = 0;
+            const char **includes = malloc(sizeof(char *) * (size_t)(sub_argc + 1));
+            for (int k = 0; k < sub_argc; k++) {
+                const char *a = sub_arg(k);
+                if (strcmp(a, "-o") == 0 && k + 1 < sub_argc) out = sub_arg(++k);
+                else if (strcmp(a, "--everywhere") == 0) everywhere = 1;
+                else if (strcmp(a, "--runtimes") == 0 && k + 1 < sub_argc) runtimes = sub_arg(++k);
+                else if (strcmp(a, "--include") == 0 && k + 1 < sub_argc) includes[nincludes++] = sub_arg(++k);
+                else if (strcmp(a, "--offline") == 0) offline = 1;
+                else if (a[0] == '-') { fprintf(stderr, "xs build: unknown option '%s'\n", a); return 1; }
+                else if (!src) src = a;
+            }
+            if (!src) { fprintf(stderr, "xs build: missing file\n"); return 1; }
+            if (!everywhere && (nincludes || runtimes || offline)) {
+                fprintf(stderr, "xs build: --include, --runtimes and --offline only apply to --everywhere\n");
+                return 1;
+            }
+            if (everywhere) {
+                char out_buf[4096];
+                if (!out) {
+                    snprintf(out_buf, sizeof out_buf, "%s", src);
+                    char *dot = strrchr(out_buf, '.');
+                    char *sl = strrchr(out_buf, '/');
+                    if (dot && (!sl || dot > sl)) *dot = 0;
+                    strcat(out_buf, ".exe");
+                    out = out_buf;
+                }
+                /* refuse to ship something that doesn't even parse */
+                Node *prog = parse_file(src, NULL);
+                if (!prog) return 1;
+                node_free(prog);
+                int rc = xs_build_everywhere(src, out, runtimes, includes, nincludes, offline);
+                cache_free(g_sema_cache);
+                return rc;
+            }
 #ifdef XSC_ENABLE_VM
             {
-                const char *src = sub_arg(0);
-                const char *out = NULL;
-                for (int k = 1; k < sub_argc; k++)
-                    if (strcmp(sub_arg(k), "-o") == 0 && k + 1 < sub_argc) out = sub_arg(++k);
                 char out_buf[4096];
                 if (!out) {
                     snprintf(out_buf, sizeof out_buf, "%s", src);
@@ -2125,6 +2181,10 @@ test_again: ;
     }
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0 && !filename) {
+            if (i + 1 < argc) { filename = argv[i + 1]; file_arg = i + 1; }
+            break;
+        }
         if      (strcmp(argv[i], "--check")    == 0) do_check = 1;
         else if (strcmp(argv[i], "--lenient")  == 0) lenient  = 1;
         else if (strcmp(argv[i], "--strict")   == 0) strict   = 1;

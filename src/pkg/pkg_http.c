@@ -104,14 +104,14 @@ static int io_recv(conn_t *c, void *buf, size_t n) {
     return (int)recv(c->fd, (char *)buf, (int)n, 0);
 }
 
-int pkg_http_request(const char *method, const char *url,
-                     const char *const *headers, int n_headers,
-                     const char *body, size_t body_len,
-                     PkgHttpResponse *out) {
-    if (!out || !method || !url) return -1;
+static int request_once(const char *method, const char *url,
+                        const char *const *headers, int n_headers,
+                        const char *body, size_t body_len,
+                        PkgHttpResponse *out, char *location, size_t loc_cap) {
     out->status = 0;
     out->body = NULL;
     out->body_len = 0;
+    location[0] = 0;
 
     char host[512], path[2048];
     int port, https;
@@ -184,6 +184,14 @@ int pkg_http_request(const char *method, const char *url,
         if (!eol || eol >= hdr_end) break;
         if (strncasecmp(p, "Transfer-Encoding:", 18) == 0 &&
             strstr(p, "chunked")) chunked = 1;
+        if (strncasecmp(p, "Location:", 9) == 0) {
+            const char *v = p + 9;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t n = (size_t)(eol - v);
+            if (n >= loc_cap) n = loc_cap - 1;
+            memcpy(location, v, n);
+            location[n] = 0;
+        }
         p = eol + 2;
     }
 
@@ -218,6 +226,42 @@ int pkg_http_request(const char *method, const char *url,
         free(resp.data);
     }
     return 0;
+}
+
+/* follows redirects: github release downloads always answer with a 302
+   to their storage host */
+int pkg_http_request(const char *method, const char *url,
+                     const char *const *headers, int n_headers,
+                     const char *body, size_t body_len,
+                     PkgHttpResponse *out) {
+    if (!out || !method || !url) return -1;
+    char cur[4096], loc[4096];
+    snprintf(cur, sizeof cur, "%s", url);
+    for (int hops = 0;; hops++) {
+        int rc = request_once(method, cur, headers, n_headers, body, body_len,
+                              out, loc, sizeof loc);
+        int st = out->status;
+        if (rc != 0 || hops == 5 || !loc[0] ||
+            !(st == 301 || st == 302 || st == 303 || st == 307 || st == 308))
+            return rc;
+        pkg_http_response_free(out);
+        if (st == 303 || ((st == 301 || st == 302) && strcmp(method, "POST") == 0)) {
+            method = "GET";
+            body = NULL;
+            body_len = 0;
+        }
+        if (loc[0] == '/') {
+            /* same host: keep scheme://host[:port] from the current url */
+            const char *hs = strstr(cur, "://");
+            const char *pe = hs ? strchr(hs + 3, '/') : NULL;
+            size_t keep = pe ? (size_t)(pe - cur) : strlen(cur);
+            char next[4096];
+            snprintf(next, sizeof next, "%.*s%s", (int)keep, cur, loc);
+            snprintf(cur, sizeof cur, "%s", next);
+        } else {
+            snprintf(cur, sizeof cur, "%s", loc);
+        }
+    }
 }
 
 void pkg_http_response_free(PkgHttpResponse *r) {

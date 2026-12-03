@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "core/xs.h"
 #include "core/value.h"
 #include "core/ast.h"
@@ -43,6 +44,12 @@ int main(int argc, char **argv) {
             emit_target = argv[++i];
         } else if (strcmp(argv[i], "--stdin") == 0 && i + 1 < argc) {
             stdin_file = argv[++i];
+        } else if (strcmp(argv[i], "--cd") == 0 && i + 1 < argc) {
+            /* the page starts `xs build --everywhere` apps in their own folder */
+            if (chdir(argv[++i]) != 0) {
+                fprintf(stderr, "error: cannot enter %s\n", argv[i]);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--check") == 0) {
             check_only = 1;
         } else if (strcmp(argv[i], "--strict") == 0) {

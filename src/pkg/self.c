@@ -73,8 +73,16 @@ static int detect_platform(const char **os_out, const char **arch_out,
     fprintf(stderr, "xs: unsupported platform for self-management\n");
     return -1;
 #endif
-    /* only x86_64 published for now; arm64 will get its own asset later */
+    /* matches the release asset names: xs-linux-aarch64, xs-macos-arm64 */
+#if defined(__aarch64__) || defined(__arm64__)
+  #if defined(__APPLE__)
+    *arch_out = "arm64";
+  #else
+    *arch_out = "aarch64";
+  #endif
+#else
     *arch_out = "x86_64";
+#endif
     return 0;
 }
 

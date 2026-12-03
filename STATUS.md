@@ -253,6 +253,8 @@ viable AOT path for any program that runs under the other backends.
 | Profiler (`xs profile`) | works |
 | Coverage (`xs coverage`) | works |
 | Doc generator (`xs doc`) | works |
+| One-file apps (`xs build --everywhere`) | works: tested on Windows x86-64, Linux x86-64 and aarch64, Chromium, Firefox and WebKit; macOS arm64 runs in the macOS CI job; macOS x86-64 untested |
+| Running programs (`xs game.exe`, `xs run game.exe`) | works: started directly on Windows; on Linux/macOS Windows executables go through `wine` if installed, native ones run as-is |
 | Package manager (`xs install/remove/update`) | works: git + local + reg.xslang.org via `xs install <name>`, `xs search`, `xs publish` (with `XS_REGISTRY_TOKEN`) |
 
 ## Platform Support

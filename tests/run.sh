@@ -241,6 +241,18 @@ if [ -f tests/test_limits.sh ]; then
     fi
 fi
 
+# 4b. One-file builds that run on every OS and in a browser
+if [ -f tests/test_everywhere.sh ]; then
+    ew_output=$(bash tests/test_everywhere.sh 2>&1)
+    ew_rc=$?
+    ew_pass=$(echo "$ew_output" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+')
+    if [ "$ew_rc" -eq 0 ]; then
+        pass=$((pass + 1)); echo "  ok    test_everywhere (${ew_pass:-0} checks)"
+    else
+        report_fail "FAIL" "test_everywhere" "$(echo "$ew_output" | grep FAIL)"
+    fi
+fi
+
 # 5. Cross-backend transpiler diff tests (interp vs vm vs c -O0/-O2 vs js
 #    vs wasm). Catches cases where one backend emits something that
 #    "compiles" but computes the wrong result, and the variant where a

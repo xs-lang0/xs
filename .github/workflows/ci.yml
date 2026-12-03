@@ -165,8 +165,14 @@ jobs:
         include:
           - os: ubuntu-latest
             name: xs-linux-x86_64
+          - os: ubuntu-24.04-arm
+            name: xs-linux-aarch64
+          - os: macos-latest
+            name: xs-macos-arm64
+          # intel macs: cross-built on the arm runner
           - os: macos-latest
             name: xs-macos-x86_64
+            make_args: CC="clang -arch x86_64"
           - os: windows-latest
             name: xs-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
@@ -182,7 +188,7 @@ jobs:
 
       - name: Build release (Unix)
         if: runner.os != 'Windows'
-        run: make release
+        run: make release ${{ matrix.make_args }}
 
       - name: Build release (Windows)
         if: runner.os == 'Windows'

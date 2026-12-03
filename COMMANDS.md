@@ -23,17 +23,35 @@ Arguments after the filename are available in the script via `os.args`
 after `import os`. `os.args` does not include the interpreter path or
 the script filename; only the arguments that follow.
 
-### `xs run <file.xs|file.xsc> [args...]`
+xs still reads its own flags (`--vm`, `--help`, ...) after the filename.
+Put `--` in front of the file to hand everything after it to the script
+untouched:
 
-Run a source file or compiled bytecode:
+```bash
+xs -- tool.xs --help --vm    # os.args == ["--help", "--vm"]
+```
+
+### `xs run <file.xs|file.xsc|program.exe> [args...]`
+
+Run a source file, compiled bytecode, or a program:
 
 - `xs run <file.xs>`: same as `xs <file.xs>`, runs on the default VM backend
 - `xs run <file.xsc>`: run a compiled bytecode file produced by `xs build`
+- `xs run <program.exe>`: start the program with the remaining arguments;
+  `xs program.exe` does the same
 
 ```bash
 xs run hello.xs
 xs run app.xsc
+xs run game.exe --windowed
 ```
+
+A `.exe` is handed to the operating system rather than read as XS, and
+`xs` exits with the program's exit code. On Windows it starts like it
+would from a shell (a name that isn't in the current directory is looked
+up on `PATH`). On Linux and macOS a Windows executable runs through
+`wine` when it's installed; a native binary that happens to end in
+`.exe` is executed directly.
 
 ### `xs -e <code>` / `xs --eval <code>`
 
@@ -390,6 +408,69 @@ xs build app.xs                    # produces app.xsc
 xs build app.xs -o dist/app.xsc   # write to a specific path
 xs run app.xsc                     # run the compiled output
 ```
+
+### `xs build --everywhere <file.xs> [-o app.exe] [--include path]...`
+
+Package a program as a single file that runs anywhere: double-click or
+run it on Windows, run it from a shell on Linux or macOS (Intel or ARM),
+or open it as a web page. There is one file, not one per platform, and
+nothing needs to be installed on the machine running it.
+
+```bash
+xs build --everywhere game.xs           # produces game.exe
+./game.exe --level 2                    # Linux / macOS
+game.exe --level 2                      # Windows
+cp game.exe game.html                   # same bytes, now a web page
+xs build --everywhere game.xs --include assets --include levels.json
+```
+
+The program's own files come along: every file it reaches through `use`
+or `load`, including ones in other directories (`use "../shared/x.xs"`),
+and the packages it pulls from `xs_lib` / `.xs_lib` / `~/.xs/lib`.
+Arguments, stdin, stdout and the exit code behave as if the program ran
+under `xs` directly, and flags meant for the program (`--help`) reach it.
+
+Files the program opens by name (images, levels, config) come along with
+`--include`, which takes a file or a whole folder (hidden entries left
+out) and can be given more than once; paths are relative to where you
+run the build. A program built with `--include` starts in the unpacked
+copy of that folder, so `fs.read("assets/map.txt")` finds its file the
+same way it did when you ran it with `xs` during development. The folder
+the user started it from is in the `XS_APP_CWD` environment variable
+(not set in the browser, where there is no such folder). Without
+`--include` the program starts wherever the user ran it, like any
+command-line tool.
+
+How each platform sees the file:
+
+- **Windows** reads it as a normal executable. It carries xs itself and
+  finds the program inside on startup.
+- **Linux and macOS** run it as a shell script: the first time, it unpacks
+  the right xs for the machine into `~/.xs/run/<id>/` (with `gzip`, which
+  every Linux distribution and macOS ship) and starts it; after that it
+  starts straight away. Running it needs a POSIX shell (`./app`
+  from bash, zsh, dash, ...) or `sh app.exe`; programs that exec it
+  directly without a shell get "exec format error".
+- **Browsers** see a page that runs the program on xs compiled to
+  WebAssembly. Output streams onto the page, `input()` shows a prompt, file
+  writes stay in memory for the session. It works from disk (`file://`),
+  so renaming to `.html` and opening it is enough; a server just has to
+  send it as `text/html`. Reading input without freezing the page needs
+  JSPI (Chrome / Edge 137+, Firefox 153+, Safari 27+); older browsers fall
+  back to `prompt()`.
+
+The xs runtimes for other platforms come from, in order: `--runtimes
+<dir>` (any xs release binaries, matched by their headers), the xs
+doing the build, `~/.xs/runtimes/<version>/`, and finally this version's
+GitHub release, downloaded once and checked against its `.sha256`.
+`--offline` skips the download. Every build lists where each platform's
+runtime came from and which ones are missing; a missing one only means
+the file won't start on that platform.
+
+Everything except the Windows executable, which has to stay as it is to
+load, is stored gzipped, and the program and its files are stored once
+for every platform. A file with all six runtimes comes to about 10 MB,
+4 MB of it the Windows part.
 
 ---
 

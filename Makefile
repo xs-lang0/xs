@@ -24,7 +24,7 @@ XSC_ENABLE_DAP     ?= 1
 # Platform detection
 STRIP_FLAG = -s
 ifeq ($(OS),Windows_NT)
-  CFLAGS  += -D__USE_MINGW_ANSI_STDIO=1 -D_WIN32
+  CFLAGS  += -D__USE_MINGW_ANSI_STDIO=1 -D_WIN32 -D_FILE_OFFSET_BITS=64
   LDFLAGS += -lws2_32 -lpsapi -static
   TARGET  = xs.exe
 else
@@ -146,7 +146,7 @@ NET_SRCS = src/net/http_server.c src/net/http_tls.c src/net/sock_compat.c
 
 REGEX_SRCS = src/core/regex.c
 
-MAIN_SRCS = src/main.c
+MAIN_SRCS = src/main.c src/exe_run.c src/everywhere.c src/everywhere_page.c src/gzip.c
 
 CHECKER_SRCS = src/types/checker.c
 
