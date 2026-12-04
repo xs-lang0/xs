@@ -128,6 +128,7 @@ struct XSClass {
     char   **traits;
     int      ntraits;
     int      refcount;
+    int      is_struct;   /* declared with `struct`, not `class` */
 };
 
 struct XSInst {

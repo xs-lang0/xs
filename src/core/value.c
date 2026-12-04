@@ -615,6 +615,29 @@ static char *value_repr_inner(Value *v) {
                     return out;
                 }
             }
+            /* Type values (the VM keeps them as maps): an enum's variant
+               map carries __enum; struct and class types carry __fields
+               and __methods, and only classes have __bases. */
+            if (v->map) {
+                Value *en = map_get(v->map, "__enum");
+                if (en && VAL_TAG(en) == XS_STR) {
+                    snprintf(buf, sizeof(buf), "<enum %s>", en->s);
+                    return xs_strdup(buf);
+                }
+                if (map_get(v->map, "__fields") && map_get(v->map, "__methods")) {
+                    Value *cn = map_get(v->map, "__name");
+                    Value *sn = map_get(v->map, "__type");
+                    if (cn && VAL_TAG(cn) == XS_STR && map_get(v->map, "__bases")) {
+                        snprintf(buf, sizeof(buf), "<class %s>", cn->s);
+                        return xs_strdup(buf);
+                    }
+                    if (!sn || VAL_TAG(sn) != XS_STR) sn = cn;
+                    if (sn && VAL_TAG(sn) == XS_STR) {
+                        snprintf(buf, sizeof(buf), "<struct %s>", sn->s);
+                        return xs_strdup(buf);
+                    }
+                }
+            }
             /* Class/struct instances are XS_MAP tagged with __type. Print
                them as `Foo { x: 1 }` and skip the implementation-detail
                keys (__type, __bases, super). Without this the repr
@@ -746,7 +769,8 @@ static char *value_repr_inner(Value *v) {
             }
             return xs_strdup("<enum>");
         case XS_CLASS_VAL:
-            snprintf(buf, sizeof(buf), "<class %s>", v->cls ? v->cls->name : "?");
+            snprintf(buf, sizeof(buf), "<%s %s>", v->cls && v->cls->is_struct ? "struct" : "class",
+                     v->cls ? v->cls->name : "?");
             return xs_strdup(buf);
         case XS_INST:
             if (v->inst && v->inst->class_ && v->inst->fields) {
@@ -778,8 +802,15 @@ static char *value_repr_inner(Value *v) {
         case XS_ACTOR:
             snprintf(buf, sizeof(buf), "<actor %s>", v->actor ? v->actor->name : "?");
             return xs_strdup(buf);
-        case XS_MODULE:
+        case XS_MODULE: {
+            /* an enum type is a module of its variants */
+            Value *en = v->map ? map_get(v->map, "__enum") : NULL;
+            if (en && VAL_TAG(en) == XS_STR) {
+                snprintf(buf, sizeof(buf), "<enum %s>", en->s);
+                return xs_strdup(buf);
+            }
             return xs_strdup("<module>");
+        }
         case XS_OVERLOAD: {
             if (v->overload && v->overload->len > 0 &&
                 VAL_TAG(v->overload->items[0]) == XS_FUNC &&

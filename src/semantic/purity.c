@@ -711,7 +711,24 @@ static int find_fn_by_name(const char *name) {
     return found;
 }
 
+static void analyze(Node *program, Node **pinned, int npinned);
+
 void purity_analyze(Node *program) {
+    analyze(program, NULL, 0);
+}
+
+void purity_reanalyze(Node *program) {
+    /* Whatever the last run found impure stays impure: a lowering pass
+       can only hide side effects (`spawn f` becomes `f`), never add them. */
+    Node **pinned = g_n_fns ? malloc(sizeof(Node *) * (size_t)g_n_fns) : NULL;
+    int npinned = 0;
+    for (int i = 0; i < g_n_fns; i++)
+        if (!g_fns[i].pure) pinned[npinned++] = g_fns[i].node;
+    analyze(program, pinned, npinned);
+    free(pinned);
+}
+
+static void analyze(Node *program, Node **pinned, int npinned) {
     /* Reset state -- this can be called multiple times per session. */
     for (int i = 0; i < g_n_fns; i++) {
         for (int j = 0; j < g_fns[i].n_calls; j++) free(g_fns[i].calls[j]);
@@ -743,6 +760,8 @@ void purity_analyze(Node *program) {
            Don't push them. */
         (void)params; (void)nparams;
         if (body) walk_for_fn(r, body);
+        for (int k = 0; k < npinned; k++)
+            if (pinned[k] == r->node) { r->pure = 0; break; }
     }
 
     /* 3. propagation fixpoint: a fn becomes impure if any callee

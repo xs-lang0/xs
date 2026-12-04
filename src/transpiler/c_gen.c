@@ -234,6 +234,9 @@ static const char *find_unsupported_for_c(Node *n) {
 static int seen_main = 0;
 /* track defers for goto-based cleanup */
 static int defer_label_counter = 0;
+/* set while emitting the fallback arm of a runtime method dispatch, so
+   that arm takes the builtin / generic path instead of dispatching again */
+static int g_c_dispatch_fallback = 0;
 
 /* Names that have been `del`'d in the current emit scope. NODE_IDENT
  * loads consult this so the read traps with a catchable error instead
@@ -961,6 +964,45 @@ static int is_import_name(const char *name) {
     return 0;
 }
 
+/* "struct" / "class" / "enum" when `name` is a top-level type
+   declaration that no top-level variable shadows, else NULL */
+static const char *c_type_kind(const char *name) {
+    if (!name || !program_root || VAL_TAG(program_root) != NODE_PROGRAM) return NULL;
+    const char *kind = NULL;
+    for (int i = 0; i < program_root->program.stmts.len; i++) {
+        Node *st = program_root->program.stmts.items[i];
+        if (!st) continue;
+        if (VAL_TAG(st) == NODE_STRUCT_DECL && st->struct_decl.name && strcmp(st->struct_decl.name, name) == 0) kind = "struct";
+        else if (VAL_TAG(st) == NODE_CLASS_DECL && st->class_decl.name && strcmp(st->class_decl.name, name) == 0) kind = "class";
+        else if (VAL_TAG(st) == NODE_ENUM_DECL && st->enum_decl.name && strcmp(st->enum_decl.name, name) == 0) kind = "enum";
+        else if ((VAL_TAG(st) == NODE_LET || VAL_TAG(st) == NODE_VAR) && st->let.name && strcmp(st->let.name, name) == 0) return NULL;
+    }
+    return kind;
+}
+
+/* `Color.Red` / `Shape.Circle(r)`: an enum name followed by one of its
+   variants, which is the same as `Color::Red` / `Shape::Circle(r)` */
+static int c_enum_variant(Node *obj, const char *variant) {
+    if (!obj || VAL_TAG(obj) != NODE_IDENT || !variant) return 0;
+    const char *k = c_type_kind(obj->ident.name);
+    if (!k || strcmp(k, "enum") != 0) return 0;
+    for (int i = 0; i < program_root->program.stmts.len; i++) {
+        Node *st = program_root->program.stmts.items[i];
+        if (!st || VAL_TAG(st) != NODE_ENUM_DECL || strcmp(st->enum_decl.name, obj->ident.name) != 0) continue;
+        for (int v = 0; v < st->enum_decl.variants.len; v++)
+            if (strcmp(st->enum_decl.variants.items[v].name, variant) == 0) return 1;
+    }
+    return 0;
+}
+static Node *c_enum_scope(const char *enm, const char *variant) {
+    Node *sc = node_new(NODE_SCOPE, span_zero());
+    sc->scope.nparts = 2;
+    sc->scope.parts = xs_malloc(2 * sizeof(char *));
+    sc->scope.parts[0] = xs_strdup(enm);
+    sc->scope.parts[1] = xs_strdup(variant);
+    return sc;
+}
+
 /* recursive lambda scanner */
 static void scan_lambdas(Node *n) {
     if (!n) return;
@@ -1449,6 +1491,14 @@ static void emit_expr(SB *s, Node *n, int depth) {
         break;
     }
     case NODE_IDENT: {
+        /* a type name used as a value (`let P = Point`, `println(Point)`)
+           becomes a small tagged map that prints as <struct Point> */
+        const char *tkind = c_type_kind(n->ident.name);
+        if (tkind) {
+            sb_printf(s, "xs_map(2, XS_STR(\"__xs_typeval\"), XS_STR(\"%s\"), XS_STR(\"__xs_name\"), XS_STR(\"%s\"))",
+                      tkind, n->ident.name);
+            break;
+        }
         int wrap_del = is_deleted_var(n->ident.name);
         if (wrap_del) sb_printf(s, "xs_check_deleted(");
         /* bind: each read re-evaluates the bound expression so
@@ -1920,7 +1970,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
                             strcmp(st->class_decl.name, cname) == 0) { cdecl = st; break; }
                     }
                 }
-                sb_add(s, "({ xs_val __ci = xs_map(0); ");
+                sb_printf(s, "({ xs_val __ci = xs_map(0); xs_map_put(&__ci, XS_STR(\"__type__\"), XS_STR(\"%s\")); ", cname);
                 if (cdecl) {
                     for (int i = 0; i < cdecl->class_decl.members.len; i++) {
                         Node *fm = cdecl->class_decl.members.items[i];
@@ -2005,6 +2055,14 @@ static void emit_expr(SB *s, Node *n, int depth) {
     }
     case NODE_METHOD_CALL: {
         const char *meth = n->method_call.method;
+        if (c_enum_variant(n->method_call.obj, meth)) {
+            Node *call = node_new(NODE_CALL, n->span);
+            call->call.callee = c_enum_scope(n->method_call.obj->ident.name, meth);
+            call->call.args = n->method_call.args;
+            call->call.kwargs = n->method_call.kwargs;
+            emit_expr(s, call, depth);
+            break;
+        }
         /* check if receiver is a known actor variable */
         const char *actor_type = NULL;
         if (n->method_call.obj && VAL_TAG(n->method_call.obj) == NODE_IDENT)
@@ -2064,6 +2122,60 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 sb_addc(s, ')');
                 break;
             }
+        }
+        if (!actor_type && !mod_name && !g_c_dispatch_fallback &&
+            impl_method_in_any_impl(meth)) {
+            /* The receiver's type isn't known here but a user type has a
+             * method by this name: pick by the __type__ tag at run time
+             * (a struct from a `use`d file, `v.sum()` on a Vec rather than
+             * an array), else fall back to the builtin / generic call. */
+            int mid = defer_label_counter++;
+            sb_printf(s, "({ xs_val __md_o%d = ", mid);
+            emit_expr(s, n->method_call.obj, depth);
+            sb_add(s, ";\n");
+            for (int i = 0; i < n->method_call.args.len; i++) {
+                sb_indent(s, depth + 1);
+                sb_printf(s, "xs_val __md_a%d_%d = ", mid, i);
+                emit_expr(s, n->method_call.args.items[i], depth + 1);
+                sb_add(s, ";\n");
+            }
+            sb_indent(s, depth + 1);
+            sb_printf(s, "xs_val __md_t%d = (__md_o%d.tag == 6) ? xs_index(__md_o%d, XS_STR(\"__type__\")) : XS_NULL;\n",
+                      mid, mid, mid);
+            sb_indent(s, depth + 1);
+            sb_printf(s, "xs_val __md_r%d;\n", mid);
+            for (int t = 0; t < n_impl_types; t++) {
+                if (!impl_type_has_method(impl_types[t].type_name, meth)) continue;
+                sb_indent(s, depth + 1);
+                sb_printf(s, "if (__md_t%d.tag == 2 && __md_t%d.s && strcmp(__md_t%d.s, \"%s\") == 0) __md_r%d = %s_%s(__md_o%d",
+                          mid, mid, mid, impl_types[t].type_name, mid, impl_types[t].type_name, meth, mid);
+                for (int i = 0; i < n->method_call.args.len; i++)
+                    sb_printf(s, ", __md_a%d_%d", mid, i);
+                sb_add(s, ");\n");
+                sb_indent(s, depth + 1);
+                sb_add(s, "else ");
+            }
+            /* the fallback, on the evaluated receiver and arguments */
+            char nbuf[48];
+            Node *call = node_new(NODE_METHOD_CALL, n->span);
+            snprintf(nbuf, sizeof nbuf, "__md_o%d", mid);
+            call->method_call.obj = mkc_ident(nbuf);
+            call->method_call.method = xs_strdup(meth);
+            call->method_call.args = nodelist_new();
+            call->method_call.kwargs = n->method_call.kwargs;
+            call->method_call.optional = n->method_call.optional;
+            for (int i = 0; i < n->method_call.args.len; i++) {
+                snprintf(nbuf, sizeof nbuf, "__md_a%d_%d", mid, i);
+                nodelist_push(&call->method_call.args, mkc_ident(nbuf));
+            }
+            sb_printf(s, "__md_r%d = ", mid);
+            g_c_dispatch_fallback = 1;
+            emit_expr(s, call, depth + 1);
+            g_c_dispatch_fallback = 0;
+            sb_add(s, ";\n");
+            sb_indent(s, depth);
+            sb_printf(s, "__md_r%d; })", mid);
+            break;
         }
         if (actor_type) {
             /* actor method dispatch */
@@ -2949,7 +3061,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
                     emit_expr(s, n->method_call.args.items[i], depth);
                 }
                 sb_addc(s, ')');
-            } else if (n_impl_types == 1) {
+            } else if (n_impl_types == 1 && !g_c_dispatch_fallback) {
                 /* single impl type: assume method belongs to it */
                 sb_printf(s, "%s_%s(", impl_types[0].type_name, meth);
                 emit_expr(s, n->method_call.obj, depth);
@@ -2958,7 +3070,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
                     emit_expr(s, n->method_call.args.items[i], depth);
                 }
                 sb_addc(s, ')');
-            } else if (n_impl_types > 1 && impl_method_in_any_impl(meth)) {
+            } else if (n_impl_types > 1 && impl_method_in_any_impl(meth) && !g_c_dispatch_fallback) {
                 /* heterogeneous receiver: route through runtime dispatch
                  * that reads the __type__ tag set at struct init. */
                 int mid = defer_label_counter++;
@@ -3063,6 +3175,10 @@ static void emit_expr(SB *s, Node *n, int depth) {
         }
         break;
     case NODE_FIELD:
+        if (c_enum_variant(n->field.obj, n->field.name)) {
+            emit_expr(s, c_enum_scope(n->field.obj->ident.name, n->field.name), depth);
+            break;
+        }
         if (n_actor_fields > 0 && in_method_body && n->field.obj &&
             VAL_TAG(n->field.obj) == NODE_IDENT &&
             strcmp(n->field.obj->ident.name, "self") == 0) {
@@ -3339,12 +3455,61 @@ static void emit_expr(SB *s, Node *n, int depth) {
              * route to the right `Type_method` at runtime. */
             const char *tname = n->struct_init.path ? n->struct_init.path : "";
             int extra = (tname && tname[0]) ? 1 : 0;
-            sb_printf(s, "xs_map(%d", n->struct_init.fields.len + extra);
+            /* the declaration fixes the field order (so instances print
+               like the interpreter's) and supplies defaults for fields
+               the literal leaves out */
+            Node *sdecl = NULL;
+            for (int i = 0; tname[0] && program_root && i < program_root->program.stmts.len; i++) {
+                Node *st = program_root->program.stmts.items[i];
+                if (st && VAL_TAG(st) == NODE_STRUCT_DECL && st->struct_decl.name &&
+                    strcmp(st->struct_decl.name, tname) == 0) { sdecl = st; break; }
+            }
+            NodePairList *given = &n->struct_init.fields;
+            int count = 0;
+            if (sdecl) {
+                for (int f = 0; f < sdecl->struct_decl.fields.len; f++) {
+                    NodePair *df = &sdecl->struct_decl.fields.items[f];
+                    int have = 0;
+                    for (int g = 0; g < given->len; g++)
+                        if (strcmp(given->items[g].key, df->key) == 0) { have = 1; break; }
+                    if (have || df->val) count++;
+                }
+                for (int g = 0; g < given->len; g++) {
+                    int declared = 0;
+                    for (int f = 0; f < sdecl->struct_decl.fields.len; f++)
+                        if (strcmp(sdecl->struct_decl.fields.items[f].key, given->items[g].key) == 0) { declared = 1; break; }
+                    if (!declared) count++;
+                }
+            } else {
+                count = given->len;
+            }
+            sb_printf(s, "xs_map(%d", count + extra);
             if (extra)
                 sb_printf(s, ", XS_STR(\"__type__\"), XS_STR(\"%s\")", tname);
-            for (int i = 0; i < n->struct_init.fields.len; i++) {
-                sb_printf(s, ", XS_STR(\"%s\"), ", n->struct_init.fields.items[i].key);
-                emit_expr(s, n->struct_init.fields.items[i].val, depth);
+            if (sdecl) {
+                for (int f = 0; f < sdecl->struct_decl.fields.len; f++) {
+                    NodePair *df = &sdecl->struct_decl.fields.items[f];
+                    Node *val = NULL;
+                    for (int g = 0; g < given->len; g++)
+                        if (strcmp(given->items[g].key, df->key) == 0) { val = given->items[g].val; break; }
+                    if (!val) val = df->val;
+                    if (!val) continue;
+                    sb_printf(s, ", XS_STR(\"%s\"), ", df->key);
+                    emit_expr(s, val, depth);
+                }
+                for (int g = 0; g < given->len; g++) {
+                    int declared = 0;
+                    for (int f = 0; f < sdecl->struct_decl.fields.len; f++)
+                        if (strcmp(sdecl->struct_decl.fields.items[f].key, given->items[g].key) == 0) { declared = 1; break; }
+                    if (declared) continue;
+                    sb_printf(s, ", XS_STR(\"%s\"), ", given->items[g].key);
+                    emit_expr(s, given->items[g].val, depth);
+                }
+            } else {
+                for (int i = 0; i < given->len; i++) {
+                    sb_printf(s, ", XS_STR(\"%s\"), ", given->items[i].key);
+                    emit_expr(s, given->items[i].val, depth);
+                }
             }
             sb_addc(s, ')');
         }
@@ -5418,111 +5583,147 @@ static void emit_stmt(SB *s, Node *n, int depth) {
  * `__user_main`. Used when the source defines a `main` -- we hoist top-
  * level statements into the synthesised entry instead and let user code
  * refer to its own main under the renamed symbol. */
-static void c_rename_main_refs(Node *n) {
+/* Identifier renames applied by c_rename_refs: `main` becomes
+ * `__user_main`, and a module's members get their module prefix. */
+#define MAX_C_RENAMES 128
+static const char *g_rename_from[MAX_C_RENAMES];
+static const char *g_rename_to[MAX_C_RENAMES];
+static int g_n_renames = 0;
+/* set by the type-alias pass: rename struct literal paths only */
+static int g_c_rename_paths_only = 0;
+
+static void c_rename_refs(Node *n) {
     if (!n) return;
     switch (VAL_TAG(n)) {
     case NODE_IDENT:
-        if (n->ident.name && strcmp(n->ident.name, "main") == 0) {
-            free(n->ident.name);
-            n->ident.name = xs_strdup("__user_main");
+        for (int r = 0; n->ident.name && !g_c_rename_paths_only && r < g_n_renames; r++) {
+            if (strcmp(n->ident.name, g_rename_from[r]) == 0) {
+                free(n->ident.name);
+                n->ident.name = xs_strdup(g_rename_to[r]);
+                break;
+            }
         }
+        return;
+    case NODE_IMPL_DECL:
+        for (int i = 0; i < n->impl_decl.members.len; i++)
+            c_rename_refs(n->impl_decl.members.items[i]);
+        return;
+    case NODE_STRUCT_INIT:
+        for (int r = 0; n->struct_init.path && r < g_n_renames; r++) {
+            if (strcmp(n->struct_init.path, g_rename_from[r]) == 0) {
+                free(n->struct_init.path);
+                n->struct_init.path = xs_strdup(g_rename_to[r]);
+                break;
+            }
+        }
+        for (int i = 0; i < n->struct_init.fields.len; i++)
+            c_rename_refs(n->struct_init.fields.items[i].val);
+        c_rename_refs(n->struct_init.rest);
         return;
     case NODE_PROGRAM:
         for (int i = 0; i < n->program.stmts.len; i++)
-            c_rename_main_refs(n->program.stmts.items[i]);
+            c_rename_refs(n->program.stmts.items[i]);
         return;
     case NODE_BLOCK:
         for (int i = 0; i < n->block.stmts.len; i++)
-            c_rename_main_refs(n->block.stmts.items[i]);
-        c_rename_main_refs(n->block.expr);
+            c_rename_refs(n->block.stmts.items[i]);
+        c_rename_refs(n->block.expr);
         return;
-    case NODE_FN_DECL:    c_rename_main_refs(n->fn_decl.body); return;
-    case NODE_LAMBDA:     c_rename_main_refs(n->lambda.body);  return;
+    case NODE_FN_DECL:    c_rename_refs(n->fn_decl.body); return;
+    case NODE_LAMBDA:     c_rename_refs(n->lambda.body);  return;
     case NODE_IF:
-        c_rename_main_refs(n->if_expr.cond);
-        c_rename_main_refs(n->if_expr.then);
+        c_rename_refs(n->if_expr.cond);
+        c_rename_refs(n->if_expr.then);
         for (int i = 0; i < n->if_expr.elif_conds.len; i++)
-            c_rename_main_refs(n->if_expr.elif_conds.items[i]);
+            c_rename_refs(n->if_expr.elif_conds.items[i]);
         for (int i = 0; i < n->if_expr.elif_thens.len; i++)
-            c_rename_main_refs(n->if_expr.elif_thens.items[i]);
-        c_rename_main_refs(n->if_expr.else_branch);
+            c_rename_refs(n->if_expr.elif_thens.items[i]);
+        c_rename_refs(n->if_expr.else_branch);
         return;
     case NODE_WHILE:
-        c_rename_main_refs(n->while_loop.cond);
-        c_rename_main_refs(n->while_loop.body);
+        c_rename_refs(n->while_loop.cond);
+        c_rename_refs(n->while_loop.body);
         return;
     case NODE_FOR:
-        c_rename_main_refs(n->for_loop.iter);
-        c_rename_main_refs(n->for_loop.body);
+        c_rename_refs(n->for_loop.iter);
+        c_rename_refs(n->for_loop.body);
         return;
-    case NODE_LOOP:       c_rename_main_refs(n->loop.body); return;
-    case NODE_LET: case NODE_VAR: c_rename_main_refs(n->let.value); return;
-    case NODE_CONST:      c_rename_main_refs(n->const_.value); return;
-    case NODE_EXPR_STMT:  c_rename_main_refs(n->expr_stmt.expr); return;
-    case NODE_RETURN:     c_rename_main_refs(n->ret.value); return;
+    case NODE_LOOP:       c_rename_refs(n->loop.body); return;
+    case NODE_LET: case NODE_VAR: c_rename_refs(n->let.value); return;
+    case NODE_CONST:      c_rename_refs(n->const_.value); return;
+    case NODE_EXPR_STMT:  c_rename_refs(n->expr_stmt.expr); return;
+    case NODE_RETURN:     c_rename_refs(n->ret.value); return;
     case NODE_ASSIGN:
-        c_rename_main_refs(n->assign.target);
-        c_rename_main_refs(n->assign.value);
+        c_rename_refs(n->assign.target);
+        c_rename_refs(n->assign.value);
         return;
     case NODE_BINOP:
-        c_rename_main_refs(n->binop.left);
-        c_rename_main_refs(n->binop.right);
+        c_rename_refs(n->binop.left);
+        c_rename_refs(n->binop.right);
         return;
-    case NODE_UNARY:      c_rename_main_refs(n->unary.expr); return;
+    case NODE_UNARY:      c_rename_refs(n->unary.expr); return;
     case NODE_CALL:
-        c_rename_main_refs(n->call.callee);
+        c_rename_refs(n->call.callee);
         for (int i = 0; i < n->call.args.len; i++)
-            c_rename_main_refs(n->call.args.items[i]);
+            c_rename_refs(n->call.args.items[i]);
         return;
     case NODE_METHOD_CALL:
-        c_rename_main_refs(n->method_call.obj);
+        c_rename_refs(n->method_call.obj);
         for (int i = 0; i < n->method_call.args.len; i++)
-            c_rename_main_refs(n->method_call.args.items[i]);
+            c_rename_refs(n->method_call.args.items[i]);
         return;
     case NODE_INDEX:
-        c_rename_main_refs(n->index.obj);
-        c_rename_main_refs(n->index.index);
+        c_rename_refs(n->index.obj);
+        c_rename_refs(n->index.index);
         return;
-    case NODE_FIELD:      c_rename_main_refs(n->field.obj); return;
+    case NODE_FIELD:      c_rename_refs(n->field.obj); return;
     case NODE_TRY:
-        c_rename_main_refs(n->try_.body);
-        c_rename_main_refs(n->try_.finally_block);
+        c_rename_refs(n->try_.body);
+        c_rename_refs(n->try_.finally_block);
         for (int i = 0; i < n->try_.catch_arms.len; i++)
-            c_rename_main_refs(n->try_.catch_arms.items[i].body);
+            c_rename_refs(n->try_.catch_arms.items[i].body);
         return;
-    case NODE_THROW:      c_rename_main_refs(n->throw_.value); return;
+    case NODE_THROW:      c_rename_refs(n->throw_.value); return;
     case NODE_MATCH:
-        c_rename_main_refs(n->match.subject);
+        c_rename_refs(n->match.subject);
         for (int i = 0; i < n->match.arms.len; i++)
-            c_rename_main_refs(n->match.arms.items[i].body);
+            c_rename_refs(n->match.arms.items[i].body);
         return;
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
-            c_rename_main_refs(n->lit_array.elems.items[i]);
-        c_rename_main_refs(n->lit_array.repeat_val);
-        c_rename_main_refs(n->lit_array.repeat_cnt);
+            c_rename_refs(n->lit_array.elems.items[i]);
+        c_rename_refs(n->lit_array.repeat_val);
+        c_rename_refs(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
-            c_rename_main_refs(n->lit_map.keys.items[i]);
+            c_rename_refs(n->lit_map.keys.items[i]);
         for (int i = 0; i < n->lit_map.vals.len; i++)
-            c_rename_main_refs(n->lit_map.vals.items[i]);
+            c_rename_refs(n->lit_map.vals.items[i]);
         return;
-    case NODE_AWAIT:      c_rename_main_refs(n->await_.expr); return;
-    case NODE_SPAWN:      c_rename_main_refs(n->spawn_.expr); return;
-    case NODE_NURSERY:    c_rename_main_refs(n->nursery_.body); return;
+    case NODE_AWAIT:      c_rename_refs(n->await_.expr); return;
+    case NODE_SPAWN:      c_rename_refs(n->spawn_.expr); return;
+    case NODE_NURSERY:    c_rename_refs(n->nursery_.body); return;
     case NODE_RANGE:
-        c_rename_main_refs(n->range.start);
-        c_rename_main_refs(n->range.end);
+        c_rename_refs(n->range.start);
+        c_rename_refs(n->range.end);
         return;
-    case NODE_DEFER:      c_rename_main_refs(n->defer_.body); return;
+    case NODE_DEFER:      c_rename_refs(n->defer_.body); return;
     case NODE_INTERP_STRING:
         for (int i = 0; i < n->lit_string.parts.len; i++)
-            c_rename_main_refs(n->lit_string.parts.items[i]);
+            c_rename_refs(n->lit_string.parts.items[i]);
         return;
-    case NODE_YIELD:      c_rename_main_refs(n->yield_.value); return;
+    case NODE_YIELD:      c_rename_refs(n->yield_.value); return;
     default: return;
     }
+}
+
+static void c_rename_main_refs(Node *n) {
+    g_rename_from[0] = "main";
+    g_rename_to[0] = "__user_main";
+    g_n_renames = 1;
+    c_rename_refs(n);
+    g_n_renames = 0;
 }
 
 /* AST walker that strips `await x`/`spawn x`/`nursery {body}` markers
@@ -6853,13 +7054,22 @@ static void c_ns_add(const char *name) {
  * CALL of the value at the field). Without this, the C method
  * dispatcher tries to invoke `.shout` directly on a map and either
  * returns null or traps. */
+/* `ns`, or a field chain under it (`geom.deep` for a nested module) */
+static int c_is_ns_path(Node *n) {
+    while (n && VAL_TAG(n) == NODE_FIELD) n = n->field.obj;
+    return n && VAL_TAG(n) == NODE_IDENT && c_is_ns_name(n->ident.name);
+}
+
 static void c_rewrite_ns_method_calls(Node *n) {
     if (!n) return;
     switch (VAL_TAG(n)) {
+    case NODE_IMPL_DECL:
+        for (int i = 0; i < n->impl_decl.members.len; i++)
+            c_rewrite_ns_method_calls(n->impl_decl.members.items[i]);
+        return;
     case NODE_METHOD_CALL: {
         Node *obj = n->method_call.obj;
-        if (obj && VAL_TAG(obj) == NODE_IDENT &&
-            c_is_ns_name(obj->ident.name)) {
+        if (c_is_ns_path(obj)) {
             Node *fld = node_new(NODE_FIELD, span_zero());
             fld->field.obj = obj;
             fld->field.name = xs_strdup(n->method_call.method);
@@ -7088,7 +7298,8 @@ static void c_lower_use_stmt(Node *u, NodeList *out_stmts) {
                     strcmp(st->class_decl.name, locals[i]) == 0) { is_type_name = 1; break; }
             }
             if (is_type_name) {
-                nodelist_push(&map->lit_map.vals, mkc_str_lit(locals[i]));
+                /* emitted as a type value: prints as <struct Point> */
+                nodelist_push(&map->lit_map.vals, mkc_ident(locals[i]));
             } else {
                 nodelist_push(&map->lit_map.vals, mkc_ident(locals[i]));
             }
@@ -7113,6 +7324,135 @@ static void c_reset_use_state(void) {
     for (int i = 0; i < g_n_c_ns_names; i++) free((char*)g_c_ns_names[i]);
     g_n_c_ns_names = 0;
     g_c_src_dir[0] = '\0';
+}
+
+/* `module M { fn f() ... let c = ... }` becomes top-level `__M_f` /
+ * `__M_c` plus `let M = #{ "f": __M_f, "c": __M_c }`, registered as a
+ * namespace so `M.f(x)` turns into a call through the map like a `use`
+ * import. References between members inside the module are renamed to
+ * the prefixed names; nested modules nest the prefix. */
+static const char *c_module_member_name(Node *st) {
+    if (!st) return NULL;
+    switch (VAL_TAG(st)) {
+    case NODE_FN_DECL:     return st->fn_decl.name;
+    case NODE_LET:
+    case NODE_VAR:         return (!st->let.pattern || VAL_TAG(st->let.pattern) == NODE_PAT_IDENT)
+                               ? st->let.name : NULL;
+    case NODE_CONST:       return st->const_.name;
+    case NODE_MODULE_DECL: return st->module_decl.name;
+    default:               return NULL;
+    }
+}
+
+static void c_lower_module(Node *m, const char *prefix, const char *bind_as, NodeList *out) {
+    NodeList *body = &m->module_decl.body;
+    int saved = g_n_renames;
+    char buf[512];
+    /* every member name, prefixed, is visible to every member */
+    for (int i = 0; i < body->len && g_n_renames < MAX_C_RENAMES; i++) {
+        const char *nm = c_module_member_name(body->items[i]);
+        if (!nm) continue;
+        snprintf(buf, sizeof buf, "%s%s", prefix, nm);
+        g_rename_from[g_n_renames] = xs_strdup(nm);
+        g_rename_to[g_n_renames] = xs_strdup(buf);
+        g_n_renames++;
+    }
+    Node *map = node_new(NODE_LIT_MAP, span_zero());
+    map->lit_map.keys = nodelist_new();
+    map->lit_map.vals = nodelist_new();
+    for (int i = 0; i < body->len; i++) {
+        Node *st = body->items[i];
+        if (!st) continue;
+        const char *nm = c_module_member_name(st);
+        if (!nm) {
+            c_rename_refs(st);
+            nodelist_push(out, st);
+            continue;
+        }
+        snprintf(buf, sizeof buf, "%s%s", prefix, nm);
+        char *full = xs_strdup(buf);
+        nodelist_push(&map->lit_map.keys, mkc_str_lit(nm));
+        nodelist_push(&map->lit_map.vals, mkc_ident(full));
+        if (VAL_TAG(st) == NODE_MODULE_DECL) {
+            char inner[512];
+            snprintf(inner, sizeof inner, "%s%s_", prefix, nm);
+            c_lower_module(st, inner, full, out);
+            free(full);
+            continue;
+        }
+        c_rename_refs(st);
+        if (VAL_TAG(st) == NODE_FN_DECL) {
+            free(st->fn_decl.name);
+            st->fn_decl.name = full;
+        } else if (VAL_TAG(st) == NODE_CONST) {
+            free(st->const_.name);
+            st->const_.name = full;
+        } else {
+            free(st->let.name);
+            st->let.name = full;
+        }
+        nodelist_push(out, st);
+    }
+    for (int r = saved; r < g_n_renames; r++) {
+        free((char*)g_rename_from[r]);
+        free((char*)g_rename_to[r]);
+    }
+    g_n_renames = saved;
+    nodelist_push(out, mkc_let(bind_as, map, 0));
+    c_ns_add(bind_as);
+}
+
+/* `let P = Point` (or `let P = util.Point`) makes P another name for the
+ * type: `P { ... }` builds a Point. Type names have no runtime value
+ * in this target, so the binding holds the name as a string, like the
+ * `use` namespace entries for types. */
+static void c_resolve_type_aliases(Node *program) {
+    NodeList *stmts = &program->program.stmts;
+    const char *types[256];
+    int ntypes = 0;
+    for (int i = 0; i < stmts->len && ntypes < 256; i++) {
+        Node *st = stmts->items[i];
+        if (!st) continue;
+        if (VAL_TAG(st) == NODE_STRUCT_DECL && st->struct_decl.name) types[ntypes++] = st->struct_decl.name;
+        else if (VAL_TAG(st) == NODE_CLASS_DECL && st->class_decl.name) types[ntypes++] = st->class_decl.name;
+    }
+    if (ntypes == 0) return;
+    int saved = g_n_renames;
+    for (int i = 0; i < stmts->len; i++) {
+        Node *st = stmts->items[i];
+        if (!st) continue;
+        const char *name = NULL;
+        Node **valp = NULL;
+        if ((VAL_TAG(st) == NODE_LET || VAL_TAG(st) == NODE_VAR) && st->let.name &&
+            (!st->let.pattern || VAL_TAG(st->let.pattern) == NODE_PAT_IDENT)) {
+            name = st->let.name; valp = &st->let.value;
+        } else if (VAL_TAG(st) == NODE_CONST && st->const_.name) {
+            name = st->const_.name; valp = &st->const_.value;
+        }
+        if (!name || !valp || !*valp) continue;
+        Node *v = *valp;
+        const char *tname = NULL;
+        if (VAL_TAG(v) == NODE_IDENT) tname = v->ident.name;
+        else if (VAL_TAG(v) == NODE_FIELD) tname = v->field.name;
+        int is_type = 0;
+        for (int k = 0; tname && k < ntypes; k++)
+            if (strcmp(types[k], tname) == 0) { is_type = 1; break; }
+        if (!is_type || strcmp(name, tname) == 0 || g_n_renames >= MAX_C_RENAMES) continue;
+        g_rename_from[g_n_renames] = xs_strdup(name);
+        g_rename_to[g_n_renames] = xs_strdup(tname);
+        g_n_renames++;
+        (void)valp;
+    }
+    if (g_n_renames > saved) {
+        g_c_rename_paths_only = 1;
+        c_rename_refs(program);
+        g_c_rename_paths_only = 0;
+    }
+    for (int r = saved; r < g_n_renames; r++) {
+        free((char*)g_rename_from[r]);
+        free((char*)g_rename_to[r]);
+    }
+    g_n_renames = saved;
 }
 
 /* Top-level lowering driver. Mutates the program AST in place. */
@@ -7168,10 +7508,32 @@ static void c_lower_program(Node *program, const char *src_filename) {
     if (has_use) {
         free(program->program.stmts.items);
         program->program.stmts = new_stmts;
-        c_rewrite_ns_method_calls(program);
     } else {
         free(new_stmts.items);
     }
+    /* modules, including ones a `use` just spliced in */
+    int has_module = 0;
+    for (int i = 0; i < program->program.stmts.len; i++) {
+        Node *st = program->program.stmts.items[i];
+        if (st && VAL_TAG(st) == NODE_MODULE_DECL) { has_module = 1; break; }
+    }
+    if (has_module) {
+        NodeList lowered = nodelist_new();
+        for (int i = 0; i < program->program.stmts.len; i++) {
+            Node *st = program->program.stmts.items[i];
+            if (st && VAL_TAG(st) == NODE_MODULE_DECL && st->module_decl.name) {
+                char prefix[300];
+                snprintf(prefix, sizeof prefix, "__%s_", st->module_decl.name);
+                c_lower_module(st, prefix, st->module_decl.name, &lowered);
+                continue;
+            }
+            nodelist_push(&lowered, st);
+        }
+        free(program->program.stmts.items);
+        program->program.stmts = lowered;
+    }
+    c_resolve_type_aliases(program);
+    if (has_use || has_module) c_rewrite_ns_method_calls(program);
 
     /* Phase 3a: copy trait default-method bodies into impls that
      * don't override them so call sites see a real `Type_method`. */
@@ -7278,8 +7640,9 @@ char *transpile_c(Node *program, const char *filename) {
     /* Lower the AST first so the codegen sees only constructs it
      * already handles: no async markers, no NODE_AWAIT/SPAWN/NURSERY
      * wrappers, no generator fns, no `use` imports. */
-    c_lower_program(program, filename);
     purity_analyze(program);
+    c_lower_program(program, filename);
+    purity_reanalyze(program);
 
     const char *unsupported = find_unsupported_for_c(program);
     if (unsupported) {
@@ -7920,6 +8283,27 @@ char *transpile_c(Node *program, const char *filename) {
         "                if (has_args) snprintf(buf + pos, 4096 - pos, \")\");\n"
         "                return buf;\n"
         "            }\n"
+        "            /* a type used as a value: <struct Point> */\n"
+        "            const char *tk = NULL, *tn = NULL, *ity = NULL;\n"
+        "            for (int i = 0; i < m->len; i++) {\n"
+        "                if (m->vals[i].tag != 2) continue;\n"
+        "                if (strcmp(m->keys[i], \"__xs_typeval\") == 0) tk = m->vals[i].s;\n"
+        "                else if (strcmp(m->keys[i], \"__xs_name\") == 0) tn = m->vals[i].s;\n"
+        "                else if (strcmp(m->keys[i], \"__type__\") == 0) ity = m->vals[i].s;\n"
+        "            }\n"
+        "            if (tk && tn) { snprintf(buf, 4096, \"<%s %s>\", tk, tn); return buf; }\n"
+        "            /* struct / class instance: Point { x: 3, y: 4 } */\n"
+        "            if (ity) {\n"
+        "                int pos = snprintf(buf, 4096, \"%s {\", ity);\n"
+        "                int any = 0;\n"
+        "                for (int i = 0; i < m->len && pos < 4096 - 64; i++) {\n"
+        "                    if (strcmp(m->keys[i], \"__type__\") == 0 || m->vals[i].tag == 8) continue;\n"
+        "                    pos += snprintf(buf + pos, 4096 - pos, \"%s %s: %s\", any ? \",\" : \"\", m->keys[i], xs_to_str(m->vals[i]));\n"
+        "                    any = 1;\n"
+        "                }\n"
+        "                snprintf(buf + pos, 4096 - pos, any ? \" }\" : \"}\");\n"
+        "                return buf;\n"
+        "            }\n"
         "            int pos = 0;\n"
         "            pos += snprintf(buf + pos, 4096 - pos, \"{\");\n"
         "            for (int i = 0; i < m->len && pos < 4096 - 64; i++) {\n"
@@ -8528,6 +8912,16 @@ char *transpile_c(Node *program, const char *filename) {
         "    return 0.0;\n"
         "}\n\n"
         "static xs_val xs_type(xs_val v) {\n"
+        "    if (v.tag == 6 && v.p) {\n"
+        "        xs_hmap *m = (xs_hmap*)v.p;\n"
+        "        const char *nm = NULL;\n"
+        "        for (int i = 0; i < m->len; i++) {\n"
+        "            if (m->vals[i].tag != 2) continue;\n"
+        "            if (strcmp(m->keys[i], \"__type__\") == 0 || strcmp(m->keys[i], \"_type\") == 0 ||\n"
+        "                strcmp(m->keys[i], \"__xs_name\") == 0) nm = m->vals[i].s;\n"
+        "        }\n"
+        "        if (nm) return XS_STR((char*)nm);\n"
+        "    }\n"
         "    static const char *names[] = {\"int\",\"float\",\"str\",\"bool\",\"null\",\"array\",\"map\",\"channel\"};\n"
         "    if (v.tag == 8) return XS_STR(\"fn\");\n"
         "    if (v.tag == XS_DUR_TAG) return XS_STR(\"duration\");\n"
@@ -8737,9 +9131,12 @@ char *transpile_c(Node *program, const char *filename) {
         "    if (s.tag != 2 || !s.s) return (xs_val){.tag=4};\n"
         "    return XS_FLOAT(atof(s.s));\n"
         "}\n\n"
+        "static xs_val xs_type(xs_val v);\n"
         "static xs_val xs_is_type(xs_val v, const char *t) {\n"
         "    static const char *tags[] = {\"int\",\"float\",\"str\",\"bool\",\"null\",\"array\",\"map\"};\n"
         "    if (v.tag >= 0 && v.tag < 7 && strcmp(tags[v.tag], t) == 0) return XS_BOOL(1);\n"
+        "    /* a struct / class instance or enum value is its type */\n"
+        "    if (v.tag == 6) { xs_val n = xs_type(v); if (n.tag == 2 && n.s && strcmp(n.s, t) == 0) return XS_BOOL(1); }\n"
         "    return XS_BOOL(0);\n"
         "}\n\n"
         "/* array sort */\n"

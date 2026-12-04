@@ -177,7 +177,7 @@ diffs the three outputs.
 | Algebraic effects (multi-shot resume) | not yet (needs delimited continuations) |
 | Plugins | not supported (requires runtime) |
 
-Conformance suite: **16 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT byte-for-byte. Not yet: c17 (a `module` declared inside a `use`d file, reached from that file's methods) and c18 (`__pure?` purity introspection). The regression corpus passes in full under gcc, clang and MinGW.
+Conformance suite: **18 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT byte-for-byte. The regression corpus passes in full under gcc, clang and MinGW.
 
 ## JavaScript Transpiler
 
@@ -227,21 +227,19 @@ methods, higher-order array methods (`.map` / `.filter` / `.reduce`
 / `.fold` / `.each` / `.some` / `.every` / `.find` / `.sort_with`
 / `.flat_map` / `.group_by` / `.partition` / `.sum` / `.product`
 / `.min_by` / `.max_by` / `.count`), string iteration (`.chars` /
-`.bytes` / `.lines` / `.graphemes`), bigints for `+` / `*` / `==` and printing,
+`.bytes` / `.lines` / `.graphemes`), 64-bit ints like the other backends,
 stdlib `import` (math / json / fs / time), cross-file `use "..."`
 with `as` rename and selective destructure, reactive `bind`
 (one-shot, no recompute).
 
-Ints are 32-bit cells that promote to decimal-string bigints, and
-those bigints don't yet support `-`, `/`, `%`, `//`, ordering or the
-bitwise operators: `10000000000 - 1` comes out wrong. Programs that do
-arithmetic past 32 bits want `--emit c` or the runtime build.
+Past 64 bits a value becomes a decimal-string bigint, as on the C
+target, and those bigints only add, multiply, compare for equality
+and print.
 
-Conformance suite: **16 / 18 PASS** under `wasmtime`, matching
-interpreter / VM / JIT output byte-for-byte; c17 and c18 fail for the
-same reasons as under `--emit c`. The `make wasm` runtime build remains
-the production browser path; `--emit wasm` is a working AOT path for
-programs inside those limits.
+Conformance suite: **18 / 18 PASS** under `wasmtime`, matching
+interpreter / VM / JIT output byte-for-byte. The `make wasm` runtime
+build remains the production browser path; `--emit wasm` is a viable
+AOT path for programs that stay inside 64-bit ints.
 
 ## Tooling
 

@@ -1459,6 +1459,18 @@ struct Vec3 { x, y, z }
 
 Fields are always named when building a struct. `Point { 10, 20 }` is a parse error, as is `let p = Point { 10 }`, which says so rather than quietly binding `p` to the type and leaving `{ 10 }` as a separate block.
 
+An instance prints with its type and fields in declaration order, and a type itself is a value that prints as `<struct Point>` (`<class Pet>`, `<enum Color>` for the others). Binding a type to another name gives another way to build it:
+
+```xs
+let p = Point { y: 2, x: 1 }
+println(p)                      -- Point { x: 1, y: 2 }
+println(type(p))                -- Point
+println(Point)                  -- <struct Point>
+
+let P = Point
+println(P { x: 5, y: 6 })       -- Point { x: 5, y: 6 }
+```
+
 ### Impl Blocks
 
 Add methods to structs with `impl`:
@@ -2404,12 +2416,22 @@ list is the one and only mechanism for marking a public surface.
 
 ```xs
 module Utils {
+    let factor = 3
+    fn triple(x) { return x * factor }
+    fn sextuple(x) { return double(triple(x)) }   -- members see each other
     fn double(x) { return x * 2 }
-    fn triple(x) { return x * 3 }
+    module text {
+        fn shout(s) { return s.upper() }
+    }
 }
-println(Utils.double(5))         -- 10
 println(Utils.triple(4))         -- 12
+println(Utils.sextuple(1))       -- 6
+println(Utils.factor)            -- 3
+println(Utils.text.shout("hi"))  -- HI
 ```
+
+Functions inside a module can call each other in any order, like
+top-level functions; a module's `let`s are used after they're declared.
 
 ---
 
@@ -2488,7 +2510,7 @@ loop {
 
 | Function | Description |
 |----------|-------------|
-| `type(val)` | Type name lowercase: `"int"`, `"str"`, `"array"`, etc. |
+| `type(val)` | Type name: `"int"`, `"str"`, `"array"`, etc., or the struct, class or enum name (`"Point"`) |
 | `typeof(val)` | Alias for `type()` |
 | `type_of(val)` | Type name capitalized: `"Int"`, `"Str"`, `"Array"`, etc. |
 | `is_null(val)` | Check if null |

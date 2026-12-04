@@ -114,16 +114,18 @@ static int local_add(CompilerScope *scope, const char *name) {
     return l->slot;
 }
 
-/* Slot for a let / var / const being declared. At the top level of the
-   program the name may already have a slot reserved by the hoisting in
-   NODE_PROGRAM, which fns compiled earlier have captured; use that one. */
+/* Slot for a declaration. At the top level of the program, or of a
+   `module` body, the name may already have a slot reserved up front
+   (NODE_PROGRAM / NODE_MODULE_DECL) that members compiled earlier have
+   captured; use that one. */
 static int local_for_decl(CompilerScope *scope, const char *name) {
-    if (scope->enclosing == NULL && scope->scope_depth == 0) {
+    {
         int newest = -1;
         for (int i = scope->n_locals - 1; i >= 0; i--) {
             if (strcmp(scope->locals[i].name, name) != 0) continue;
             if (newest < 0) newest = i;
-            if (!scope->locals[i].reserved) continue;
+            if (!scope->locals[i].reserved || scope->locals[i].depth != scope->scope_depth)
+                continue;
             if (i == newest) return scope->locals[i].slot;
             /* something in between (a match arm's binding, say) took the
                name since; point the name back at the reserved slot so the
@@ -1563,7 +1565,10 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         const char *path = n->struct_init.path ? n->struct_init.path : "struct";
         int cnt = n->struct_init.fields.len;
 
-        emit_a(c, OP_LOAD_GLOBAL, emit_global_name(c, path));
+        /* resolve the type like any other name: `let P = Point` lives in
+           a local slot, and `P { ... }` has to build a Point */
+        if (strstr(path, "::")) emit_a(c, OP_LOAD_GLOBAL, emit_global_name(c, path));
+        else compile_name_load(c, path);
         int path_k = emit_global_name(c, path);
         emit(c, MAKE_A(OP_MAKE_INST, 0, (uint16_t)(unsigned)path_k));
         int inst_slot = local_add_hidden(c);
@@ -2264,7 +2269,10 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                 emit_make_closure(c, inner_idx);
             }
         }
-        emit(c, MAKE_B(OP_MAKE_MAP, 0, 0, (uint8_t)(unsigned)nvariants));
+        /* marks the map as the enum type, for printing */
+        emit_const(c, xs_str("__enum"));
+        emit_const(c, xs_str(n->enum_decl.name));
+        emit(c, MAKE_B(OP_MAKE_MAP, 0, 0, (uint8_t)(unsigned)(nvariants + 1)));
         if (want_value) emit(c, MAKE_A(OP_DUP, 0, 0));
         compile_name_store(c, n->enum_decl.name);
         return;
@@ -2454,6 +2462,25 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         scope_begin(c);
         int mod_start_locals = c->current->n_locals;
 
+        /* Reserve a slot per member first so members can refer to each
+           other in any order and nested modules land in this module's
+           map instead of a global. */
+        for (int mi = 0; mi < n->module_decl.body.len; mi++) {
+            Node *item = n->module_decl.body.items[mi];
+            const char *nm = NULL;
+            if (!item) continue;
+            if (VAL_TAG(item) == NODE_FN_DECL) nm = item->fn_decl.name;
+            else if (VAL_TAG(item) == NODE_MODULE_DECL) nm = item->module_decl.name;
+            else if (VAL_TAG(item) == NODE_CONST) nm = item->const_.name;
+            else if ((VAL_TAG(item) == NODE_LET || VAL_TAG(item) == NODE_VAR) &&
+                     (!item->let.pattern || VAL_TAG(item->let.pattern) == NODE_PAT_IDENT))
+                nm = item->let.name;
+            if (!nm) continue;
+            int slot = local_add(c->current, nm);
+            c->current->locals[c->current->n_locals - 1].reserved = 1;
+            emit(c, MAKE_A(OP_DEL_LOCAL, 1, (uint16_t)slot));
+        }
+
         for (int mi = 0; mi < n->module_decl.body.len; mi++) {
             Node *item = n->module_decl.body.items[mi];
             if (VAL_TAG(item) == NODE_FN_DECL && item->fn_decl.name) {
@@ -2464,7 +2491,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                     inner->arity = -(inner->arity + 1);
                 }
                 emit_make_closure(c, fidx);
-                int slot = local_add(c->current, item->fn_decl.name);
+                int slot = local_for_decl(c->current, item->fn_decl.name);
                 emit_a(c, OP_STORE_LOCAL, slot);
             } else if (VAL_TAG(item) == NODE_LET || VAL_TAG(item) == NODE_VAR) {
                 compile_node(c, item, 0);

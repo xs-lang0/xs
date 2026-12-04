@@ -3014,8 +3014,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 Value *fields = map_get(callee->map, "__fields");
                 if (fields && VAL_TAG(fields) == XS_MAP) {
                     Value *inst = xs_map_new();
-                    for (int j = 0; j < fields->map->cap; j++)
-                        if (fields->map->keys[j]) {
+                    for (int oi = 0; oi < fields->map->len; oi++) {
+                        int j = fields->map->order[oi];
+                        if (j >= 0 && j < fields->map->cap && fields->map->keys[j]) {
                             Value *fv = fields->map->vals[j];
                             /* mutable defaults are templates; clone per
                                instance so two instances don't share. */
@@ -3026,6 +3027,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             if (fv && (VAL_TAG(fv) == XS_ARRAY || VAL_TAG(fv) == XS_MAP))
                                 value_decref(cv);
                         }
+                    }
                     Value *methods = map_get(callee->map, "__methods");
                     if (methods && VAL_TAG(methods) == XS_MAP)
                         for (int j = 0; j < methods->map->cap; j++)
@@ -4489,8 +4491,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                          ? map_get(methods->map, "init") : NULL;
                         Value *inst = xs_map_new();
                         if (fields && VAL_TAG(fields) == XS_MAP) {
-                            for (int j = 0; j < fields->map->cap; j++) {
-                                if (!fields->map->keys[j]) continue;
+                            for (int oi = 0; oi < fields->map->len; oi++) {
+                                int j = fields->map->order[oi];
+                                if (j < 0 || j >= fields->map->cap || !fields->map->keys[j]) continue;
                                 Value *fv = fields->map->vals[j];
                                 Value *cv = (fv && (VAL_TAG(fv) == XS_ARRAY ||
                                                     VAL_TAG(fv) == XS_MAP))
@@ -7315,10 +7318,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             Value *cls_val = POP();
             Value *inst = xs_map_new();
             if (VAL_TAG(cls_val) == XS_MAP || VAL_TAG(cls_val) == XS_MODULE) {
+                /* the type's own name, not the spelling at the literal:
+                   `P { ... }` after `let P = Point` is a Point */
+                Value *own = map_get(cls_val->map, "__type");
+                if (!own || VAL_TAG(own) != XS_STR) own = map_get(cls_val->map, "__name");
+                if (own && VAL_TAG(own) == XS_STR && own->s && own->s[0]) cls_name = own->s;
                 Value *fields = map_get(cls_val->map, "__fields");
                 if (fields && VAL_TAG(fields) == XS_MAP) {
-                    for (int j = 0; j < fields->map->cap; j++) {
-                        if (fields->map->keys[j]) {
+                    /* declaration order, so instances print like the
+                       interpreter's: `Pet { name: rex, age: 3 }` */
+                    for (int oi = 0; oi < fields->map->len; oi++) {
+                        int j = fields->map->order[oi];
+                        if (j >= 0 && j < fields->map->cap && fields->map->keys[j]) {
                             Value *fv = fields->map->vals[j];
                             /* Mutable defaults must be cloned per instance
                                so two instances don't share the same array
@@ -7389,12 +7400,25 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 Value *base_fields = map_get(base->map, "__fields");
                 Value *child_fields = map_get(child->map, "__fields");
                 if (base_fields && VAL_TAG(base_fields) == XS_MAP && child_fields && VAL_TAG(child_fields) == XS_MAP) {
-                    for (int j = 0; j < base_fields->map->cap; j++) {
-                        if (base_fields->map->keys[j] &&
-                            !map_get(child_fields->map, base_fields->map->keys[j]))
-                            map_set(child_fields->map, base_fields->map->keys[j],
-                                    value_incref(base_fields->map->vals[j]));
+                    /* base fields first, then the child's own, in
+                       declaration order (an override keeps the base's
+                       position), as in the interpreter */
+                    Value *merged = xs_map_new();
+                    XSMap *bm = base_fields->map, *cm = child_fields->map;
+                    for (int oi = 0; oi < bm->len; oi++) {
+                        int j = bm->order[oi];
+                        if (j < 0 || j >= bm->cap || !bm->keys[j]) continue;
+                        Value *own = map_get(cm, bm->keys[j]);
+                        map_set(merged->map, bm->keys[j], own ? own : bm->vals[j]);
                     }
+                    for (int oi = 0; oi < cm->len; oi++) {
+                        int j = cm->order[oi];
+                        if (j < 0 || j >= cm->cap || !cm->keys[j]) continue;
+                        if (!map_get(merged->map, cm->keys[j]))
+                            map_set(merged->map, cm->keys[j], cm->vals[j]);
+                    }
+                    map_set(child->map, "__fields", merged);
+                    value_decref(merged);
                 }
                 Value *base_methods = map_get(base->map, "__methods");
                 Value *child_methods = map_get(child->map, "__methods");

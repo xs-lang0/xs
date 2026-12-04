@@ -9749,6 +9749,7 @@ void interp_exec(Interp *i, Node *stmt) {
     case NODE_STRUCT_DECL: {
         XSClass *cls = xs_calloc(1, sizeof(XSClass));
         cls->name           = xs_strdup(stmt->struct_decl.name);
+        cls->is_struct      = 1;
         cls->fields         = map_new();
         cls->methods        = map_new();
         cls->static_methods = map_new();
@@ -9807,6 +9808,7 @@ void interp_exec(Interp *i, Node *stmt) {
             }
         }
 
+        map_take(enum_map, "__enum", xs_str(stmt->enum_decl.name));
         Value *mod = xs_module(enum_map);
         env_define(i->env, stmt->enum_decl.name, mod, 1);
         value_decref(mod);

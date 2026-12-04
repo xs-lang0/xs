@@ -253,7 +253,9 @@ static int strtab_add(StringTable *st, const char *s) {
     }
     if (st->count >= MAX_STRINGS) return 0;
     int off = st->total_len;
-    st->strs[st->count] = s;
+    /* a copy: callers build some strings (enum paths) in reused
+       buffers, and the table is only written out at the end */
+    st->strs[st->count] = xs_strdup(s);
     st->offsets[st->count] = off;
     st->lengths[st->count] = len;
     st->count++;
@@ -272,7 +274,9 @@ static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
     }
     if (st->count >= MAX_STRINGS) { *out_len = 0; return 0; }
     int off = st->total_len;
-    st->strs[st->count] = s;
+    /* a copy: callers build some strings (enum paths) in reused
+       buffers, and the table is only written out at the end */
+    st->strs[st->count] = xs_strdup(s);
     st->offsets[st->count] = off;
     st->lengths[st->count] = len;
     st->count++;
@@ -392,8 +396,12 @@ static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
 #define RT_DUR_NS        (NUM_IMPORTS + 86)
 #define RT_DUR_TO_STR    (NUM_IMPORTS + 87)
 #define RT_INPUT         (NUM_IMPORTS + 88)
+#define RT_TYPE_NAME     (NUM_IMPORTS + 89)
+#define RT_STRUCT_FNAME  (NUM_IMPORTS + 90)
+#define RT_OBJ_TO_STR    (NUM_IMPORTS + 91)
+#define RT_INT_OP        (NUM_IMPORTS + 92)
 
-#define NUM_RT_FUNCS     89
+#define NUM_RT_FUNCS     93
 #define USER_FUNC_BASE   (NUM_IMPORTS + NUM_RT_FUNCS)
 
 /* ========================================================================
@@ -1598,6 +1606,39 @@ static void emit_struct_field_access(WasmBuf *code, CompilerCtx *ctx, int obj_lo
     buf_byte(code, OP_END);
 }
 
+/* class names of the program, for wasm_type_kind */
+#define WASM_MAX_CLASS_NAMES 128
+static char *g_wasm_class_names[WASM_MAX_CLASS_NAMES];
+static Node *g_wasm_class_decls[WASM_MAX_CLASS_NAMES];
+static int g_wasm_n_class_names = 0;
+
+/* "struct" / "class" / "enum" when `name` is a type declared in the
+   program, else NULL */
+static const char *wasm_type_kind(CompilerCtx *ctx, const char *name) {
+    if (!name) return NULL;
+    for (int i = 0; i < g_wasm_n_class_names; i++)
+        if (strcmp(g_wasm_class_names[i], name) == 0) return "class";
+    if (ctx->structs && struct_layouts_find(ctx->structs, name) >= 0) return "struct";
+    for (int i = 0; ctx->enums && i < ctx->enums->count; i++)
+        if (ctx->enums->layouts[i].name && strcmp(ctx->enums->layouts[i].name, name) == 0) return "enum";
+    return NULL;
+}
+
+/* `Color.Red` / `Shape.Circle(r)`: an enum name and one of its
+   variants, which is the same as `Color::Red` / `Shape::Circle(r)` */
+static Node *wasm_enum_scope_for(CompilerCtx *ctx, Node *obj, const char *variant) {
+    if (!obj || VAL_TAG(obj) != NODE_IDENT || !variant || !ctx->enums) return NULL;
+    char path[512];
+    snprintf(path, sizeof path, "%s::%s", obj->ident.name, variant);
+    if (enum_variant_tag(ctx->enums, path) < 0) return NULL;
+    Node *sc = node_new(NODE_SCOPE, span_zero());
+    sc->scope.nparts = 2;
+    sc->scope.parts = xs_malloc(2 * sizeof(char *));
+    sc->scope.parts[0] = xs_strdup(obj->ident.name);
+    sc->scope.parts[1] = xs_strdup(variant);
+    return sc;
+}
+
 static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!node) {
         emit_null(code);
@@ -1610,7 +1651,17 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
 
     case NODE_LIT_INT:
         if (node->lit_int.ival > 2147483647LL || node->lit_int.ival < -2147483648LL) {
-            /* Overflows i32: store as bigint via decimal-string payload. */
+            /* Past 32 bits: an int cell with the full value at offset 8 */
+            int cell = locals_add(locals, "__i64lit");
+            emit_int_val(code, (int32_t)(uint32_t)(uint64_t)node->lit_int.ival);
+            emit_local_tee(code, cell);
+            emit_i32(code, 8);
+            buf_byte(code, OP_I32_ADD);
+            buf_byte(code, OP_I64_CONST);
+            buf_leb128_s64(code, node->lit_int.ival);
+            buf_byte(code, 0x37); buf_leb128_u(code, 3); buf_leb128_u(code, 0);
+            emit_local_get(code, cell);
+        } else if (0) {
             char buf[64];
             snprintf(buf, sizeof(buf), "%lld", (long long)node->lit_int.ival);
             int slen = 0;
@@ -1895,7 +1946,24 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                         }
                     }
                 }
-                if (!found_capture) {
+                const char *tkind = found_capture ? NULL : wasm_type_kind(ctx, node->ident.name);
+                if (tkind) {
+                    /* a type used as a value: prints as <struct Point> */
+                    int tv = locals_add(locals, "__typeval");
+                    emit_call(code, RT_MAP_NEW);
+                    emit_local_set(code, tv);
+                    const char *kv[4] = { "__xs_typeval", tkind, "__xs_name", node->ident.name };
+                    for (int k = 0; k < 4; k += 2) {
+                        emit_local_get(code, tv);
+                        int l1 = 0, l2 = 0;
+                        int o1 = strtab_add_with_len(ctx->strtab, kv[k], &l1);
+                        emit_str_val(code, o1, l1);
+                        int o2 = strtab_add_with_len(ctx->strtab, kv[k + 1], &l2);
+                        emit_str_val(code, o2, l2);
+                        emit_call(code, RT_MAP_SET);
+                    }
+                    emit_local_get(code, tv);
+                } else if (!found_capture) {
                     /* Unknown variable - return null */
                     emit_null(code);
                 }
@@ -1985,6 +2053,14 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 emit_i32(code, TAG_BOOL);
                 emit_local_get(code, t);
                 emit_call(code, RT_VAL_NEW);
+            } else if (tname) {
+                /* a user type: compare names */
+                emit_local_get(code, rv);
+                emit_call(code, RT_TYPE_NAME);
+                int slen = 0;
+                int soff = strtab_add_with_len(ctx->strtab, tname, &slen);
+                emit_str_val(code, soff, slen);
+                emit_call(code, RT_VAL_EQ);
             } else {
                 emit_bool_val(code, 0);
             }
@@ -2417,8 +2493,26 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 break;
             }
             if (strcmp(name, "float") == 0 && nargs >= 1) {
-                /* For now, float conversion is approximate */
+                /* ints and bools become floats; floats and anything else
+                   pass through as before */
+                int fv = locals_add(locals, "__fltv");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_local_tee(code, fv);
+                emit_call(code, RT_VAL_TAG);
+                emit_i32(code, TAG_INT);
+                buf_byte(code, OP_I32_EQ);
+                emit_local_get(code, fv);
+                emit_call(code, RT_VAL_TAG);
+                emit_i32(code, TAG_BOOL);
+                buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_I32_OR);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+                emit_local_get(code, fv);
+                emit_call(code, RT_VAL_F64);
+                emit_call(code, RT_VAL_NEW_F64);
+                buf_byte(code, OP_ELSE);
+                emit_local_get(code, fv);
+                buf_byte(code, OP_END);
                 break;
             }
             if (strcmp(name, "len") == 0 && nargs >= 1) {
@@ -2461,61 +2555,17 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 break;
             }
             if (strcmp(name, "type") == 0 && nargs >= 1) {
-                /* Return the human name for the tag (matches the
-                   interp / vm behaviour). Map: 0=null, 1=bool, 2=int,
-                   3=float, 4=str, 5=array, 6=map, 7=fn, 8=struct,
-                   9=class, 10=tuple, 11=range, 12=bigint. */
-                int tag_local = locals_add(locals, "__typtag");
+                /* the type name: int / str / ... or a struct, class or
+                   enum by name, as the interp / vm report it */
                 compile_expr(node->call.args.items[0], code, locals, ctx);
-                emit_call(code, RT_VAL_TAG);
-                emit_local_set(code, tag_local);
-                static const char *type_names[] = {
-                    "null", "bool", "int", "float", "str", "array",
-                    "map", "fn", "struct", "class", "tuple", "range",
-                    "bigint", "duration"
-                };
-                int n_names = (int)(sizeof(type_names)/sizeof(type_names[0]));
-                for (int t = 0; t < n_names; t++) {
-                    emit_local_get(code, tag_local);
-                    emit_i32(code, t);
-                    buf_byte(code, OP_I32_EQ);
-                    buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
-                    int slen = 0;
-                    int soff = strtab_add_with_len(ctx->strtab, type_names[t], &slen);
-                    emit_str_val(code, soff, slen);
-                    buf_byte(code, OP_ELSE);
-                }
-                /* Unknown tag: fall back to the numeric string. */
-                emit_local_get(code, tag_local);
-                emit_call(code, RT_I32_TO_STR);
-                for (int t = 0; t < n_names; t++) buf_byte(code, OP_END);
+                emit_call(code, RT_TYPE_NAME);
                 break;
             }
             if (strcmp(name, "typeof") == 0 && nargs >= 1) {
-                /* typeof is an alias for type; same string contract. */
-                int tag_local = locals_add(locals, "__topftag");
+                /* the type name: int / str / ... or a struct, class or
+                   enum by name, as the interp / vm report it */
                 compile_expr(node->call.args.items[0], code, locals, ctx);
-                emit_call(code, RT_VAL_TAG);
-                emit_local_set(code, tag_local);
-                static const char *type_names2[] = {
-                    "null", "bool", "int", "float", "str", "array",
-                    "map", "fn", "struct", "class", "tuple", "range",
-                    "bigint", "duration"
-                };
-                int n_names = (int)(sizeof(type_names2)/sizeof(type_names2[0]));
-                for (int t = 0; t < n_names; t++) {
-                    emit_local_get(code, tag_local);
-                    emit_i32(code, t);
-                    buf_byte(code, OP_I32_EQ);
-                    buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
-                    int slen = 0;
-                    int soff = strtab_add_with_len(ctx->strtab, type_names2[t], &slen);
-                    emit_str_val(code, soff, slen);
-                    buf_byte(code, OP_ELSE);
-                }
-                emit_local_get(code, tag_local);
-                emit_call(code, RT_I32_TO_STR);
-                for (int t = 0; t < n_names; t++) buf_byte(code, OP_END);
+                emit_call(code, RT_TYPE_NAME);
                 break;
             }
             if (strcmp(name, "assert") == 0 && nargs >= 1) {
@@ -2855,6 +2905,9 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                        any method has struct_name == name, this is a class
                        constructor call. */
                     int is_class_ctor = 0;
+                    /* a class with fields and no methods is a class too */
+                    for (int k = 0; k < g_wasm_n_class_names && !is_class_ctor; k++)
+                        if (strcmp(g_wasm_class_names[k], name) == 0) is_class_ctor = 1;
                     if (ctx->methods) {
                         for (int k = 0; k < ctx->methods->count; k++) {
                             const char *sn = ctx->methods->items[k].struct_name;
@@ -2879,6 +2932,24 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                             emit_str_val(code, noff, nl);
                         }
                         emit_call(code, RT_MAP_SET);
+                        /* field defaults (`name = "rex"`) before init runs */
+                        for (int ci = 0; ci < g_wasm_n_class_names; ci++) {
+                            if (strcmp(g_wasm_class_names[ci], name) != 0) continue;
+                            Node *cd = g_wasm_class_decls[ci];
+                            for (int mi = 0; mi < cd->class_decl.members.len; mi++) {
+                                Node *fm = cd->class_decl.members.items[mi];
+                                if (!fm || (VAL_TAG(fm) != NODE_LET && VAL_TAG(fm) != NODE_VAR) || !fm->let.name)
+                                    continue;
+                                emit_local_get(code, ctmp);
+                                int fl = 0;
+                                int fo = strtab_add_with_len(ctx->strtab, fm->let.name, &fl);
+                                emit_str_val(code, fo, fl);
+                                if (fm->let.value) compile_expr(fm->let.value, code, locals, ctx);
+                                else emit_null(code);
+                                emit_call(code, RT_MAP_SET);
+                            }
+                            break;
+                        }
                         if (init_fidx >= 0) {
                             /* Call init(self, args...) */
                             emit_local_get(code, ctmp); /* self */
@@ -3032,6 +3103,17 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
     case NODE_METHOD_CALL: {
         const char *method = node->method_call.method;
         int nargs = node->method_call.args.len;
+        {
+            Node *sc = wasm_enum_scope_for(ctx, node->method_call.obj, method);
+            if (sc) {
+                Node *call = node_new(NODE_CALL, node->span);
+                call->call.callee = sc;
+                call->call.args = node->method_call.args;
+                call->call.kwargs = node->method_call.kwargs;
+                compile_expr(call, code, locals, ctx);
+                break;
+            }
+        }
 
         /* Check user-defined methods. Multiple impls of the same method
            name need runtime dispatch by the receiver's struct tag (or
@@ -4826,6 +4908,10 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
 
     case NODE_FIELD: {
         const char *fname = node->field.name;
+        {
+            Node *sc = wasm_enum_scope_for(ctx, node->field.obj, fname);
+            if (sc) { compile_expr(sc, code, locals, ctx); break; }
+        }
         /* Duration component accessors: .ns returns int/bigint, others
            return float = ns / scale. Only fire when the receiver is
            actually a duration at runtime; otherwise fall through to the
@@ -4854,8 +4940,20 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
             buf_byte(code, OP_I32_EQ);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
             if (dur_kind == 0) {
+                /* ints are 64-bit: an int cell holding the ns */
+                int cell = locals_add(locals, "__nscell");
+                emit_i32(code, TAG_INT);
                 emit_local_get(code, obj_local);
-                emit_call(code, RT_DUR_NS);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+                emit_call(code, RT_VAL_NEW);
+                emit_local_tee(code, cell);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                emit_local_get(code, obj_local);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                buf_byte(code, OP_I64_LOAD); buf_leb128_u(code, 3); buf_leb128_u(code, 0);
+                buf_byte(code, 0x37); buf_leb128_u(code, 3); buf_leb128_u(code, 0);
+                emit_local_get(code, cell);
             } else {
                 /* (f64)ns / scale */
                 emit_local_get(code, obj_local);
@@ -7063,7 +7161,22 @@ static void emit_rt_val_new(WasmBuf *body) {
     buf_leb128_u(body, 2);
     buf_leb128_u(body, 0);
 
-    /* Zero extra */
+    /* Extra slot: ints keep their full 64-bit value there (the i32
+       payload is the low half, which is all indexing and the like
+       need); everything else starts zeroed. */
+    emit_local_get(body, 0);
+    emit_i32(body, TAG_INT);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, ptr);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, 1);
+    buf_byte(body, 0xAC); /* i64.extend_i32_s */
+    buf_byte(body, 0x37); /* i64.store */
+    buf_leb128_u(body, 3);
+    buf_leb128_u(body, 0);
+    buf_byte(body, OP_ELSE);
     emit_local_get(body, ptr);
     emit_i32(body, 8);
     buf_byte(body, OP_I32_ADD);
@@ -7071,6 +7184,7 @@ static void emit_rt_val_new(WasmBuf *body) {
     buf_byte(body, OP_I32_STORE);
     buf_leb128_u(body, 2);
     buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
 
     emit_local_get(body, ptr);
 }
@@ -8043,10 +8157,14 @@ static void emit_rt_val_eq(WasmBuf *body) {
     buf_byte(body, OP_END); /* outer block */
     buf_byte(body, OP_END); /* alen == blen */
     buf_byte(body, OP_ELSE);
-    /* TAG_DURATION: compare the i64 ns at offset 8. */
+    /* TAG_DURATION / TAG_INT: compare the i64 at offset 8. */
     emit_local_get(body, atag);
     emit_i32(body, TAG_DURATION);
     buf_byte(body, OP_I32_EQ);
+    emit_local_get(body, atag);
+    emit_i32(body, TAG_INT);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
     buf_byte(body, OP_IF);
     buf_byte(body, WASM_TYPE_VOID);
     emit_local_get(body, 0);
@@ -8081,11 +8199,278 @@ static void emit_rt_val_eq(WasmBuf *body) {
     emit_call(body, RT_VAL_NEW);
 }
 
+/* $int_op(a, b, op) on two TAG_INT values, in 64 bits like the native
+   backends. Ops: 0 + 1 - 2 * 3 / 4 % 5 & 6 | 7 ^ 8 << 9 >> 10 < 11 >
+   12 <= 13 >= 14 //. + and * that overflow 64 bits go to the bigint
+   path; / % // by zero raise "division by zero".
+   locals: 0 a, 1 b, 2 op (params); 3 ptr, 4 scratch (i32);
+           5 x, 6 y, 7 r (i64) */
+#define WASM_IOP_ADD 0
+#define WASM_IOP_SUB 1
+#define WASM_IOP_MUL 2
+#define WASM_IOP_DIV 3
+#define WASM_IOP_REM 4
+#define WASM_IOP_AND 5
+#define WASM_IOP_OR  6
+#define WASM_IOP_XOR 7
+#define WASM_IOP_SHL 8
+#define WASM_IOP_SHR 9
+#define WASM_IOP_LT  10
+#define WASM_IOP_GT  11
+#define WASM_IOP_LE  12
+#define WASM_IOP_GE  13
+#define WASM_IOP_FLOORDIV 14
+static void emit_i64_at8(WasmBuf *body, int l) {
+    emit_local_get(body, l);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+}
+static void emit_if_op(WasmBuf *body, int op) {
+    emit_local_get(body, 2);
+    emit_i32(body, op);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+}
+static void emit_rt_int_op(WasmBuf *body) {
+    int ptr = 3, sc = 4, x = 5, y = 6, r = 7;
+    emit_i64_at8(body, 0); emit_local_set(body, x);
+    emit_i64_at8(body, 1); emit_local_set(body, y);
+
+    /* comparisons */
+    static const uint8_t cmp[4] = { 0x53, 0x55, 0x57, 0x59 }; /* i64 lt_s gt_s le_s ge_s */
+    for (int k = 0; k < 4; k++) {
+        emit_if_op(body, WASM_IOP_LT + k);
+        emit_i32(body, TAG_BOOL);
+        emit_local_get(body, x);
+        emit_local_get(body, y);
+        buf_byte(body, cmp[k]);
+        emit_call(body, RT_VAL_NEW);
+        buf_byte(body, OP_RETURN);
+        buf_byte(body, OP_END);
+    }
+
+    /* division by zero */
+    emit_local_get(body, 2); emit_i32(body, WASM_IOP_DIV); buf_byte(body, OP_I32_EQ);
+    emit_local_get(body, 2); emit_i32(body, WASM_IOP_REM); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
+    emit_local_get(body, 2); emit_i32(body, WASM_IOP_FLOORDIV); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, y);
+    buf_byte(body, 0x50); /* i64.eqz */
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_inline_str(body, "division by zero", sc);
+    emit_call(body, RT_RT_ERR);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    /* MIN / -1 would trap; the quotient wraps and the remainder is 0 */
+    emit_local_get(body, y);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, -1);
+    buf_byte(body, 0x51); /* i64.eq */
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 2); emit_i32(body, WASM_IOP_REM); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    emit_local_set(body, y);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    emit_local_set(body, r);
+    buf_byte(body, OP_ELSE);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    emit_local_get(body, x);
+    buf_byte(body, 0x7D); /* i64.sub: -x wraps for MIN */
+    emit_local_set(body, r);
+    buf_byte(body, OP_END);
+    emit_i32(body, 99); /* skip the op chain below */
+    emit_local_set(body, 2);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+
+    /* + with overflow to bigint */
+    emit_if_op(body, WASM_IOP_ADD);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x7C);
+    emit_local_set(body, r);
+    emit_local_get(body, x); emit_local_get(body, r); buf_byte(body, 0x85);
+    emit_local_get(body, y); emit_local_get(body, r); buf_byte(body, 0x85);
+    buf_byte(body, 0x83);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    buf_byte(body, 0x53); /* < 0 */
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0); emit_local_get(body, 1);
+    emit_call(body, RT_BIGINT_ADD);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    /* - */
+    emit_if_op(body, WASM_IOP_SUB);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x7D);
+    emit_local_set(body, r);
+    buf_byte(body, OP_END);
+    /* * with overflow to bigint: r / x != y (x != 0), or -1 * MIN */
+    emit_if_op(body, WASM_IOP_MUL);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x7E);
+    emit_local_set(body, r);
+    emit_local_get(body, x);
+    buf_byte(body, 0x50); /* x == 0 */
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_i32(body, 0);
+    buf_byte(body, OP_ELSE);
+    emit_local_get(body, x);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, -1);
+    buf_byte(body, 0x51);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_local_get(body, y);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s64(body, INT64_MIN);
+    buf_byte(body, 0x51);
+    buf_byte(body, OP_ELSE);
+    emit_local_get(body, r); emit_local_get(body, x); buf_byte(body, 0x7F); /* div_s */
+    emit_local_get(body, y);
+    buf_byte(body, 0x52); /* ne */
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0); emit_local_get(body, 1);
+    emit_call(body, RT_BIGINT_MUL);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    /* / % */
+    emit_if_op(body, WASM_IOP_DIV);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x7F);
+    emit_local_set(body, r);
+    buf_byte(body, OP_END);
+    emit_if_op(body, WASM_IOP_REM);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x81);
+    emit_local_set(body, r);
+    buf_byte(body, OP_END);
+    /* // : floor, Python-style */
+    emit_if_op(body, WASM_IOP_FLOORDIV);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x7F);
+    emit_local_set(body, r);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x81);
+    emit_local_tee(body, x); /* x now holds the remainder */
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    buf_byte(body, 0x52);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x85);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    buf_byte(body, 0x53);
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, r);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 1);
+    buf_byte(body, 0x7D);
+    emit_local_set(body, r);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    /* & | ^ */
+    static const uint8_t bit[3] = { 0x83, 0x84, 0x85 };
+    for (int k = 0; k < 3; k++) {
+        emit_if_op(body, WASM_IOP_AND + k);
+        emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, bit[k]);
+        emit_local_set(body, r);
+        buf_byte(body, OP_END);
+    }
+    /* << : 64 or more gives 0; bits shifted out make it a bigint */
+    emit_if_op(body, WASM_IOP_SHL);
+    emit_local_get(body, y);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 64);
+    buf_byte(body, 0x5A); /* i64.ge_u */
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I64);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    buf_byte(body, OP_ELSE);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x86);
+    buf_byte(body, OP_END);
+    emit_local_set(body, r);
+    emit_local_get(body, y);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 64);
+    buf_byte(body, 0x54); /* i64.lt_u */
+    emit_local_get(body, r); emit_local_get(body, y); buf_byte(body, 0x87);
+    emit_local_get(body, x);
+    buf_byte(body, 0x52); /* (r >> y) != x */
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_i32(body, TAG_INT);
+    emit_i32(body, 2);
+    emit_call(body, RT_VAL_NEW);
+    emit_local_get(body, 1);
+    emit_call(body, RT_VAL_POW);
+    emit_call(body, RT_BIGINT_MUL);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    /* >> : 64 or more keeps only the sign */
+    emit_if_op(body, WASM_IOP_SHR);
+    emit_local_get(body, x);
+    emit_local_get(body, y);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 63);
+    emit_local_get(body, y);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 63);
+    buf_byte(body, 0x54); /* i64.lt_u: y < 63 */
+    buf_byte(body, OP_SELECT);
+    buf_byte(body, 0x87); /* i64.shr_s */
+    emit_local_set(body, r);
+    buf_byte(body, OP_END);
+
+    /* box r */
+    emit_i32(body, TAG_INT);
+    emit_local_get(body, r);
+    buf_byte(body, 0xA7); /* i32.wrap_i64 */
+    emit_call(body, RT_VAL_NEW);
+    emit_local_tee(body, ptr);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, r);
+    buf_byte(body, 0x37); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+    emit_local_get(body, ptr);
+}
+
+/* the int_op code for an i32 opcode the older templates pass in */
+static int wasm_iop_for(uint8_t op) {
+    switch (op) {
+    case OP_I32_ADD: return WASM_IOP_ADD;
+    case OP_I32_SUB: return WASM_IOP_SUB;
+    case OP_I32_MUL: return WASM_IOP_MUL;
+    case OP_I32_DIV_S: return WASM_IOP_DIV;
+    case OP_I32_REM_S: return WASM_IOP_REM;
+    case OP_I32_AND: return WASM_IOP_AND;
+    case OP_I32_OR: return WASM_IOP_OR;
+    case OP_I32_XOR: return WASM_IOP_XOR;
+    case OP_I32_SHL: return WASM_IOP_SHL;
+    case OP_I32_SHR_S: return WASM_IOP_SHR;
+    case OP_I32_LT_S: return WASM_IOP_LT;
+    case OP_I32_GT_S: return WASM_IOP_GT;
+    case OP_I32_LE_S: return WASM_IOP_LE;
+    case OP_I32_GE_S: return WASM_IOP_GE;
+    default: return -1;
+    }
+}
+
 /* Binary arithmetic runtime function template.
    For int operands, performs the operation on i32 payloads.
    For other types, converts to int and operates. */
 static void emit_rt_val_arith(WasmBuf *body, uint8_t op) {
-    /* local 0 = a, local 1 = b */
+    /* local 0 = a, local 1 = b. Two ints: 64-bit int_op. Anything else
+       keeps the old i32-payload behaviour. */
+    int iop = wasm_iop_for(op);
+    if (iop >= 0) {
+        emit_local_get(body, 0);
+        emit_call(body, RT_VAL_TAG);
+        emit_i32(body, TAG_INT);
+        buf_byte(body, OP_I32_EQ);
+        emit_local_get(body, 1);
+        emit_call(body, RT_VAL_TAG);
+        emit_i32(body, TAG_INT);
+        buf_byte(body, OP_I32_EQ);
+        buf_byte(body, OP_I32_AND);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_local_get(body, 0);
+        emit_local_get(body, 1);
+        emit_i32(body, iop);
+        emit_call(body, RT_INT_OP);
+        buf_byte(body, OP_RETURN);
+        buf_byte(body, OP_END);
+    }
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_I32);
     emit_local_get(body, 1);
@@ -8219,38 +8604,11 @@ static void emit_rt_val_add(WasmBuf *body) {
     buf_byte(body, OP_I32_AND);
     buf_byte(body, OP_IF);
     buf_byte(body, WASM_TYPE_I32);
-    {
-        int sumlo = 2;
-        emit_local_get(body, 0);
-        emit_call(body, RT_VAL_I32);
-        emit_local_get(body, 1);
-        emit_call(body, RT_VAL_I32);
-        buf_byte(body, OP_I32_ADD);
-        emit_local_set(body, sumlo);
-        /* Overflow if sign of result differs from both operands' shared sign;
-           cheaper test: (a ^ sum) & (b ^ sum) < 0. */
-        emit_local_get(body, 0);
-        emit_call(body, RT_VAL_I32);
-        emit_local_get(body, sumlo);
-        buf_byte(body, OP_I32_XOR);
-        emit_local_get(body, 1);
-        emit_call(body, RT_VAL_I32);
-        emit_local_get(body, sumlo);
-        buf_byte(body, OP_I32_XOR);
-        buf_byte(body, OP_I32_AND);
-        emit_i32(body, 0);
-        buf_byte(body, OP_I32_LT_S);
-        buf_byte(body, OP_IF);
-        buf_byte(body, WASM_TYPE_I32);
-        emit_local_get(body, 0);
-        emit_local_get(body, 1);
-        emit_call(body, RT_BIGINT_ADD);
-        buf_byte(body, OP_ELSE);
-        emit_i32(body, TAG_INT);
-        emit_local_get(body, sumlo);
-        emit_call(body, RT_VAL_NEW);
-        buf_byte(body, OP_END);
-    }
+    /* 64-bit add; past 64 bits it becomes a bigint */
+    emit_local_get(body, 0);
+    emit_local_get(body, 1);
+    emit_i32(body, WASM_IOP_ADD);
+    emit_call(body, RT_INT_OP);
     buf_byte(body, OP_ELSE);
     emit_rt_val_arith_floataware(body, OP_F64_ADD, OP_I32_ADD);
     buf_byte(body, OP_END);
@@ -8393,44 +8751,15 @@ static void emit_rt_val_mul(WasmBuf *body) {
     emit_local_get(body, 1);
     emit_call(body, RT_BIGINT_MUL);
     buf_byte(body, OP_ELSE);
-    /* Two TAG_INTs: detect overflow by promoting to i64. */
+    /* Two TAG_INTs: 64-bit multiply, a bigint past that */
     emit_tag_check(body, 0, TAG_INT);
     emit_tag_check(body, 1, TAG_INT);
     buf_byte(body, OP_I32_AND);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
-    {
-        int prod32 = 2;
-        int hi = 3;
-        emit_local_get(body, 0);
-        emit_call(body, RT_VAL_I32);
-        emit_local_get(body, 1);
-        emit_call(body, RT_VAL_I32);
-        buf_byte(body, OP_I32_MUL);
-        emit_local_set(body, prod32);
-        /* Overflow check via i64 multiply: (i64)a * (i64)b */
-        emit_local_get(body, 0);
-        emit_call(body, RT_VAL_I32);
-        buf_byte(body, 0xAC); /* i64.extend_i32_s */
-        emit_local_get(body, 1);
-        emit_call(body, RT_VAL_I32);
-        buf_byte(body, 0xAC);
-        buf_byte(body, 0x7E); /* i64.mul */
-        /* Compare to (i64)prod32 */
-        emit_local_get(body, prod32);
-        buf_byte(body, 0xAC);
-        buf_byte(body, 0x51); /* i64.eq */
-        emit_local_set(body, hi);
-        emit_local_get(body, hi);
-        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
-        emit_i32(body, TAG_INT);
-        emit_local_get(body, prod32);
-        emit_call(body, RT_VAL_NEW);
-        buf_byte(body, OP_ELSE);
-        emit_local_get(body, 0);
-        emit_local_get(body, 1);
-        emit_call(body, RT_BIGINT_MUL);
-        buf_byte(body, OP_END);
-    }
+    emit_local_get(body, 0);
+    emit_local_get(body, 1);
+    emit_i32(body, WASM_IOP_MUL);
+    emit_call(body, RT_INT_OP);
     buf_byte(body, OP_ELSE);
     emit_rt_val_arith_floataware(body, OP_F64_MUL, OP_I32_MUL);
     buf_byte(body, OP_END);
@@ -8509,6 +8838,17 @@ static void emit_rt_val_div(WasmBuf *body) {
     buf_byte(body, OP_F64_DIV);
     emit_call(body, RT_VAL_NEW_F64);
     buf_byte(body, OP_ELSE);
+    /* two ints: 64-bit division */
+    emit_tag_check(body, 0, TAG_INT);
+    emit_tag_check(body, 1, TAG_INT);
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_local_get(body, 1);
+    emit_i32(body, WASM_IOP_DIV);
+    emit_call(body, RT_INT_OP);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
     /* Int path with zero check */
     emit_local_get(body, 1);
     emit_call(body, RT_VAL_I32);
@@ -8537,6 +8877,25 @@ static void emit_rt_val_div(WasmBuf *body) {
 
 /* Comparison operator template (int path). */
 static void emit_rt_val_cmp(WasmBuf *body, uint8_t op) {
+    int iop = wasm_iop_for(op);
+    if (iop >= 0) {
+        emit_local_get(body, 0);
+        emit_call(body, RT_VAL_TAG);
+        emit_i32(body, TAG_INT);
+        buf_byte(body, OP_I32_EQ);
+        emit_local_get(body, 1);
+        emit_call(body, RT_VAL_TAG);
+        emit_i32(body, TAG_INT);
+        buf_byte(body, OP_I32_EQ);
+        buf_byte(body, OP_I32_AND);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_local_get(body, 0);
+        emit_local_get(body, 1);
+        emit_i32(body, iop);
+        emit_call(body, RT_INT_OP);
+        buf_byte(body, OP_RETURN);
+        buf_byte(body, OP_END);
+    }
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_I32);
     emit_local_get(body, 1);
@@ -8578,6 +8937,17 @@ static void emit_rt_val_cmp_floataware(WasmBuf *body, uint8_t f64_op,
    interp / vm Python-style behaviour. Adjust by subtracting 1 from the
    raw quotient when the remainder is nonzero and the signs disagree. */
 static void emit_rt_val_floordiv(WasmBuf *body) {
+    /* two ints: 64-bit */
+    emit_tag_check(body, 0, TAG_INT);
+    emit_tag_check(body, 1, TAG_INT);
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_local_get(body, 1);
+    emit_i32(body, WASM_IOP_FLOORDIV);
+    emit_call(body, RT_INT_OP);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
     int a = 2, b = 3, q = 4, r = 5;
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_I32);
@@ -8625,6 +8995,17 @@ static void emit_rt_val_floordiv(WasmBuf *body) {
 /* Truncated modulus: sign of result matches the dividend (a), matching
    C's % operator. -7 % 2 = -1. i32.rem_s already does this. */
 static void emit_rt_val_truncmod(WasmBuf *body) {
+    /* two ints: 64-bit */
+    emit_tag_check(body, 0, TAG_INT);
+    emit_tag_check(body, 1, TAG_INT);
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_local_get(body, 1);
+    emit_i32(body, WASM_IOP_REM);
+    emit_call(body, RT_INT_OP);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
     int a = 2, b = 3, r = 4;
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_I32);
@@ -9881,6 +10262,362 @@ static void emit_inline_str(WasmBuf *body, const char *s, int local_tmp) {
 
 /* $val_to_str(val: i32) -> i32 (string value)
    Convert any value to its string representation. */
+/* Struct layouts of the program being compiled, for the runtime
+   functions below that turn a struct back into field names. */
+static StructLayoutMap *g_wasm_rt_structs = NULL;
+
+/* leaves 1 on the stack when local `l` holds a non-null value */
+static void emit_present(WasmBuf *body, int l) {
+    emit_local_get(body, l);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_local_get(body, l);
+    emit_call(body, RT_VAL_TAG);
+    emit_i32(body, TAG_NULL);
+    buf_byte(body, OP_I32_NE);
+    buf_byte(body, OP_ELSE);
+    emit_i32(body, 0);
+    buf_byte(body, OP_END);
+}
+
+/* $type_name(v) -> str: what type() reports. User types by name: a
+   struct's name sits at offset 4 of its data, a class instance carries
+   __class, a type value carries __xs_name, and an enum value's path
+   string is "<marker>Enum::Variant". */
+static void emit_rt_type_name(WasmBuf *body) {
+    /* locals: 1 tag, 2 tmp, 3 scratch, 4 ptr, 5 len, 6 i */
+    int tag = 1, tmp = 2, sc = 3, ptr = 4, len = 5, i = 6;
+    emit_local_get(body, 0);
+    buf_byte(body, OP_I32_EQZ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_inline_str(body, "null", sc);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_TAG);
+    emit_local_set(body, tag);
+    /* struct */
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_STRUCT);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_I32);
+    emit_i32(body, 4);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    /* map: class instance or type value */
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_MAP);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    {
+        const char *keys[2] = { "__class", "__xs_name" };
+        for (int k = 0; k < 2; k++) {
+            emit_local_get(body, 0);
+            emit_inline_str(body, keys[k], sc);
+            emit_call(body, RT_MAP_GET);
+            emit_local_set(body, tmp);
+            emit_present(body, tmp);
+            buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+            emit_local_get(body, tmp);
+            buf_byte(body, OP_RETURN);
+            buf_byte(body, OP_END);
+        }
+    }
+    buf_byte(body, OP_END);
+    /* enum value: an array whose slot 0 is the marked path string */
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_ARRAY);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_call(body, RT_ARR_LEN);
+    emit_i32(body, 2);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_int_val(body, 0);
+    emit_call(body, RT_ARR_GET);
+    emit_local_set(body, tmp);
+    emit_local_get(body, tmp);
+    emit_call(body, RT_VAL_TAG);
+    emit_i32(body, TAG_STRING);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, tmp);
+    emit_call(body, RT_VAL_I32);
+    emit_local_tee(body, ptr);
+    buf_byte(body, OP_I32_LOAD8_U); buf_leb128_u(body, 0); buf_leb128_u(body, 0);
+    emit_i32(body, 0x1e);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    /* ptr += 3 past the marker; len = strlen - 3; cut at "::" */
+    emit_local_get(body, ptr);
+    emit_i32(body, 3);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, ptr);
+    emit_local_get(body, tmp);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_i32(body, 3);
+    buf_byte(body, OP_I32_SUB);
+    emit_local_set(body, len);
+    emit_i32(body, 0);
+    emit_local_set(body, i);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, i);
+    emit_local_get(body, len);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_local_get(body, ptr);
+    emit_local_get(body, i);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD8_U); buf_leb128_u(body, 0); buf_leb128_u(body, 0);
+    emit_i32(body, ':');
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_local_get(body, i);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, i);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    emit_local_get(body, ptr);
+    emit_local_get(body, i);
+    emit_call(body, RT_STR_NEW);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    /* everything else by tag */
+    static const char *names[] = {
+        "null", "bool", "int", "float", "str", "array", "map", "fn",
+        "struct", "class", "tuple", "range", "bigint", "duration"
+    };
+    for (int t = 0; t < (int)(sizeof names / sizeof names[0]); t++) {
+        emit_local_get(body, tag);
+        emit_i32(body, t);
+        buf_byte(body, OP_I32_EQ);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_inline_str(body, names[t], sc);
+        buf_byte(body, OP_RETURN);
+        buf_byte(body, OP_END);
+    }
+    emit_inline_str(body, "value", sc);
+}
+
+/* $struct_field_name(type_name, i) -> str, from the program's struct
+   layouts */
+static void emit_rt_struct_field_name(WasmBuf *body) {
+    /* locals: 2 scratch, 3 scratch */
+    StructLayoutMap *m = g_wasm_rt_structs;
+    for (int k = 0; m && k < m->count; k++) {
+        emit_local_get(body, 0);
+        emit_inline_str(body, m->layouts[k].name, 2);
+        emit_call(body, RT_VAL_EQ);
+        emit_call(body, RT_VAL_TRUTHY);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        for (int f = 0; f < m->layouts[k].n_fields; f++) {
+            emit_local_get(body, 1);
+            emit_i32(body, f);
+            buf_byte(body, OP_I32_EQ);
+            buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+            emit_inline_str(body, m->layouts[k].fields[f], 3);
+            buf_byte(body, OP_RETURN);
+            buf_byte(body, OP_END);
+        }
+        buf_byte(body, OP_END);
+    }
+    emit_inline_str(body, "?", 2);
+}
+
+/* $obj_to_str(v) -> str for structs (`Point { x: 3, y: 4 }`), class
+   instances (the same shape, minus __-prefixed bookkeeping keys) and
+   type values (`<struct Point>`). */
+static void emit_rt_obj_to_str(WasmBuf *body) {
+    /* locals: 1 tag, 2 out, 3 dp, 4 n, 5 j, 6 name, 7 tmp, 8 sc,
+       9 key, 10 val, 11 any */
+    int tag = 1, out = 2, dp = 3, n = 4, j = 5, name = 6, tmp = 7, sc = 8,
+        key = 9, val = 10, any = 11;
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_TAG);
+    emit_local_set(body, tag);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_I32);
+    emit_local_set(body, dp);
+    /* struct: n_fields at 0, name at 4, fields from 8 */
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_STRUCT);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, dp);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_set(body, n);
+    emit_local_get(body, dp);
+    emit_i32(body, 4);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_tee(body, name);
+    emit_inline_str(body, " {", sc);
+    emit_call(body, RT_STR_CAT);
+    emit_local_set(body, out);
+    emit_i32(body, 0);
+    emit_local_set(body, j);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, j);
+    emit_local_get(body, n);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_local_get(body, out);
+    emit_local_get(body, j);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_inline_str(body, ", ", sc);
+    buf_byte(body, OP_ELSE);
+    emit_inline_str(body, " ", sc);
+    buf_byte(body, OP_END);
+    emit_call(body, RT_STR_CAT);
+    emit_local_get(body, name);
+    emit_local_get(body, j);
+    emit_call(body, RT_STRUCT_FNAME);
+    emit_call(body, RT_STR_CAT);
+    emit_inline_str(body, ": ", sc);
+    emit_call(body, RT_STR_CAT);
+    emit_local_get(body, dp);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, j);
+    emit_i32(body, 4);
+    buf_byte(body, OP_I32_MUL);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_call(body, RT_VAL_TO_STR);
+    emit_call(body, RT_STR_CAT);
+    emit_local_set(body, out);
+    emit_local_get(body, j);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, j);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    emit_local_get(body, out);
+    emit_local_get(body, n);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_inline_str(body, " }", sc);
+    buf_byte(body, OP_ELSE);
+    emit_inline_str(body, "}", sc);
+    buf_byte(body, OP_END);
+    emit_call(body, RT_STR_CAT);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    /* type value: <kind Name> */
+    emit_local_get(body, 0);
+    emit_inline_str(body, "__xs_typeval", sc);
+    emit_call(body, RT_MAP_GET);
+    emit_local_set(body, tmp);
+    emit_present(body, tmp);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_inline_str(body, "<", sc);
+    emit_local_get(body, tmp);
+    emit_call(body, RT_STR_CAT);
+    emit_inline_str(body, " ", sc);
+    emit_call(body, RT_STR_CAT);
+    emit_local_get(body, 0);
+    emit_inline_str(body, "__xs_name", sc);
+    emit_call(body, RT_MAP_GET);
+    emit_call(body, RT_STR_CAT);
+    emit_inline_str(body, ">", sc);
+    emit_call(body, RT_STR_CAT);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    /* class instance: Name { field: value, ... } */
+    emit_local_get(body, 0);
+    emit_inline_str(body, "__class", sc);
+    emit_call(body, RT_MAP_GET);
+    emit_inline_str(body, " {", sc);
+    emit_call(body, RT_STR_CAT);
+    emit_local_set(body, out);
+    emit_local_get(body, dp);
+    emit_i32(body, 4);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_set(body, n);
+    emit_i32(body, 0);
+    emit_local_set(body, j);
+    emit_i32(body, 0);
+    emit_local_set(body, any);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, j);
+    emit_local_get(body, n);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    for (int half = 0; half < 2; half++) {
+        emit_local_get(body, dp);
+        emit_i32(body, half ? 12 : 8);
+        buf_byte(body, OP_I32_ADD);
+        emit_local_get(body, j);
+        emit_i32(body, 8);
+        buf_byte(body, OP_I32_MUL);
+        buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+        emit_local_set(body, half ? val : key);
+    }
+    /* skip __-prefixed keys and methods */
+    emit_local_get(body, key);
+    emit_inline_str(body, "__", sc);
+    emit_call(body, RT_STR_STARTS);
+    emit_call(body, RT_VAL_TRUTHY);
+    emit_local_get(body, val);
+    emit_call(body, RT_VAL_TAG);
+    emit_i32(body, TAG_FUNC);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_I32_EQZ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, out);
+    emit_local_get(body, any);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_inline_str(body, ", ", sc);
+    buf_byte(body, OP_ELSE);
+    emit_inline_str(body, " ", sc);
+    buf_byte(body, OP_END);
+    emit_call(body, RT_STR_CAT);
+    emit_local_get(body, key);
+    emit_call(body, RT_STR_CAT);
+    emit_inline_str(body, ": ", sc);
+    emit_call(body, RT_STR_CAT);
+    emit_local_get(body, val);
+    emit_call(body, RT_VAL_TO_STR);
+    emit_call(body, RT_STR_CAT);
+    emit_local_set(body, out);
+    emit_i32(body, 1);
+    emit_local_set(body, any);
+    buf_byte(body, OP_END);
+    emit_local_get(body, j);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, j);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    emit_local_get(body, out);
+    emit_local_get(body, any);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_inline_str(body, " }", sc);
+    buf_byte(body, OP_ELSE);
+    emit_inline_str(body, "}", sc);
+    buf_byte(body, OP_END);
+    emit_call(body, RT_STR_CAT);
+}
+
 static void emit_rt_val_to_str(WasmBuf *body) {
     /* local 0 = val, local 1 = scratch */
     /* null pointer */
@@ -9895,6 +10632,37 @@ static void emit_rt_val_to_str(WasmBuf *body) {
     emit_call(body, RT_VAL_TAG);
     int tag = 1;
     emit_local_set(body, tag);
+
+    /* structs, class instances and type values: $obj_to_str */
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_STRUCT);
+    buf_byte(body, OP_I32_EQ);
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_MAP);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    {
+        int t = 38;
+        const char *keys[2] = { "__class", "__xs_typeval" };
+        emit_i32(body, 0);
+        for (int k = 0; k < 2; k++) {
+            emit_local_get(body, 0);
+            emit_inline_str(body, keys[k], 39);
+            emit_call(body, RT_MAP_GET);
+            emit_local_set(body, t);
+            emit_present(body, t);
+            buf_byte(body, OP_I32_OR);
+        }
+    }
+    buf_byte(body, OP_ELSE);
+    emit_i32(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_call(body, RT_OBJ_TO_STR);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
 
     /* TAG_NULL */
     emit_local_get(body, tag);
@@ -10304,10 +11072,30 @@ static void emit_rt_val_to_str(WasmBuf *body) {
     emit_call(body, RT_DUR_TO_STR);
     buf_byte(body, OP_ELSE);
 
-    /* TAG_INT and everything else */
+    /* TAG_INT and everything else. An int past 32 bits goes through
+       the i64 formatter (the one duration .ns uses), which hands back
+       its decimal digits. */
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_INT);
+    buf_byte(body, OP_I32_EQ);
+    emit_local_get(body, 0);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_I32);
+    buf_byte(body, 0xAC);
+    buf_byte(body, 0x52); /* i64.ne: doesn't fit in i32 */
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_local_get(body, 0);
+    emit_call(body, RT_DUR_NS);
+    emit_call(body, RT_BIGINT_TO_STR);
+    buf_byte(body, OP_ELSE);
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_I32);
     emit_call(body, RT_I32_TO_STR);
+    buf_byte(body, OP_END);
 
     buf_byte(body, OP_END); /* duration */
     buf_byte(body, OP_END); /* bigint */
@@ -11247,11 +12035,13 @@ static void emit_rt_range_new(WasmBuf *body) {
 
 /* $val_ne(a, b) -> bool value (not equal) */
 static void emit_rt_val_ne(WasmBuf *body) {
+    /* not equal, by the same rules as == (an i32 payload compare missed
+       ints past 32 bits and compared strings by address) */
     emit_local_get(body, 0);
-    emit_call(body, RT_VAL_I32);
     emit_local_get(body, 1);
-    emit_call(body, RT_VAL_I32);
-    buf_byte(body, OP_I32_NE);
+    emit_call(body, RT_VAL_EQ);
+    emit_call(body, RT_VAL_TRUTHY);
+    buf_byte(body, OP_I32_EQZ);
     int r = 2;
     emit_local_set(body, r);
     emit_i32(body, TAG_BOOL);
@@ -11301,7 +12091,7 @@ static void emit_rt_val_bitwise(WasmBuf *body, uint8_t op) {
         /* 64 or more: 0 for <<, the sign for >> */
         emit_local_get(body, 1);
         emit_call(body, RT_VAL_I32);
-        emit_i32(body, op == OP_I32_SHL ? 64 : 32);
+        emit_i32(body, 64);
         buf_byte(body, OP_I32_GE_S);
         buf_byte(body, OP_IF);
         buf_byte(body, WASM_TYPE_I32);
@@ -11310,23 +12100,17 @@ static void emit_rt_val_bitwise(WasmBuf *body, uint8_t op) {
             emit_i32(body, 0);
         } else {
             emit_local_get(body, 0);
-            emit_call(body, RT_VAL_I32);
-            emit_i32(body, 31);
-            buf_byte(body, OP_I32_SHR_S);
+            emit_i32(body, 8);
+            buf_byte(body, OP_I32_ADD);
+            buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+            buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+            buf_byte(body, 0x53); /* i64.lt_s: negative -> -1 */
+            emit_i32(body, -1);
+            buf_byte(body, OP_I32_MUL);
         }
         emit_call(body, RT_VAL_NEW);
         buf_byte(body, OP_ELSE);
-        if (op == OP_I32_SHL) {
-            emit_local_get(body, 0);
-            emit_i32(body, TAG_INT);
-            emit_i32(body, 2);
-            emit_call(body, RT_VAL_NEW);
-            emit_local_get(body, 1);
-            emit_call(body, RT_VAL_POW);
-            emit_call(body, RT_VAL_MUL);
-        } else {
-            emit_rt_val_arith(body, op);
-        }
+        emit_rt_val_arith(body, op);
         buf_byte(body, OP_END);
         buf_byte(body, OP_END);
     } else {
@@ -11872,10 +12656,22 @@ static void emit_rt_val_f64(WasmBuf *body) {
     buf_byte(body, OP_F64_LOAD);
     buf_leb128_u(body, 3); buf_leb128_u(body, 0);
     buf_byte(body, OP_ELSE);
-    /* assume int-like: convert payload from i32 */
+    /* ints from their 64-bit value, anything else from the payload */
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_TAG);
+    emit_i32(body, TAG_INT);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_F64);
+    emit_local_get(body, 0);
+    emit_i32(body, 8);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+    buf_byte(body, 0xB9); /* f64.convert_i64_s */
+    buf_byte(body, OP_ELSE);
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_I32);
     buf_byte(body, OP_F64_CONVERT_I32_S);
+    buf_byte(body, OP_END);
     buf_byte(body, OP_END);
     buf_byte(body, OP_END);
 }
@@ -14926,6 +15722,11 @@ static void lower_use_stmt(Node *use, Node **extra, int *n_extra) {
                 Node *st = prog->program.stmts.items[i];
                 const char *nm = wasm_stmt_export_name(st);
                 if (!nm) continue;
+                /* types keep their names: instances carry the name they
+                   were built with, and type() / printing report it the
+                   way the other backends do */
+                if (VAL_TAG(st) == NODE_STRUCT_DECL || VAL_TAG(st) == NODE_CLASS_DECL ||
+                    VAL_TAG(st) == NODE_ENUM_DECL) continue;
                 original[n_rename] = xs_strdup(nm);
                 char buf[256];
                 snprintf(buf, sizeof(buf), "%s%s", prefix, nm);
@@ -15760,133 +16561,169 @@ static Node *wasm_build_db_helpers(void) {
 /* Walk the program rewriting `main` ident references to `__user_main`.
    Used when the program defines a user-level `main` -- we want top-level
    statements to be the actual entry, not user main. */
-static void wasm_rename_main_refs(Node *n) {
+/* Identifier renames applied by wasm_rename_refs: `main` becomes
+ * `__user_main`, and a module's members get their module prefix. */
+#define WASM_MAX_RENAMES 128
+static char *g_wasm_rename_from[WASM_MAX_RENAMES];
+static char *g_wasm_rename_to[WASM_MAX_RENAMES];
+static int g_wasm_n_renames = 0;
+/* set by the type-alias pass: rename struct literal paths only */
+static int g_wasm_rename_paths_only = 0;
+
+static void wasm_rename_refs(Node *n) {
     if (!n) return;
     switch (VAL_TAG(n)) {
     case NODE_IDENT:
-        if (n->ident.name && strcmp(n->ident.name, "main") == 0) {
-            free(n->ident.name);
-            n->ident.name = xs_strdup("__user_main");
+        for (int r = 0; n->ident.name && !g_wasm_rename_paths_only && r < g_wasm_n_renames; r++) {
+            if (strcmp(n->ident.name, g_wasm_rename_from[r]) == 0) {
+                free(n->ident.name);
+                n->ident.name = xs_strdup(g_wasm_rename_to[r]);
+                break;
+            }
         }
+        return;
+    case NODE_IMPL_DECL:
+        for (int i = 0; i < n->impl_decl.members.len; i++)
+            wasm_rename_refs(n->impl_decl.members.items[i]);
+        return;
+    case NODE_STRUCT_INIT:
+        for (int r = 0; n->struct_init.path && r < g_wasm_n_renames; r++) {
+            if (strcmp(n->struct_init.path, g_wasm_rename_from[r]) == 0) {
+                free(n->struct_init.path);
+                n->struct_init.path = xs_strdup(g_wasm_rename_to[r]);
+                break;
+            }
+        }
+        for (int i = 0; i < n->struct_init.fields.len; i++)
+            wasm_rename_refs(n->struct_init.fields.items[i].val);
+        wasm_rename_refs(n->struct_init.rest);
         return;
     case NODE_PROGRAM:
         for (int i = 0; i < n->program.stmts.len; i++)
-            wasm_rename_main_refs(n->program.stmts.items[i]);
+            wasm_rename_refs(n->program.stmts.items[i]);
         return;
     case NODE_BLOCK:
         for (int i = 0; i < n->block.stmts.len; i++)
-            wasm_rename_main_refs(n->block.stmts.items[i]);
-        wasm_rename_main_refs(n->block.expr);
+            wasm_rename_refs(n->block.stmts.items[i]);
+        wasm_rename_refs(n->block.expr);
         return;
     case NODE_FN_DECL:
-        wasm_rename_main_refs(n->fn_decl.body);
+        wasm_rename_refs(n->fn_decl.body);
         return;
     case NODE_LAMBDA:
-        wasm_rename_main_refs(n->lambda.body);
+        wasm_rename_refs(n->lambda.body);
         return;
     case NODE_IF:
-        wasm_rename_main_refs(n->if_expr.cond);
-        wasm_rename_main_refs(n->if_expr.then);
+        wasm_rename_refs(n->if_expr.cond);
+        wasm_rename_refs(n->if_expr.then);
         for (int i = 0; i < n->if_expr.elif_conds.len; i++)
-            wasm_rename_main_refs(n->if_expr.elif_conds.items[i]);
+            wasm_rename_refs(n->if_expr.elif_conds.items[i]);
         for (int i = 0; i < n->if_expr.elif_thens.len; i++)
-            wasm_rename_main_refs(n->if_expr.elif_thens.items[i]);
-        wasm_rename_main_refs(n->if_expr.else_branch);
+            wasm_rename_refs(n->if_expr.elif_thens.items[i]);
+        wasm_rename_refs(n->if_expr.else_branch);
         return;
     case NODE_WHILE:
-        wasm_rename_main_refs(n->while_loop.cond);
-        wasm_rename_main_refs(n->while_loop.body);
+        wasm_rename_refs(n->while_loop.cond);
+        wasm_rename_refs(n->while_loop.body);
         return;
     case NODE_FOR:
-        wasm_rename_main_refs(n->for_loop.iter);
-        wasm_rename_main_refs(n->for_loop.body);
+        wasm_rename_refs(n->for_loop.iter);
+        wasm_rename_refs(n->for_loop.body);
         return;
     case NODE_LOOP:
-        wasm_rename_main_refs(n->loop.body);
+        wasm_rename_refs(n->loop.body);
         return;
     case NODE_LET: case NODE_VAR:
-        wasm_rename_main_refs(n->let.value);
+        wasm_rename_refs(n->let.value);
         return;
     case NODE_CONST:
-        wasm_rename_main_refs(n->const_.value);
+        wasm_rename_refs(n->const_.value);
         return;
     case NODE_EXPR_STMT:
-        wasm_rename_main_refs(n->expr_stmt.expr);
+        wasm_rename_refs(n->expr_stmt.expr);
         return;
     case NODE_RETURN:
-        wasm_rename_main_refs(n->ret.value);
+        wasm_rename_refs(n->ret.value);
         return;
     case NODE_ASSIGN:
-        wasm_rename_main_refs(n->assign.target);
-        wasm_rename_main_refs(n->assign.value);
+        wasm_rename_refs(n->assign.target);
+        wasm_rename_refs(n->assign.value);
         return;
     case NODE_BINOP:
-        wasm_rename_main_refs(n->binop.left);
-        wasm_rename_main_refs(n->binop.right);
+        wasm_rename_refs(n->binop.left);
+        wasm_rename_refs(n->binop.right);
         return;
     case NODE_UNARY:
-        wasm_rename_main_refs(n->unary.expr);
+        wasm_rename_refs(n->unary.expr);
         return;
     case NODE_CALL:
-        wasm_rename_main_refs(n->call.callee);
+        wasm_rename_refs(n->call.callee);
         for (int i = 0; i < n->call.args.len; i++)
-            wasm_rename_main_refs(n->call.args.items[i]);
+            wasm_rename_refs(n->call.args.items[i]);
         return;
     case NODE_METHOD_CALL:
-        wasm_rename_main_refs(n->method_call.obj);
+        wasm_rename_refs(n->method_call.obj);
         for (int i = 0; i < n->method_call.args.len; i++)
-            wasm_rename_main_refs(n->method_call.args.items[i]);
+            wasm_rename_refs(n->method_call.args.items[i]);
         return;
     case NODE_INDEX:
-        wasm_rename_main_refs(n->index.obj);
-        wasm_rename_main_refs(n->index.index);
+        wasm_rename_refs(n->index.obj);
+        wasm_rename_refs(n->index.index);
         return;
     case NODE_FIELD:
-        wasm_rename_main_refs(n->field.obj);
+        wasm_rename_refs(n->field.obj);
         return;
     case NODE_TRY:
-        wasm_rename_main_refs(n->try_.body);
-        wasm_rename_main_refs(n->try_.finally_block);
+        wasm_rename_refs(n->try_.body);
+        wasm_rename_refs(n->try_.finally_block);
         for (int i = 0; i < n->try_.catch_arms.len; i++)
-            wasm_rename_main_refs(n->try_.catch_arms.items[i].body);
+            wasm_rename_refs(n->try_.catch_arms.items[i].body);
         return;
     case NODE_THROW:
-        wasm_rename_main_refs(n->throw_.value);
+        wasm_rename_refs(n->throw_.value);
         return;
     case NODE_MATCH:
-        wasm_rename_main_refs(n->match.subject);
+        wasm_rename_refs(n->match.subject);
         for (int i = 0; i < n->match.arms.len; i++)
-            wasm_rename_main_refs(n->match.arms.items[i].body);
+            wasm_rename_refs(n->match.arms.items[i].body);
         return;
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
-            wasm_rename_main_refs(n->lit_array.elems.items[i]);
-        wasm_rename_main_refs(n->lit_array.repeat_val);
-        wasm_rename_main_refs(n->lit_array.repeat_cnt);
+            wasm_rename_refs(n->lit_array.elems.items[i]);
+        wasm_rename_refs(n->lit_array.repeat_val);
+        wasm_rename_refs(n->lit_array.repeat_cnt);
         return;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.keys.len; i++)
-            wasm_rename_main_refs(n->lit_map.keys.items[i]);
+            wasm_rename_refs(n->lit_map.keys.items[i]);
         for (int i = 0; i < n->lit_map.vals.len; i++)
-            wasm_rename_main_refs(n->lit_map.vals.items[i]);
+            wasm_rename_refs(n->lit_map.vals.items[i]);
         return;
-    case NODE_AWAIT: wasm_rename_main_refs(n->await_.expr); return;
-    case NODE_SPAWN: wasm_rename_main_refs(n->spawn_.expr); return;
-    case NODE_NURSERY: wasm_rename_main_refs(n->nursery_.body); return;
+    case NODE_AWAIT: wasm_rename_refs(n->await_.expr); return;
+    case NODE_SPAWN: wasm_rename_refs(n->spawn_.expr); return;
+    case NODE_NURSERY: wasm_rename_refs(n->nursery_.body); return;
     case NODE_RANGE:
-        wasm_rename_main_refs(n->range.start);
-        wasm_rename_main_refs(n->range.end);
+        wasm_rename_refs(n->range.start);
+        wasm_rename_refs(n->range.end);
         return;
     case NODE_DEFER:
-        wasm_rename_main_refs(n->defer_.body);
+        wasm_rename_refs(n->defer_.body);
         return;
     case NODE_INTERP_STRING:
         for (int i = 0; i < n->lit_string.parts.len; i++)
-            wasm_rename_main_refs(n->lit_string.parts.items[i]);
+            wasm_rename_refs(n->lit_string.parts.items[i]);
         return;
     default:
         return;
     }
+}
+
+static void wasm_rename_main_refs(Node *n) {
+    g_wasm_rename_from[0] = (char *)"main";
+    g_wasm_rename_to[0] = (char *)"__user_main";
+    g_wasm_n_renames = 1;
+    wasm_rename_refs(n);
+    g_wasm_n_renames = 0;
 }
 
 /* Recursive AST walker that lowers `await x`/`spawn x` to `x`,
@@ -16092,13 +16929,22 @@ static void wasm_ns_add(const char *name) {
    Without this, the wasm method dispatcher tries to apply `.abs` /
    `.len` etc. directly to the namespace map and either silently
    returns null or traps. */
+/* `ns`, or a field chain under it (`geom.deep` for a nested module) */
+static int wasm_is_ns_path(Node *n) {
+    while (n && VAL_TAG(n) == NODE_FIELD) n = n->field.obj;
+    return n && VAL_TAG(n) == NODE_IDENT && wasm_is_ns_name(n->ident.name);
+}
+
 static void wasm_rewrite_ns_method_calls(Node *n) {
     if (!n) return;
     switch (VAL_TAG(n)) {
+    case NODE_IMPL_DECL:
+        for (int i = 0; i < n->impl_decl.members.len; i++)
+            wasm_rewrite_ns_method_calls(n->impl_decl.members.items[i]);
+        return;
     case NODE_METHOD_CALL: {
         Node *obj = n->method_call.obj;
-        if (obj && VAL_TAG(obj) == NODE_IDENT &&
-            wasm_is_ns_name(obj->ident.name)) {
+        if (wasm_is_ns_path(obj)) {
             /* Convert in place: synthesise (obj.method) callee, copy
                args/kwargs over, switch tag to NODE_CALL. */
             Node *fld = node_new(NODE_FIELD, span_zero());
@@ -18555,6 +19401,134 @@ static void wasm_lower_nested_actors(Node *program) {
     free(new_classes.items);
 }
 
+/* `module M { fn f() ... let c = ... }` becomes top-level `__M_f` /
+ * `__M_c` plus `let M = #{ "f": __M_f, "c": __M_c }`, registered as a
+ * namespace so `M.f(x)` calls through the map like a `use` import.
+ * References between members are renamed to the prefixed names;
+ * nested modules nest the prefix. Same shape as the C target's. */
+static const char *wasm_module_member_name(Node *st) {
+    if (!st) return NULL;
+    switch (VAL_TAG(st)) {
+    case NODE_FN_DECL:     return st->fn_decl.name;
+    case NODE_LET:
+    case NODE_VAR:         return (!st->let.pattern || VAL_TAG(st->let.pattern) == NODE_PAT_IDENT)
+                               ? st->let.name : NULL;
+    case NODE_CONST:       return st->const_.name;
+    case NODE_MODULE_DECL: return st->module_decl.name;
+    default:               return NULL;
+    }
+}
+
+static void wasm_lower_module(Node *m, const char *prefix, const char *bind_as, NodeList *out) {
+    NodeList *body = &m->module_decl.body;
+    int saved = g_wasm_n_renames;
+    char buf[512];
+    for (int i = 0; i < body->len && g_wasm_n_renames < WASM_MAX_RENAMES; i++) {
+        const char *nm = wasm_module_member_name(body->items[i]);
+        if (!nm) continue;
+        snprintf(buf, sizeof buf, "%s%s", prefix, nm);
+        g_wasm_rename_from[g_wasm_n_renames] = xs_strdup(nm);
+        g_wasm_rename_to[g_wasm_n_renames] = xs_strdup(buf);
+        g_wasm_n_renames++;
+    }
+    Node *map = node_new(NODE_LIT_MAP, span_zero());
+    map->lit_map.keys = nodelist_new();
+    map->lit_map.vals = nodelist_new();
+    for (int i = 0; i < body->len; i++) {
+        Node *st = body->items[i];
+        if (!st) continue;
+        const char *nm = wasm_module_member_name(st);
+        if (!nm) {
+            wasm_rename_refs(st);
+            nodelist_push(out, st);
+            continue;
+        }
+        snprintf(buf, sizeof buf, "%s%s", prefix, nm);
+        char *full = xs_strdup(buf);
+        nodelist_push(&map->lit_map.keys, mk_str_lit(nm));
+        nodelist_push(&map->lit_map.vals, mk_ident(full));
+        if (VAL_TAG(st) == NODE_MODULE_DECL) {
+            char inner[512];
+            snprintf(inner, sizeof inner, "%s%s_", prefix, nm);
+            wasm_lower_module(st, inner, full, out);
+            free(full);
+            continue;
+        }
+        wasm_rename_refs(st);
+        if (VAL_TAG(st) == NODE_FN_DECL) {
+            free(st->fn_decl.name);
+            st->fn_decl.name = full;
+        } else if (VAL_TAG(st) == NODE_CONST) {
+            free(st->const_.name);
+            st->const_.name = full;
+        } else {
+            free(st->let.name);
+            st->let.name = full;
+        }
+        nodelist_push(out, st);
+    }
+    for (int r = saved; r < g_wasm_n_renames; r++) {
+        free(g_wasm_rename_from[r]);
+        free(g_wasm_rename_to[r]);
+    }
+    g_wasm_n_renames = saved;
+    nodelist_push(out, mk_let(bind_as, map, 0));
+    wasm_ns_add(bind_as);
+}
+
+/* `let P = Point` (or `let P = util.Point`) makes P another name for the
+ * type: `P { ... }` builds a Point. Type names have no runtime value
+ * in this target, so the binding holds the name as a string, like the
+ * `use` namespace entries for types. */
+static void wasm_resolve_type_aliases(Node *program) {
+    NodeList *stmts = &program->program.stmts;
+    const char *types[256];
+    int ntypes = 0;
+    for (int i = 0; i < stmts->len && ntypes < 256; i++) {
+        Node *st = stmts->items[i];
+        if (!st) continue;
+        if (VAL_TAG(st) == NODE_STRUCT_DECL && st->struct_decl.name) types[ntypes++] = st->struct_decl.name;
+        else if (VAL_TAG(st) == NODE_CLASS_DECL && st->class_decl.name) types[ntypes++] = st->class_decl.name;
+    }
+    if (ntypes == 0) return;
+    int saved = g_wasm_n_renames;
+    for (int i = 0; i < stmts->len; i++) {
+        Node *st = stmts->items[i];
+        if (!st) continue;
+        const char *name = NULL;
+        Node **valp = NULL;
+        if ((VAL_TAG(st) == NODE_LET || VAL_TAG(st) == NODE_VAR) && st->let.name &&
+            (!st->let.pattern || VAL_TAG(st->let.pattern) == NODE_PAT_IDENT)) {
+            name = st->let.name; valp = &st->let.value;
+        } else if (VAL_TAG(st) == NODE_CONST && st->const_.name) {
+            name = st->const_.name; valp = &st->const_.value;
+        }
+        if (!name || !valp || !*valp) continue;
+        Node *v = *valp;
+        const char *tname = NULL;
+        if (VAL_TAG(v) == NODE_IDENT) tname = v->ident.name;
+        else if (VAL_TAG(v) == NODE_FIELD) tname = v->field.name;
+        int is_type = 0;
+        for (int k = 0; tname && k < ntypes; k++)
+            if (strcmp(types[k], tname) == 0) { is_type = 1; break; }
+        if (!is_type || strcmp(name, tname) == 0 || g_wasm_n_renames >= WASM_MAX_RENAMES) continue;
+        g_wasm_rename_from[g_wasm_n_renames] = xs_strdup(name);
+        g_wasm_rename_to[g_wasm_n_renames] = xs_strdup(tname);
+        g_wasm_n_renames++;
+        (void)valp;
+    }
+    if (g_wasm_n_renames > saved) {
+        g_wasm_rename_paths_only = 1;
+        wasm_rename_refs(program);
+        g_wasm_rename_paths_only = 0;
+    }
+    for (int r = saved; r < g_wasm_n_renames; r++) {
+        free((char*)g_wasm_rename_from[r]);
+        free((char*)g_wasm_rename_to[r]);
+    }
+    g_wasm_n_renames = saved;
+}
+
 static void wasm_lower_program(Node *program, const char *src_filename) {
     if (!program || VAL_TAG(program) != NODE_PROGRAM) return;
 
@@ -18713,6 +19687,41 @@ static void wasm_lower_program(Node *program, const char *src_filename) {
     /* Replace program statements with the rewritten list. */
     free(stmts->items);
     *stmts = new_stmts;
+
+    /* modules, including ones a `use` spliced in above */
+    {
+        int has_module = 0;
+        for (int i = 0; i < stmts->len; i++)
+            if (stmts->items[i] && VAL_TAG(stmts->items[i]) == NODE_MODULE_DECL) { has_module = 1; break; }
+        if (has_module) {
+            NodeList lowered = nodelist_new();
+            for (int i = 0; i < stmts->len; i++) {
+                Node *st = stmts->items[i];
+                if (st && VAL_TAG(st) == NODE_MODULE_DECL && st->module_decl.name) {
+                    char prefix[300];
+                    snprintf(prefix, sizeof prefix, "__%s_", st->module_decl.name);
+                    wasm_lower_module(st, prefix, st->module_decl.name, &lowered);
+                    continue;
+                }
+                nodelist_push(&lowered, st);
+            }
+            free(stmts->items);
+            *stmts = lowered;
+        }
+    }
+
+    wasm_resolve_type_aliases(program);
+    for (int i = 0; i < g_wasm_n_class_names; i++) free(g_wasm_class_names[i]);
+    g_wasm_n_class_names = 0;
+    for (int i = 0; i < program->program.stmts.len; i++) {
+        Node *st = program->program.stmts.items[i];
+        if (st && VAL_TAG(st) == NODE_CLASS_DECL && st->class_decl.name &&
+            g_wasm_n_class_names < WASM_MAX_CLASS_NAMES)
+        {
+            g_wasm_class_decls[g_wasm_n_class_names] = st;
+            g_wasm_class_names[g_wasm_n_class_names++] = xs_strdup(st->class_decl.name);
+        }
+    }
 
     /* Final pass: rewrite `<ns>.<method>(args)` -> `<ns>[<method>](args)`
        for any namespace name we set up above. Done after all use/import
@@ -18925,7 +19934,10 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
 
     /* AST lowering pass: rewrite use/import/await/spawn/nursery into
        constructs the back end natively understands. After this returns
-       the program is free of those node types. */
+       the program is free of those node types. Purity is judged on the
+       tree as written first; purity_reanalyze afterwards keeps those
+       verdicts where lowering hid an effect. */
+    purity_analyze(program);
     wasm_pre_lower_collections(program);
     /* Hoist nested actor decls out into top-level classes, boxing the
        upvalues each method references so both directions of the
@@ -18934,7 +19946,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
        we depend on to find the actor instantiation sites. */
     wasm_lower_nested_actors(program);
     wasm_lower_program(program, filename);
-    purity_analyze(program);
+    purity_reanalyze(program);
 
     /* Walk top-level decorators once so __trigger_registry_* call sites
        can emit the static lookup table inline. */
@@ -19483,6 +20495,14 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         buf_leb128_u(&sec, 2);
         /* RT_INPUT: (i32 prompt) -> i32 = type 2 */
         buf_leb128_u(&sec, 2);
+        /* RT_TYPE_NAME: (i32) -> i32 = type 2 */
+        buf_leb128_u(&sec, 2);
+        /* RT_STRUCT_FNAME: (i32, i32) -> i32 = type 3 */
+        buf_leb128_u(&sec, 3);
+        /* RT_OBJ_TO_STR: (i32) -> i32 = type 2 */
+        buf_leb128_u(&sec, 2);
+        /* RT_INT_OP: (i32, i32, i32) -> i32 = type 5 */
+        buf_leb128_u(&sec, 5);
 
         /* User function type indices - use arity-based types.
            collect_nested already folds the implicit __env parameter into
@@ -19862,6 +20882,25 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         }
         /* 88: RT_INPUT (1 param, 8 extras) */
         build_rt_func(&sec, 1, 8, emit_rt_input);
+        /* 89-91: type names and struct / class printing */
+        g_wasm_rt_structs = &struct_layouts;
+        build_rt_func(&sec, 1, 6, emit_rt_type_name);
+        build_rt_func(&sec, 2, 2, emit_rt_struct_field_name);
+        build_rt_func(&sec, 1, 11, emit_rt_obj_to_str);
+        /* 92: RT_INT_OP (3 i32 params, 2 i32 + 3 i64 locals) */
+        {
+            WasmBuf body; buf_init(&body);
+            emit_rt_int_op(&body);
+            buf_byte(&body, OP_END);
+            WasmBuf func; buf_init(&func);
+            buf_leb128_u(&func, 2);
+            buf_leb128_u(&func, 2); buf_byte(&func, WASM_TYPE_I32);
+            buf_leb128_u(&func, 3); buf_byte(&func, WASM_TYPE_I64);
+            buf_append(&func, &body);
+            buf_leb128_u(&sec, (uint32_t)func.len);
+            buf_append(&sec, &func);
+            buf_free(&func); buf_free(&body);
+        }
 
         /* User function bodies */
         for (int i = 0; i < total_user_funcs; i++) {

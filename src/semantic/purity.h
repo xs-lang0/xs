@@ -18,6 +18,10 @@
    diagnostics. Idempotent. */
 void purity_analyze(Node *program);
 
+/* Analyze again after a lowering pass rewrote the tree, keeping every
+   fn / lambda the previous run found impure marked impure. */
+void purity_reanalyze(Node *program);
+
 /* Predicate over a stdlib / builtin name. Pure if the name names a
    value-only function with no side effects (math, json, string ops,
    ...); impure otherwise (print, fs.*, time.now, random.*, ...). */

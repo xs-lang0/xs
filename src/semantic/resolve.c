@@ -270,7 +270,26 @@ static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx) {
     }
 
     case NODE_MODULE_DECL: {
+        /* members see each other, in any order, like a file's top level */
+        scope_push(st);
+        for (int hi = 0; hi < n->module_decl.body.len; hi++) {
+            Node *s = n->module_decl.body.items[hi];
+            if (!s) continue;
+            if (VAL_TAG(s) == NODE_FN_DECL && s->fn_decl.name)
+                sym_define(st, s->fn_decl.name, SYM_FN, NULL, s, 0);
+            else if (VAL_TAG(s) == NODE_CLASS_DECL && s->class_decl.name)
+                sym_define(st, s->class_decl.name, SYM_STRUCT, NULL, s, 0);
+            else if (VAL_TAG(s) == NODE_STRUCT_DECL && s->struct_decl.name)
+                sym_define(st, s->struct_decl.name, SYM_STRUCT, NULL, s, 0);
+            else if (VAL_TAG(s) == NODE_ENUM_DECL && s->enum_decl.name)
+                sym_define(st, s->enum_decl.name, SYM_ENUM, NULL, s, 0);
+            else if (VAL_TAG(s) == NODE_MODULE_DECL && s->module_decl.name)
+                sym_define(st, s->module_decl.name, SYM_STRUCT, NULL, s, 0);
+            else if (VAL_TAG(s) == NODE_CONST && s->const_.name)
+                sym_define(st, s->const_.name, SYM_CONST, NULL, s, 0);
+        }
         resolve_list(&n->module_decl.body, st, ctx);
+        scope_pop(st);
         break;
     }
 

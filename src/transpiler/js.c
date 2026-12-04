@@ -3259,12 +3259,15 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_indent(s, depth + 1);
         sb_add(s, "}\n");
         sb_indent(s, depth);
-        sb_add(s, "}\n\n");
+        sb_add(s, "}\n");
+        sb_indent(s, depth);
+        sb_printf(s, "Object.defineProperty(%s, \"__xs_kind\", { value: \"struct\" });\n\n",
+                  n->struct_decl.name);
         break;
     }
     case NODE_ENUM_DECL: {
         sb_indent(s, depth);
-        sb_printf(s, "const %s = Object.freeze({\n", n->enum_decl.name);
+        sb_printf(s, "const %s = Object.freeze(Object.defineProperty({\n", n->enum_decl.name);
         for (int i = 0; i < n->enum_decl.variants.len; i++) {
             EnumVariant *v = &n->enum_decl.variants.items[i];
             sb_indent(s, depth + 1);
@@ -3294,7 +3297,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             sb_addc(s, '\n');
         }
         sb_indent(s, depth);
-        sb_add(s, "});\n\n");
+        sb_printf(s, "}, \"__xs_enum\", { value: \"%s\" }));\n\n", n->enum_decl.name);
         break;
     }
     case NODE_IMPL_DECL: {
@@ -3483,6 +3486,14 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_printf(s, " %s,", m->enum_decl.name);
             } else if (m && VAL_TAG(m) == NODE_CLASS_DECL && m->class_decl.name) {
                 sb_printf(s, " %s,", m->class_decl.name);
+            } else if (m && VAL_TAG(m) == NODE_MODULE_DECL && m->module_decl.name) {
+                sb_printf(s, " %s,", m->module_decl.name);
+            } else if (m && VAL_TAG(m) == NODE_CONST && m->const_.name) {
+                sb_printf(s, " %s,", m->const_.name);
+            } else if (m && (VAL_TAG(m) == NODE_LET || VAL_TAG(m) == NODE_VAR) && m->let.name &&
+                       (!m->let.pattern || VAL_TAG(m->let.pattern) == NODE_PAT_IDENT)) {
+                /* a getter, so the module sees later writes to the binding */
+                sb_printf(s, " get %s() { return %s; },", m->let.name, m->let.name);
             }
         }
         sb_add(s, " };\n");
@@ -3550,7 +3561,10 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             }
         }
         sb_indent(s, depth);
-        sb_add(s, "}\n\n");
+        sb_add(s, "}\n");
+        sb_indent(s, depth);
+        sb_printf(s, "Object.defineProperty(%s, \"__xs_kind\", { value: \"class\" });\n\n",
+                  n->class_decl.name);
         break;
     case NODE_EFFECT_DECL: {
         /* Effect declaration -> symbol constant + documentation */
@@ -4024,6 +4038,8 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    if (typeof v === \"string\") return v;\n");
     sb_add(&s, "    if (typeof v === \"number\" || typeof v === \"bigint\" || typeof v === \"boolean\") return String(v);\n");
     sb_add(&s, "    if (v && v._xs_kind === 'duration') return __xs_dur_repr(v);\n");
+    sb_add(&s, "    if (typeof v === 'function' && v.__xs_kind) return '<' + v.__xs_kind + ' ' + v.name + '>';\n");
+    sb_add(&s, "    if (v && typeof v === 'object' && v.__xs_enum) return '<enum ' + v.__xs_enum + '>';\n");
     sb_add(&s, "    if (Array.isArray(v)) {\n");
     sb_add(&s, "        const open = v.__xs_is_tuple ? \"(\" : \"[\";\n");
     sb_add(&s, "        const close = v.__xs_is_tuple ? \")\" : \"]\";\n");
@@ -4050,7 +4066,7 @@ char *transpile_js(Node *program, const char *filename) {
     /* Collection wrappers (Set, Counter, Deque, Stack, OrderedMap, PriorityQueue)
        expose method properties on the same object as the data. Filter out
        functions so the repr shows only the data shape. */
-    sb_add(&s, "        const keys = Object.keys(v).filter(k => typeof v[k] !== 'function');\n");
+    sb_add(&s, "        const keys = Object.keys(v).filter(k => typeof v[k] !== 'function' && k !== '__type__');\n");
     sb_add(&s, "        if (keys.length > 0) {\n");
     sb_add(&s, "            const parts = keys.map(k => k + \": \" + __xs_repr(v[k]));\n");
     sb_add(&s, "            const body = \"{ \" + parts.join(\", \") + \" }\";\n");
@@ -4381,7 +4397,9 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    if (typeof v === 'number') return Number.isInteger(v) ? 'int' : 'float';\n");
     sb_add(&s, "    if (Array.isArray(v)) return 'array';\n");
     sb_add(&s, "    if (v instanceof Map) return 'map';\n");
-    sb_add(&s, "    if (v && typeof v === 'object' && typeof v.tag === 'string') return 'enum';\n");
+    sb_add(&s, "    if (v && typeof v === 'object' && typeof v.tag === 'string') return v.tag.split('::')[0];\n");
+    sb_add(&s, "    if (v && typeof v === 'object' && v.__xs_enum) return v.__xs_enum;\n");
+    sb_add(&s, "    if (typeof v === 'function' && v.__xs_kind) return v.name;\n");
     sb_add(&s, "    if (v && typeof v === 'object') {\n");
     sb_add(&s, "        const ctor = v.constructor && v.constructor.name;\n");
     sb_add(&s, "        return ctor && ctor !== 'Object' ? ctor : 'map';\n");
