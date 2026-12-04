@@ -369,6 +369,30 @@ static void emit_params(SB *s, ParamList *pl) {
 }
 
 /* expression emitter */
+/* `t op= v` is emitted as `t = t op v`, so every operator goes through
+   the same path (and the same type checks) as the plain binop. The
+   temporary nodes borrow the target and value; free_compound releases
+   only the two shells. */
+static Node *desugar_compound(Node *n) {
+    const char *op = n->assign.op;
+    size_t len = strlen(op);
+    if (len < 2 || op[len - 1] != '=') return NULL;
+    Node *bin = node_new(NODE_BINOP, n->span);
+    memset(bin->binop.op, 0, sizeof bin->binop.op);
+    memcpy(bin->binop.op, op, len - 1);
+    bin->binop.left = n->assign.target;
+    bin->binop.right = n->assign.value;
+    Node *as = node_new(NODE_ASSIGN, n->span);
+    strcpy(as->assign.op, "=");
+    as->assign.target = n->assign.target;
+    as->assign.value = bin;
+    return as;
+}
+static void free_compound(Node *as) {
+    free(as->assign.value);
+    free(as);
+}
+
 static void emit_expr(SB *s, Node *n, int depth) {
     if (!n) { sb_add(s, "undefined"); return; }
     switch (VAL_TAG(n)) {
@@ -666,8 +690,15 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, ", ");
             emit_expr(s, n->binop.left, depth);
             sb_addc(s, ')');
+        } else if (strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0 ||
+                   strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) {
+            sb_printf(s, "__xs_bit(\"%s\", ", op);
+            emit_expr(s, n->binop.left, depth);
+            sb_add(s, ", ");
+            emit_expr(s, n->binop.right, depth);
+            sb_addc(s, ')');
         } else {
-            /* default: -, *, %, <, >, <=, >=, &, |, ^, <<, >> */
+            /* default: <, >, <=, >= */
             sb_addc(s, '(');
             emit_expr(s, n->binop.left, depth);
             sb_addc(s, ' ');
@@ -691,6 +722,16 @@ static void emit_expr(SB *s, Node *n, int depth) {
                Result::Err(e) via a sentinel throw caught by the
                enclosing fn (see fn-decl emit for the wrapping try). */
             sb_add(s, "__xs_try(");
+            emit_expr(s, n->unary.expr, depth);
+            sb_addc(s, ')');
+        } else if (n->unary.prefix && strcmp(op, "~") == 0) {
+            sb_add(s, "__xs_bnot(");
+            emit_expr(s, n->unary.expr, depth);
+            sb_addc(s, ')');
+        } else if (n->unary.prefix && strcmp(op, "-") == 0 && n->unary.expr &&
+                   VAL_TAG(n->unary.expr) != NODE_LIT_INT &&
+                   VAL_TAG(n->unary.expr) != NODE_LIT_FLOAT) {
+            sb_add(s, "__xs_neg(");
             emit_expr(s, n->unary.expr, depth);
             sb_addc(s, ')');
         } else if (n->unary.prefix) {
@@ -1299,6 +1340,10 @@ static void emit_expr(SB *s, Node *n, int depth) {
         break;
     case NODE_ASSIGN: {
         Node *tgt = n->assign.target;
+        if (strcmp(n->assign.op, "=") != 0) {
+            Node *plain = desugar_compound(n);
+            if (plain) { emit_expr(s, plain, depth); free_compound(plain); break; }
+        }
         if (tgt && VAL_TAG(tgt) == NODE_INDEX && strcmp(n->assign.op, "=") == 0) {
             sb_add(s, "__xs_setidx(");
             emit_expr(s, tgt->index.obj, depth);
@@ -4197,6 +4242,34 @@ char *transpile_js(Node *program, const char *filename) {
        try/catch arms can pattern-match `e.kind == "division by zero"`,
        which is what the interp throws. */
     sb_add(&s, "const __xs_err = (kind, msg) => { const m = new Map(); m.set('kind', kind); m.set('message', msg || kind); return m; };\n");
+    /* Bitwise ops take ints only, like the other backends, and run on
+       64-bit BigInts because JS's own operators truncate to 32 bits
+       (`1 << 40` would be 256). Shifts follow the interpreter: a
+       negative count throws, a left shift grows into a bigint. */
+    sb_add(&s, "const __xs_isint = (v) => (typeof v === 'number' && Number.isInteger(v)) || typeof v === 'bigint';\n");
+    sb_add(&s, "const __xs_small = (r) => (r >= -9007199254740991n && r <= 9007199254740991n) ? Number(r) : r;\n");
+    sb_add(&s, "const __xs_bit = (op, a, b) => {\n");
+    sb_add(&s, "    if (!__xs_isint(a) || !__xs_isint(b))\n");
+    sb_add(&s, "        throw __xs_err('type mismatch', \"operator '\" + op + \"' is not defined for \" + __xs_type(a) + ' and ' + __xs_type(b));\n");
+    sb_add(&s, "    const A = BigInt(a), B = BigInt(b);\n");
+    sb_add(&s, "    if ((op === '<<' || op === '>>') && B < 0n) throw __xs_err('ValueError', 'shift count cannot be negative');\n");
+    sb_add(&s, "    switch (op) {\n");
+    sb_add(&s, "        case '&': return __xs_small(A & B);\n");
+    sb_add(&s, "        case '|': return __xs_small(A | B);\n");
+    sb_add(&s, "        case '^': return __xs_small(A ^ B);\n");
+    sb_add(&s, "        case '<<': return B >= 64n ? 0 : __xs_small(A << B);\n");
+    sb_add(&s, "        default: return B >= 64n ? (A < 0n ? -1 : 0) : __xs_small(A >> B);\n");
+    sb_add(&s, "    }\n");
+    sb_add(&s, "};\n");
+    sb_add(&s, "const __xs_bnot = (a) => {\n");
+    sb_add(&s, "    if (!__xs_isint(a)) throw __xs_err('type mismatch', \"operator '~' is not defined for \" + __xs_type(a));\n");
+    sb_add(&s, "    return __xs_small(~BigInt(a));\n");
+    sb_add(&s, "};\n");
+    sb_add(&s, "const __xs_neg = (a) => {\n");
+    sb_add(&s, "    if (typeof a === 'number' || typeof a === 'bigint') return -a;\n");
+    sb_add(&s, "    if (__xs_is_duration(a)) return __xs_dur(-a.ns);\n");
+    sb_add(&s, "    throw __xs_err('type mismatch', \"operator '-' is not defined for \" + __xs_type(a));\n");
+    sb_add(&s, "};\n");
     sb_add(&s, "const __xs_div = (a, b) => {\n");
     /* Duration / Duration -> float ratio. Duration / scalar -> Duration. */
     sb_add(&s, "    if (__xs_is_duration(a) && __xs_is_duration(b)) {\n");

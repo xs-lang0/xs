@@ -154,7 +154,7 @@ diffs the three outputs.
 
 ## C Transpiler
 
-`xs --emit c file.xs` generates standalone C that compiles with gcc/clang.
+`xs --emit c file.xs` generates standalone C that compiles with gcc or clang, including MinGW on Windows.
 
 | Feature | Status |
 |---------|--------|
@@ -173,11 +173,11 @@ diffs the three outputs.
 | Bigint with arbitrary precision | works (decimal-string add/mul, overflow promotion) |
 | Cross-file `use "./mod.xs"` (alias + selective destructure) | works |
 | Stdlib `import` (math/json/fs/time) | works |
-| Algebraic effects (single-shot) | works (setjmp/longjmp, nested-fn dispatcher) |
+| Algebraic effects (single-shot) | works (setjmp/longjmp; the arms compile to an ordinary closure) |
 | Algebraic effects (multi-shot resume) | not yet (needs delimited continuations) |
 | Plugins | not supported (requires runtime) |
 
-Conformance suite: **17 / 17 PASS** under `gcc -O2`, matching interp / VM / JIT byte-for-byte.
+Conformance suite: **16 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT byte-for-byte. Not yet: c17 (a `module` declared inside a `use`d file, reached from that file's methods) and c18 (`__pure?` purity introspection). The regression corpus passes in full under gcc, clang and MinGW.
 
 ## JavaScript Transpiler
 
@@ -227,15 +227,21 @@ methods, higher-order array methods (`.map` / `.filter` / `.reduce`
 / `.fold` / `.each` / `.some` / `.every` / `.find` / `.sort_with`
 / `.flat_map` / `.group_by` / `.partition` / `.sum` / `.product`
 / `.min_by` / `.max_by` / `.count`), string iteration (`.chars` /
-`.bytes` / `.lines` / `.graphemes`), bigint with arbitrary precision,
+`.bytes` / `.lines` / `.graphemes`), bigints for `+` / `*` / `==` and printing,
 stdlib `import` (math / json / fs / time), cross-file `use "..."`
 with `as` rename and selective destructure, reactive `bind`
 (one-shot, no recompute).
 
-Conformance suite: **17 / 17 PASS** under `wasmtime`, matching
-interpreter / VM / JIT output byte-for-byte. The `make wasm` runtime
-build remains the production browser path; `--emit wasm` is now a
-viable AOT path for any program that runs under the other backends.
+Ints are 32-bit cells that promote to decimal-string bigints, and
+those bigints don't yet support `-`, `/`, `%`, `//`, ordering or the
+bitwise operators: `10000000000 - 1` comes out wrong. Programs that do
+arithmetic past 32 bits want `--emit c` or the runtime build.
+
+Conformance suite: **16 / 18 PASS** under `wasmtime`, matching
+interpreter / VM / JIT output byte-for-byte; c17 and c18 fail for the
+same reasons as under `--emit c`. The `make wasm` runtime build remains
+the production browser path; `--emit wasm` is a working AOT path for
+programs inside those limits.
 
 ## Tooling
 
@@ -306,9 +312,10 @@ regression layers under wasmtime.
   (`yield*`); the handle body itself runs inside a `function*()` so
   bare `yield` no longer escapes the wrapper. `perform` outside a
   `handle` is a parse error.
-- Effects on the C target run single-shot via setjmp/longjmp + a GCC
-  nested-function dispatcher (v1.2.1). Multi-shot resume on `--emit c`
-  still needs full delimited continuations; tracked for v1.3.
+- Effects on the C target run single-shot via setjmp/longjmp, with the
+  handler arms compiled as an ordinary closure so the output builds
+  with gcc and clang alike. Multi-shot resume on `--emit c` still needs
+  full delimited continuations; tracked for v1.3.
 - Effects on the WASM transpiler (`--emit wasm`) trap with `wasm
   'unreachable'` on `perform`. The runtime build (`make wasm` / `xs.wasm`)
   is the path for browser execution; `--emit wasm` covers the AOT

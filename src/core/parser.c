@@ -395,6 +395,25 @@ static void synchronize(Parser *p) {
 }
 
 static void parse_error_at(Parser *p, Span span, const char *code,
+                           const char *fmt, ...);
+
+/* `let l = Lib { 0 }` used to parse as `let l = Lib` followed by a
+   separate block, quietly binding the type itself. Once a value is
+   complete, a `{` on the same line can't start anything meaningful, so
+   stop there and say what was probably meant. */
+static void reject_brace_after_value(Parser *p, Node *val) {
+    if (!val || p->pos == 0) return;
+    Token *t = pp_peek(p, 0);
+    Token *last = &p->tokens[p->pos - 1];
+    if (t->kind != TK_LBRACE || t->span.line != last->span.line) return;
+    if (val->tag == NODE_IDENT || val->tag == NODE_FIELD || val->tag == NODE_SCOPE)
+        parse_error_at(p, t->span, "P0001",
+                       "struct fields need names here, like `Name { field: value }`");
+    else
+        parse_error_at(p, t->span, "P0001", "unexpected '{' after the value");
+}
+
+static void parse_error_at(Parser *p, Span span, const char *code,
                            const char *fmt, ...) {
     if (p->panic_mode) return;
     p->panic_mode = 1;
@@ -1788,6 +1807,7 @@ static Node *parse_prefix(Parser *p) {
         if (next->kind != TK_SEMICOLON && next->kind != TK_RBRACE &&
             next->kind != TK_EOF) {
             val = parse_expr(p, 0);
+            reject_brace_after_value(p, val);
         }
         Node *n = node_new(NODE_RETURN, span);
         n->ret.value = val;
@@ -4627,6 +4647,7 @@ static Node *parse_stmt(Parser *p) {
         n->let.pattern  = pat;
         n->let.name     = (VAL_TAG(pat) == NODE_PAT_IDENT) ?
                            xs_strdup(pat->pat_ident.name) : NULL;
+        reject_brace_after_value(p, val);
         n->let.value    = val;
         n->let.mutable  = mutable;
         n->let.is_scoped = decl_is_scoped;
@@ -4659,6 +4680,7 @@ static Node *parse_stmt(Parser *p) {
         n->let.pattern  = pat;
         n->let.name     = (VAL_TAG(pat) == NODE_PAT_IDENT) ?
                            xs_strdup(pat->pat_ident.name) : NULL;
+        reject_brace_after_value(p, val);
         n->let.value    = val;
         n->let.mutable  = 1;
         n->let.is_scoped = decl_is_scoped;
@@ -4688,6 +4710,7 @@ static Node *parse_stmt(Parser *p) {
         if (!pp_match(p, TK_SEMICOLON)) pp_match(p, TK_NEWLINE);
         Node *n = node_new(NODE_CONST, span);
         n->const_.name     = xs_strdup(name_tok3->sval ? name_tok3->sval : "");
+        reject_brace_after_value(p, val);
         n->const_.value    = val;
         n->const_.type_ann = ann;
         n->const_.contract = contract;

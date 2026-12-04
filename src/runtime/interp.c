@@ -481,6 +481,27 @@ void interp_define_native(Interp *i, const char *name, NativeFn fn) {
 }
 
 static Value *eval_binop(Interp *i, Node *n);
+
+/* `t op= v` evaluates as `t op v` through eval_binop, so it gets exactly
+   the semantics of the plain operator: overflow promotion, durations,
+   array concat, type errors. Kept out of line: the temporary node would
+   otherwise sit in every frame of the recursive evaluator and eat into
+   the C stack that deep recursion needs. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static Value *eval_compound_assign(Interp *i, Node *n) {
+    Node bin;
+    memset(&bin, 0, sizeof bin);
+    bin.tag = NODE_BINOP;
+    bin.span = n->span;
+    size_t ol = strlen(n->assign.op);
+    memcpy(bin.binop.op, n->assign.op, ol - 1);
+    bin.binop.left = n->assign.target;
+    bin.binop.right = n->assign.value;
+    return eval_binop(i, &bin);
+}
+
 Value *call_value(Interp *i, Value *callee, Value **args, int argc,
                           const char *call_site);
 static int match_pattern(Interp *i, Node *pat, Value *val, Env *env);
@@ -5140,7 +5161,8 @@ static Value *eval_binop(Interp *i, Node *n) {
        error rather than silently returning null, so try/catch sees a
        real exception. */
     if (op[0] == '+' || op[0] == '-' || op[0] == '*' || op[0] == '/' ||
-        op[0] == '%' || op[0] == '<' || op[0] == '>') {
+        op[0] == '%' || op[0] == '<' || op[0] == '>' ||
+        op[0] == '&' || op[0] == '|' || op[0] == '^') {
         xs_runtime_error(n->span, "type mismatch", NULL,
                          "operator '%s' is not defined for these operands", op);
     }
@@ -5632,11 +5654,21 @@ Value *interp_eval(Interp *i, Node *n) {
             if (VAL_TAG(v) == XS_INT)   result = xs_safe_neg(VAL_INT(v));
             else if (VAL_TAG(v) == XS_BIGINT) result = xs_numeric_neg(v);
             else if (VAL_TAG(v)==XS_FLOAT) result = xs_float(-v->f);
-            else result = value_incref(XS_NULL_VAL);
+            else if (VAL_TAG(v)==XS_DURATION) result = xs_duration(-v->i);
+            else {
+                xs_runtime_error(n->span, "type mismatch", NULL,
+                                 "operator '-' is not defined for %s", value_type_str(v));
+                result = value_incref(XS_NULL_VAL);
+            }
         } else if (n->unary.op[0] == '!') {
             result = value_truthy(v) ? value_incref(XS_FALSE_VAL) : value_incref(XS_TRUE_VAL);
         } else if (n->unary.op[0] == '~') {
-            result = (VAL_TAG(v)==XS_INT) ? xs_int(~VAL_INT(v)) : value_incref(XS_NULL_VAL);
+            if (VAL_TAG(v) == XS_INT) result = xs_int(~VAL_INT(v));
+            else {
+                xs_runtime_error(n->span, "type mismatch", NULL,
+                                 "operator '~' is not defined for %s", value_type_str(v));
+                result = value_incref(XS_NULL_VAL);
+            }
         } else {
             result = value_incref(v);
         }
@@ -5645,57 +5677,15 @@ Value *interp_eval(Interp *i, Node *n) {
     }
 
     case NODE_ASSIGN: {
-        Value *val = EVAL(i, n->assign.value);
         Node *target = n->assign.target;
-        Value *result = val;
+        Value *val;
         if (n->assign.op[0] != '=' || n->assign.op[1] != '\0') {
-            Value *old = EVAL(i, target);
-            char opbuf[8] = {0};
-            const char *aop = n->assign.op;
-            if (strcmp(aop,"+=") == 0)   strcpy(opbuf,"+");
-            else if (strcmp(aop,"-=") == 0) strcpy(opbuf,"-");
-            else if (strcmp(aop,"*=") == 0) strcpy(opbuf,"*");
-            else if (strcmp(aop,"/=") == 0) strcpy(opbuf,"/");
-            else if (strcmp(aop,"%=") == 0) strcpy(opbuf,"%");
-            else if (strcmp(aop,"&=") == 0) strcpy(opbuf,"&");
-            else if (strcmp(aop,"|=") == 0) strcpy(opbuf,"|");
-            else if (strcmp(aop,"^=") == 0) strcpy(opbuf,"^");
-            else if (strcmp(aop,"**=") == 0) strcpy(opbuf,"**");
-            else strcpy(opbuf,"=");
-            Value *computed = NULL;
-            if (VAL_TAG(old)==XS_INT && VAL_TAG(val)==XS_INT) {
-                int64_t a=VAL_INT(old), b=VAL_INT(val);
-                if (opbuf[0]=='+') computed=xs_int(a+b);
-                else if(opbuf[0]=='-') computed=xs_int(a-b);
-                else if(opbuf[0]=='*'&&opbuf[1]=='\0') computed=xs_int(a*b);
-                else if(opbuf[0]=='/'&&opbuf[1]=='\0') { if(!b){xs_runtime_error(n->span,"division by zero",NULL,"cannot divide by zero");computed=value_incref(XS_NULL_VAL);}else computed=xs_int(a/b); }
-                else if(opbuf[0]=='%') { if(!b){xs_runtime_error(n->span,"modulo by zero",NULL,"cannot take remainder with divisor zero");computed=value_incref(XS_NULL_VAL);}else computed=xs_int(a%b); }
-                else if(opbuf[0]=='&') computed=xs_int(a&b);
-                else if(opbuf[0]=='|') computed=xs_int(a|b);
-                else if(opbuf[0]=='^') computed=xs_int(a^b);
-                else computed=value_incref(val);
-            } else if ((VAL_TAG(old)==XS_FLOAT||VAL_TAG(old)==XS_INT) &&
-                       (VAL_TAG(val)==XS_FLOAT||VAL_TAG(val)==XS_INT)) {
-                double a2=(VAL_TAG(old)==XS_FLOAT)?old->f:(double)VAL_INT(old);
-                double b3=(VAL_TAG(val)==XS_FLOAT)?val->f:(double)VAL_INT(val);
-                if (opbuf[0]=='+') computed=xs_float(a2+b3);
-                else if(opbuf[0]=='-') computed=xs_float(a2-b3);
-                else if(opbuf[0]=='*') computed=xs_float(a2*b3);
-                else if(opbuf[0]=='/') computed=b3?xs_float(a2/b3):xs_float(0);
-                else computed=value_incref(val);
-            } else if (VAL_TAG(old)==XS_STR && opbuf[0]=='+') {
-                char *rs=value_str(val);
-                int la=(int)strlen(old->s),lb=(int)strlen(rs);
-                char *buf=xs_malloc(la+lb+1);
-                memcpy(buf,old->s,la); memcpy(buf+la,rs,lb+1);
-                free(rs); computed=xs_str(buf); free(buf);
-            } else {
-                computed=value_incref(val);
-            }
-            value_decref(old);
-            value_decref(val);
-            result=computed; val=computed;
+            val = eval_compound_assign(i, n);
+            if (i->cf.signal) return val;
+        } else {
+            val = EVAL(i, n->assign.value);
         }
+        Value *result = val;
 
         if (VAL_TAG(target) == NODE_IDENT) {
             TRACE_STORE(i, target->ident.name, result);
@@ -9570,6 +9560,14 @@ void interp_exec(Interp *i, Node *stmt) {
                     already_hoisted = 1;
                 }
             }
+            /* or it went into an overload set while hoisting */
+            if (existing && VAL_TAG(existing) == XS_OVERLOAD && existing->overload) {
+                for (int k = 0; k < existing->overload->len; k++) {
+                    Value *o = existing->overload->items[k];
+                    if (o && VAL_TAG(o) == XS_FUNC && o->fn &&
+                        o->fn->body == stmt->fn_decl.body) { already_hoisted = 1; break; }
+                }
+            }
             if (already_hoisted) {
                 /* nothing to do -- hoist already did it */
             } else if (existing && VAL_TAG(existing) == XS_OVERLOAD) {
@@ -10772,6 +10770,15 @@ static void hoist_functions(Interp *i, NodeList *stmts) {
         Node *stmt = stmts->items[j];
         if (!stmt || VAL_TAG(stmt) != NODE_FN_DECL) continue;
         if (!stmt->fn_decl.body || !stmt->fn_decl.name) continue;
+        /* an earlier decl of the same name in this list makes this
+           one an overload, the same set the statement path builds */
+        int overloads_earlier = 0;
+        for (int e = 0; e < j && !overloads_earlier; e++) {
+            Node *prev = stmts->items[e];
+            if (prev && VAL_TAG(prev) == NODE_FN_DECL && prev->fn_decl.body &&
+                prev->fn_decl.name && strcmp(prev->fn_decl.name, stmt->fn_decl.name) == 0)
+                overloads_earlier = 1;
+        }
 
         int nparams = stmt->fn_decl.params.len;
         Node **params = nparams ? xs_malloc(nparams * sizeof(Node*)) : NULL;
@@ -10816,7 +10823,18 @@ static void hoist_functions(Interp *i, NodeList *stmts) {
         if (stmt->fn_decl.ret_type && stmt->fn_decl.ret_type->name)
             fn->ret_type_name = xs_strdup(stmt->fn_decl.ret_type->name);
         Value *v = xs_func_new(fn);
-        env_define(i->env, stmt->fn_decl.name, v, 1);
+        Value *existing = overloads_earlier ? env_get(i->env, stmt->fn_decl.name) : NULL;
+        if (existing && VAL_TAG(existing) == XS_OVERLOAD) {
+            array_push(existing->overload, value_incref(v));
+        } else if (existing && VAL_TAG(existing) == XS_FUNC) {
+            Value *oset = xs_overload_new();
+            array_push(oset->overload, value_incref(existing));
+            array_push(oset->overload, value_incref(v));
+            env_define(i->env, stmt->fn_decl.name, oset, 1);
+            value_decref(oset);
+        } else {
+            env_define(i->env, stmt->fn_decl.name, v, 1);
+        }
         register_fn_decl_triggers(i, stmt, v);
         /* Wrapping decorators: feed the bound fn through @memoize /
            @retry / @trace / @timed in declaration order, re-binding

@@ -2175,6 +2175,12 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 PUSH(value_incref(XS_NULL_VAL)); /* placeholder; unwind pops it */
                 break;
             }
+            if (v == XS_UNSET_VAL) {
+                xs_runtime_error(vm_current_span(vm), "not found in this scope", NULL,
+                                 "name is not defined: used before its declaration ran");
+                PUSH(value_incref(XS_NULL_VAL));
+                break;
+            }
             PUSH(value_incref(v ? v : XS_NULL_VAL));
             break;
         }
@@ -2182,24 +2188,36 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             int slot   = (int)INSTR_Bx(instr);
             Value *old = frame->base[slot];
             frame->base[slot] = POP();
-            if (old && old != XS_DELETED_VAL) value_decref(old);
+            if (old && old != XS_DELETED_VAL && old != XS_UNSET_VAL) value_decref(old);
             break;
         }
         case OP_DEL_LOCAL: {
+            /* A = 1 marks a top-level slot reserved ahead of its
+               declaration (see NODE_PROGRAM in the compiler) */
             int slot   = (int)INSTR_Bx(instr);
             Value *old = frame->base[slot];
-            frame->base[slot] = XS_DELETED_VAL;
+            frame->base[slot] = INSTR_A(instr) ? XS_UNSET_VAL : XS_DELETED_VAL;
             if (old && old != XS_DELETED_VAL) value_decref(old);
             break;
         }
-        case OP_LOAD_UPVALUE:
-            PUSH(value_incref(*CL->upvalues[INSTR_Bx(instr)]->ptr));
+        case OP_LOAD_UPVALUE: {
+            Value *uvv = *CL->upvalues[INSTR_Bx(instr)]->ptr;
+            if (uvv == XS_UNSET_VAL) {
+                /* a hoisted fn reading a top-level variable whose
+                   declaration hasn't run, as the interpreter reports */
+                xs_runtime_error(vm_current_span(vm), "not found in this scope", NULL,
+                                 "name is not defined: used before its declaration ran");
+                PUSH(value_incref(XS_NULL_VAL));
+                break;
+            }
+            PUSH(value_incref(uvv));
             break;
+        }
         case OP_STORE_UPVALUE: {
             Upvalue *uv = CL->upvalues[INSTR_Bx(instr)];
             Value *old  = *uv->ptr;
             *uv->ptr    = POP();
-            if (old) value_decref(old);
+            if (old && old != XS_UNSET_VAL && old != XS_DELETED_VAL) value_decref(old);
             break;
         }
         case OP_LOAD_GLOBAL: {
@@ -2471,8 +2489,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 PUSH(xs_safe_neg(VAL_INT(a)));
             } else if (VAL_TAG(a) == XS_BIGINT) {
                 PUSH(xs_numeric_neg(a));
-            } else {
+            } else if (VAL_TAG(a) == XS_FLOAT) {
                 PUSH(xs_float(-a->f));
+            } else if (VAL_TAG(a) == XS_DURATION) {
+                PUSH(xs_duration(-a->i));
+            } else {
+                xs_runtime_error(vm_current_span(vm), "type mismatch", NULL,
+                    "operator '-' is not defined for %s", value_type_str(a));
+                PUSH(value_incref(XS_NULL_VAL));
             }
             value_decref(a); break;
         }
@@ -6179,13 +6203,35 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             break;
         }
 
-        /* bitwise */
-        case OP_BAND: { Value *b=POP(),*a=POP(); PUSH(xs_int(VAL_INT(a) & VAL_INT(b))); value_decref(a);value_decref(b); break; }
-        case OP_BOR:  { Value *b=POP(),*a=POP(); PUSH(xs_int(VAL_INT(a) | VAL_INT(b))); value_decref(a);value_decref(b); break; }
-        case OP_BXOR: { Value *b=POP(),*a=POP(); PUSH(xs_int(VAL_INT(a) ^ VAL_INT(b))); value_decref(a);value_decref(b); break; }
-        case OP_BNOT: { Value *a=POP(); PUSH(xs_int(~VAL_INT(a))); value_decref(a); break; }
+        /* bitwise: ints only. Anything else used to be read through
+           VAL_INT anyway, so `1 | 2.5` mixed in the float's bits and
+           `0xFF & true` quietly gave 1. */
+#define VM_BITWISE_INTS(A, B, OPS) \
+            if (!VAL_IS_INT(A) || !VAL_IS_INT(B)) { \
+                xs_runtime_error(vm_current_span(vm), "type mismatch", NULL, \
+                    "operator '" OPS "' is not defined for %s and %s", \
+                    value_type_str(A), value_type_str(B)); \
+                value_decref(A); value_decref(B); \
+                PUSH(value_incref(XS_NULL_VAL)); \
+                break; \
+            }
+        case OP_BAND: { Value *b=POP(),*a=POP(); VM_BITWISE_INTS(a, b, "&"); PUSH(xs_int(VAL_INT(a) & VAL_INT(b))); value_decref(a);value_decref(b); break; }
+        case OP_BOR:  { Value *b=POP(),*a=POP(); VM_BITWISE_INTS(a, b, "|"); PUSH(xs_int(VAL_INT(a) | VAL_INT(b))); value_decref(a);value_decref(b); break; }
+        case OP_BXOR: { Value *b=POP(),*a=POP(); VM_BITWISE_INTS(a, b, "^"); PUSH(xs_int(VAL_INT(a) ^ VAL_INT(b))); value_decref(a);value_decref(b); break; }
+        case OP_BNOT: {
+            Value *a=POP();
+            if (!VAL_IS_INT(a)) {
+                xs_runtime_error(vm_current_span(vm), "type mismatch", NULL,
+                    "operator '~' is not defined for %s", value_type_str(a));
+                value_decref(a);
+                PUSH(value_incref(XS_NULL_VAL));
+                break;
+            }
+            PUSH(xs_int(~VAL_INT(a))); value_decref(a); break;
+        }
         case OP_SHL:  {
             Value *b=POP(),*a=POP();
+            VM_BITWISE_INTS(a, b, "<<");
             int64_t n2 = VAL_INT(b);
             if (n2 < 0) {
                 value_decref(a); value_decref(b);
@@ -6216,6 +6262,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
         case OP_SHR:  {
             Value *b=POP(),*a=POP();
+            VM_BITWISE_INTS(a, b, ">>");
             int64_t n2 = VAL_INT(b);
             if (n2 < 0) {
                 value_decref(a); value_decref(b);

@@ -27,6 +27,7 @@ extern Value *XS_NULL_VAL;
 extern Value *XS_TRUE_VAL;
 extern Value *XS_FALSE_VAL;
 extern Value *XS_DELETED_VAL; /* tombstone for del'd local slots; pointer identity only */
+extern Value *XS_UNSET_VAL;   /* top-level slot whose declaration hasn't run yet; pointer identity only */
 
 Value *value_incref(Value *v);
 void   value_decref(Value *v);

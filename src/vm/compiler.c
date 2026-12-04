@@ -23,6 +23,7 @@ typedef struct Local {
     int   slot;
     int   depth;
     int   is_captured;
+    int   reserved;   /* top-level name claimed before its declaration runs */
 } Local;
 
 typedef struct CompilerScope {
@@ -109,7 +110,32 @@ static int local_add(CompilerScope *scope, const char *name) {
     l->slot        = scope->proto->nlocals++;
     l->depth       = scope->scope_depth;
     l->is_captured = 0;
+    l->reserved    = 0;
     return l->slot;
+}
+
+/* Slot for a let / var / const being declared. At the top level of the
+   program the name may already have a slot reserved by the hoisting in
+   NODE_PROGRAM, which fns compiled earlier have captured; use that one. */
+static int local_for_decl(CompilerScope *scope, const char *name) {
+    if (scope->enclosing == NULL && scope->scope_depth == 0) {
+        int newest = -1;
+        for (int i = scope->n_locals - 1; i >= 0; i--) {
+            if (strcmp(scope->locals[i].name, name) != 0) continue;
+            if (newest < 0) newest = i;
+            if (!scope->locals[i].reserved) continue;
+            if (i == newest) return scope->locals[i].slot;
+            /* something in between (a match arm's binding, say) took the
+               name since; point the name back at the reserved slot so the
+               code after this declaration reads what it assigns */
+            if (scope->n_locals >= MAX_LOCALS) return scope->locals[i].slot;
+            Local *l = &scope->locals[scope->n_locals++];
+            *l = scope->locals[i];
+            l->depth = scope->scope_depth;
+            return l->slot;
+        }
+    }
+    return local_add(scope, name);
 }
 
 static int local_resolve(CompilerScope *scope, const char *name) {
@@ -1032,7 +1058,8 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             int is_top_pub = is_top && n->let.is_pub;
             int expose_global = is_top_pub || (is_top && g_compile_for_module);
             if (want_value || expose_global) emit(c, MAKE_A(OP_DUP, 0, 0));
-            int slot = local_add(c->current, n->let.name ? n->let.name : "<anon>");
+            int slot = n->let.name ? local_for_decl(c->current, n->let.name)
+                                   : local_add(c->current, "<anon>");
             emit_a(c, OP_STORE_LOCAL, slot);
             if (expose_global)
                 emit_a(c, OP_STORE_GLOBAL, emit_global_name(c, n->let.name));
@@ -1061,7 +1088,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         int is_top_pub = is_top && n->const_.is_pub;
         int expose_global = is_top_pub || (is_top && g_compile_for_module);
         if (want_value || expose_global) emit(c, MAKE_A(OP_DUP, 0, 0));
-        int slot = local_add(c->current, n->const_.name);
+        int slot = local_for_decl(c->current, n->const_.name);
         emit_a(c, OP_STORE_LOCAL, slot);
         if (expose_global)
             emit_a(c, OP_STORE_GLOBAL, emit_global_name(c, n->const_.name));
@@ -1337,8 +1364,40 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
     }
 
     case NODE_PROGRAM:
-        for (int i = 0; i < n->program.stmts.len; i++)
-            compile_node(c, n->program.stmts.items[i], 0);
+        /* Top-level fns are hoisted, as in the interpreter: bind them all
+           first so code above a declaration can already call it. The
+           top-level let / var / const names get their slots before that,
+           so the fns resolve them to the same slots the declarations fill
+           in later; reading one before its declaration runs is an error,
+           as in the interpreter. */
+        for (int i = 0; i < n->program.stmts.len; i++) {
+            Node *s = n->program.stmts.items[i];
+            const char *nm = NULL;
+            if (s && (VAL_TAG(s) == NODE_LET || VAL_TAG(s) == NODE_VAR) && s->let.name) {
+                Node *pat = s->let.pattern;
+                int destructures = pat && (VAL_TAG(pat) == NODE_PAT_TUPLE || VAL_TAG(pat) == NODE_PAT_SLICE ||
+                                           VAL_TAG(pat) == NODE_PAT_STRUCT || VAL_TAG(pat) == NODE_PAT_MAP);
+                if (!destructures) nm = s->let.name;
+            } else if (s && VAL_TAG(s) == NODE_CONST && s->const_.name) {
+                nm = s->const_.name;
+            }
+            if (!nm || local_resolve(c->current, nm) >= 0) continue;
+            int slot = local_add(c->current, nm);
+            c->current->locals[c->current->n_locals - 1].reserved = 1;
+            /* "not declared yet" until the declaration stores into it */
+            emit(c, MAKE_A(OP_DEL_LOCAL, 1, (uint16_t)slot));
+        }
+        for (int i = 0; i < n->program.stmts.len; i++) {
+            Node *s = n->program.stmts.items[i];
+            if (s && VAL_TAG(s) == NODE_FN_DECL && s->fn_decl.body && s->fn_decl.name)
+                compile_node(c, s, 0);
+        }
+        for (int i = 0; i < n->program.stmts.len; i++) {
+            Node *s = n->program.stmts.items[i];
+            if (s && VAL_TAG(s) == NODE_FN_DECL && s->fn_decl.body && s->fn_decl.name)
+                continue;
+            compile_node(c, s, 0);
+        }
         return;
 
     case NODE_LIT_MAP: {

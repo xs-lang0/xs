@@ -18,6 +18,7 @@ Value *XS_NULL_VAL   = NULL;
 Value *XS_TRUE_VAL   = NULL;
 Value *XS_FALSE_VAL  = NULL;
 Value *XS_DELETED_VAL = NULL;
+Value *XS_UNSET_VAL   = NULL;
 
 /* Thread-local freelist for Value structs. Arithmetic-heavy code
    (fib, loop_sum) allocates millions of short-lived ints; going
@@ -77,6 +78,8 @@ void value_init_singletons(void) {
     XS_FALSE_VAL->refcount = 1000000;
     XS_DELETED_VAL = val_alloc(XS_NULL);
     XS_DELETED_VAL->refcount = 1000000; /* pinned tombstone; identified by pointer only */
+    XS_UNSET_VAL = val_alloc(XS_NULL);
+    XS_UNSET_VAL->refcount = 1000000;
 }
 
 /* Release the pinned singletons and drain the int-value freelist.
@@ -87,6 +90,7 @@ void value_free_singletons(void) {
     if (XS_TRUE_VAL)     { free(XS_TRUE_VAL);     XS_TRUE_VAL     = NULL; }
     if (XS_FALSE_VAL)    { free(XS_FALSE_VAL);    XS_FALSE_VAL    = NULL; }
     if (XS_DELETED_VAL)  { free(XS_DELETED_VAL);  XS_DELETED_VAL  = NULL; }
+    if (XS_UNSET_VAL)    { free(XS_UNSET_VAL);    XS_UNSET_VAL    = NULL; }
     while (g_val_freelist) {
         Value *next = (Value *)g_val_freelist->fn;
         free(g_val_freelist);

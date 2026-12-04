@@ -507,6 +507,19 @@ static int locals_add(LocalMap *l, const char *name) {
     return idx;
 }
 
+/* A top-level `let x` lives in a wasm global, but a match arm or loop
+   earlier in the program may have bound `x` as a local of the top-level
+   function, and reads look at locals first. Once the global is assigned,
+   retire that local's name so later reads reach the global. */
+static void locals_retire(LocalMap *l, const char *name) {
+    for (int i = 0; i < l->n_locals; i++) {
+        if (l->names[i] && strcmp(l->names[i], name) == 0) {
+            free(l->names[i]);
+            l->names[i] = strdup("<retired>");
+        }
+    }
+}
+
 static int locals_ensure(LocalMap *l, const char *name) {
     int idx = locals_find(l, name);
     if (idx >= 0) return idx;
@@ -1482,6 +1495,109 @@ static void compile_block_expr(Node *block, WasmBuf *code, LocalMap *locals, Com
    compile_expr - handle every expression node type
    ======================================================================== */
 
+/* `t op= v` is emitted as `t = t op v`, so every operator goes through
+   the same path (and the same type checks) as the plain binop. The
+   temporary nodes borrow the target and value; free_compound releases
+   only the two shells. */
+static Node *desugar_compound(Node *n) {
+    const char *op = n->assign.op;
+    size_t len = strlen(op);
+    if (len < 2 || op[len - 1] != '=') return NULL;
+    Node *bin = node_new(NODE_BINOP, n->span);
+    memset(bin->binop.op, 0, sizeof bin->binop.op);
+    memcpy(bin->binop.op, op, len - 1);
+    bin->binop.left = n->assign.target;
+    bin->binop.right = n->assign.value;
+    Node *as = node_new(NODE_ASSIGN, n->span);
+    strcpy(as->assign.op, "=");
+    as->assign.target = n->assign.target;
+    as->assign.value = bin;
+    return as;
+}
+static void free_compound(Node *as) {
+    free(as->assign.value);
+    free(as);
+}
+
+/* `obj.name` where some struct has a field called `name`. Which slot
+   that is depends on the struct, and the receiver may not be a struct
+   at all (a map with the same key, a class instance), so decide at run
+   time: struct values compare their type name (stored at offset 4) with
+   each struct that has the field and use that struct's slot; anything
+   else goes through the map-backed field path. Reading leaves the value
+   on the stack; writing (val_local >= 0) leaves nothing. */
+static void emit_struct_field_chain(WasmBuf *code, CompilerCtx *ctx, int obj_local,
+                                    const char *fname, int from, int val_local) {
+    int is_set = val_local >= 0;
+    for (int i = from; i < ctx->structs->count; i++) {
+        int j = -1;
+        for (int k = 0; k < ctx->structs->layouts[i].n_fields; k++)
+            if (strcmp(ctx->structs->layouts[i].fields[k], fname) == 0) { j = k; break; }
+        if (j < 0) continue;
+        int slen = 0;
+        int noff = strtab_add_with_len(ctx->strtab, ctx->structs->layouts[i].name, &slen);
+        emit_local_get(code, obj_local);
+        emit_call(code, RT_VAL_I32);
+        emit_i32(code, 4);
+        buf_byte(code, OP_I32_ADD);
+        buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+        emit_str_val(code, noff, slen);
+        emit_call(code, RT_VAL_EQ);
+        emit_call(code, RT_VAL_TRUTHY);
+        buf_byte(code, OP_IF);
+        buf_byte(code, is_set ? WASM_TYPE_VOID : WASM_TYPE_I32);
+        emit_local_get(code, obj_local);
+        emit_call(code, RT_VAL_I32);
+        emit_i32(code, 8 + j * 4);
+        buf_byte(code, OP_I32_ADD);
+        if (is_set) {
+            emit_local_get(code, val_local);
+            buf_byte(code, OP_I32_STORE); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+        } else {
+            buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+        }
+        buf_byte(code, OP_ELSE);
+        emit_struct_field_chain(code, ctx, obj_local, fname, i + 1, val_local);
+        buf_byte(code, OP_END);
+        return;
+    }
+    int slen = 0;
+    int foff = strtab_add_with_len(ctx->strtab, fname, &slen);
+    emit_local_get(code, obj_local);
+    emit_str_val(code, foff, slen);
+    if (is_set) {
+        emit_local_get(code, val_local);
+        emit_call(code, RT_VAL_FIELD_SET);
+    } else {
+        emit_call(code, RT_VAL_FIELD);
+    }
+}
+
+static void emit_struct_field_access(WasmBuf *code, CompilerCtx *ctx, int obj_local,
+                                     const char *fname, int val_local) {
+    emit_local_get(code, obj_local);
+    emit_call(code, RT_VAL_TAG);
+    emit_i32(code, TAG_STRUCT);
+    buf_byte(code, OP_I32_EQ);
+    buf_byte(code, OP_IF);
+    buf_byte(code, val_local >= 0 ? WASM_TYPE_VOID : WASM_TYPE_I32);
+    emit_struct_field_chain(code, ctx, obj_local, fname, 0, val_local);
+    buf_byte(code, OP_ELSE);
+    {
+        int slen = 0;
+        int foff = strtab_add_with_len(ctx->strtab, fname, &slen);
+        emit_local_get(code, obj_local);
+        emit_str_val(code, foff, slen);
+        if (val_local >= 0) {
+            emit_local_get(code, val_local);
+            emit_call(code, RT_VAL_FIELD_SET);
+        } else {
+            emit_call(code, RT_VAL_FIELD);
+        }
+    }
+    buf_byte(code, OP_END);
+}
+
 static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!node) {
         emit_null(code);
@@ -2021,6 +2137,10 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
     /* ---- Assignments (as expression, returns the assigned value) ---- */
 
     case NODE_ASSIGN: {
+        if (strcmp(node->assign.op, "=") != 0) {
+            Node *plain = desugar_compound(node);
+            if (plain) { compile_expr(plain, code, locals, ctx); free_compound(plain); break; }
+        }
         const char *__bind_root = wasm_assign_root_ident(node->assign.target);
         if (node->assign.target && VAL_TAG(node->assign.target) == NODE_IDENT) {
             const char *target = node->assign.target->ident.name;
@@ -2149,13 +2269,11 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
             int val_tmp = locals_add(locals, "__fasn");
             compile_expr(node->assign.value, code, locals, ctx);
             emit_local_set(code, val_tmp);
-            compile_expr(node->assign.target->field.obj, code, locals, ctx);
             const char *fname = node->assign.target->field.name;
-            int slen = 0;
-            int foff = strtab_add_with_len(ctx->strtab, fname, &slen);
-            emit_str_val(code, foff, slen);
-            emit_local_get(code, val_tmp);
-            emit_call(code, RT_VAL_FIELD_SET);
+            int obj_tmp = locals_add(locals, "__fobj");
+            compile_expr(node->assign.target->field.obj, code, locals, ctx);
+            emit_local_set(code, obj_tmp);
+            emit_struct_field_access(code, ctx, obj_tmp, fname, val_tmp);
             wasm_emit_bind_notify_for_root(__bind_root, code, locals, ctx);
             emit_local_get(code, val_tmp);
         } else if (node->assign.target && VAL_TAG(node->assign.target) == NODE_LIT_TUPLE) {
@@ -4755,14 +4873,7 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                struct (compile-time slot), map, or class field via
                RT_VAL_FIELD. */
             if (fidx_for_dur >= 0) {
-                /* Struct slot read: data_ptr + 8 + fidx*4 */
-                emit_local_get(code, obj_local);
-                emit_call(code, RT_VAL_I32);
-                emit_i32(code, 8 + fidx_for_dur * 4);
-                buf_byte(code, OP_I32_ADD);
-                buf_byte(code, OP_I32_LOAD);
-                buf_leb128_u(code, 2);
-                buf_leb128_u(code, 0);
+                emit_struct_field_access(code, ctx, obj_local, fname, -1);
             } else {
                 int slen = 0;
                 int foff = strtab_add_with_len(ctx->strtab, fname, &slen);
@@ -4790,13 +4901,10 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
             /* Try compile-time struct field index first */
             int fidx = struct_field_index(ctx->structs, NULL, fname);
             if (fidx >= 0) {
+                int obj_local = locals_add(locals, "__fobj");
                 compile_expr(node->field.obj, code, locals, ctx);
-                emit_call(code, RT_VAL_I32); /* get data pointer */
-                emit_i32(code, 8 + fidx * 4);
-                buf_byte(code, OP_I32_ADD);
-                buf_byte(code, OP_I32_LOAD);
-                buf_leb128_u(code, 2);
-                buf_leb128_u(code, 0);
+                emit_local_set(code, obj_local);
+                emit_struct_field_access(code, ctx, obj_local, fname, -1);
             } else {
                 /* Map-based field access. If the field misses on a
                    class instance but matches a method name in the
@@ -6164,6 +6272,7 @@ static void compile_stmt(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 if (node->let.value) compile_expr(node->let.value, code, locals, ctx);
                 else                 emit_null(code);
                 emit_global_set(code, gidx);
+                locals_retire(locals, node->let.name);
                 break;
             }
             int idx = locals_ensure(locals, node->let.name);
@@ -6194,6 +6303,7 @@ static void compile_stmt(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 if (node->const_.value) compile_expr(node->const_.value, code, locals, ctx);
                 else                    emit_null(code);
                 emit_global_set(code, gidx);
+                locals_retire(locals, node->const_.name);
                 break;
             }
             int idx = locals_ensure(locals, node->const_.name);
@@ -10518,7 +10628,7 @@ static void emit_rt_val_or(WasmBuf *body) {
 
 /* $val_neg(a) -> -a (int) */
 static void emit_rt_val_neg(WasmBuf *body) {
-    /* If float, negate as f64; else int negation. */
+    /* locals: 1 = scratch for the error string, 2 / 3 = duration lo / hi */
     emit_tag_check(body, 0, TAG_FLOAT);
     buf_byte(body, OP_IF);
     buf_byte(body, WASM_TYPE_I32);
@@ -10527,12 +10637,42 @@ static void emit_rt_val_neg(WasmBuf *body) {
     buf_byte(body, OP_F64_NEG);
     emit_call(body, RT_VAL_NEW_F64);
     buf_byte(body, OP_ELSE);
+    /* ints and bigints: 0 - a, which promotes -(-2^31) to a bigint */
+    emit_tag_check(body, 0, TAG_INT);
+    emit_tag_check(body, 0, TAG_BIGINT);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_IF);
+    buf_byte(body, WASM_TYPE_I32);
     emit_i32(body, TAG_INT);
     emit_i32(body, 0);
-    emit_local_get(body, 0);
-    emit_call(body, RT_VAL_I32);
-    buf_byte(body, OP_I32_SUB);
     emit_call(body, RT_VAL_NEW);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_SUB);
+    buf_byte(body, OP_ELSE);
+    emit_tag_check(body, 0, TAG_DURATION);
+    buf_byte(body, OP_IF);
+    buf_byte(body, WASM_TYPE_I32);
+    for (int half = 0; half < 2; half++) {
+        buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+        emit_local_get(body, 0);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        buf_byte(body, 0x7D); /* i64.sub */
+        if (half) {
+            buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 32);
+            buf_byte(body, 0x88); /* i64.shr_u */
+        }
+        buf_byte(body, 0xA7); /* i32.wrap_i64 */
+        emit_local_set(body, half ? 3 : 2);
+    }
+    emit_local_get(body, 2);
+    emit_local_get(body, 3);
+    emit_call(body, RT_DUR_NEW);
+    buf_byte(body, OP_ELSE);
+    emit_inline_str(body, "type mismatch", 1);
+    emit_call(body, RT_RT_ERR);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
     buf_byte(body, OP_END);
 }
 
@@ -11121,13 +11261,87 @@ static void emit_rt_val_ne(WasmBuf *body) {
 
 /* $val_bit_not(a) -> ~a */
 static void emit_rt_val_bit_not(WasmBuf *body) {
+    emit_tag_check(body, 0, TAG_INT);
+    buf_byte(body, OP_IF);
+    buf_byte(body, WASM_TYPE_I32);
     emit_i32(body, TAG_INT);
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_I32);
     emit_i32(body, -1);
     buf_byte(body, OP_I32_XOR);
     emit_call(body, RT_VAL_NEW);
+    buf_byte(body, OP_ELSE);
+    emit_inline_str(body, "type mismatch", 1);
+    emit_call(body, RT_RT_ERR);
+    buf_byte(body, OP_END);
 }
+
+/* Bitwise binops take ints only, like every other backend. Ints here
+   are i32 that promote to bigint, so `<<` is computed as a * 2**b,
+   which grows into a bigint the way the interpreter's shift does, and
+   `>>` by 32 or more settles at 0 / -1 instead of wrapping the count.
+   locals: 2 = scratch for the error string */
+static void emit_rt_val_bitwise(WasmBuf *body, uint8_t op) {
+    emit_tag_check(body, 0, TAG_INT);
+    emit_tag_check(body, 1, TAG_INT);
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF);
+    buf_byte(body, WASM_TYPE_I32);
+    if (op == OP_I32_SHL || op == OP_I32_SHR_S) {
+        /* negative count */
+        emit_local_get(body, 1);
+        emit_call(body, RT_VAL_I32);
+        emit_i32(body, 0);
+        buf_byte(body, OP_I32_LT_S);
+        buf_byte(body, OP_IF);
+        buf_byte(body, WASM_TYPE_I32);
+        emit_inline_str(body, "shift count cannot be negative", 2);
+        emit_call(body, RT_RT_ERR);
+        buf_byte(body, OP_ELSE);
+        /* 64 or more: 0 for <<, the sign for >> */
+        emit_local_get(body, 1);
+        emit_call(body, RT_VAL_I32);
+        emit_i32(body, op == OP_I32_SHL ? 64 : 32);
+        buf_byte(body, OP_I32_GE_S);
+        buf_byte(body, OP_IF);
+        buf_byte(body, WASM_TYPE_I32);
+        emit_i32(body, TAG_INT);
+        if (op == OP_I32_SHL) {
+            emit_i32(body, 0);
+        } else {
+            emit_local_get(body, 0);
+            emit_call(body, RT_VAL_I32);
+            emit_i32(body, 31);
+            buf_byte(body, OP_I32_SHR_S);
+        }
+        emit_call(body, RT_VAL_NEW);
+        buf_byte(body, OP_ELSE);
+        if (op == OP_I32_SHL) {
+            emit_local_get(body, 0);
+            emit_i32(body, TAG_INT);
+            emit_i32(body, 2);
+            emit_call(body, RT_VAL_NEW);
+            emit_local_get(body, 1);
+            emit_call(body, RT_VAL_POW);
+            emit_call(body, RT_VAL_MUL);
+        } else {
+            emit_rt_val_arith(body, op);
+        }
+        buf_byte(body, OP_END);
+        buf_byte(body, OP_END);
+    } else {
+        emit_rt_val_arith(body, op);
+    }
+    buf_byte(body, OP_ELSE);
+    emit_inline_str(body, "type mismatch", 2);
+    emit_call(body, RT_RT_ERR);
+    buf_byte(body, OP_END);
+}
+static void emit_rt_val_band(WasmBuf *body) { emit_rt_val_bitwise(body, OP_I32_AND); }
+static void emit_rt_val_bor(WasmBuf *body)  { emit_rt_val_bitwise(body, OP_I32_OR); }
+static void emit_rt_val_bxor(WasmBuf *body) { emit_rt_val_bitwise(body, OP_I32_XOR); }
+static void emit_rt_val_shl(WasmBuf *body)  { emit_rt_val_bitwise(body, OP_I32_SHL); }
+static void emit_rt_val_shr(WasmBuf *body)  { emit_rt_val_bitwise(body, OP_I32_SHR_S); }
 
 /* $tuple_new(arr_val) -> i32 (tuple value)
    Repackage an array value as a tuple. */
@@ -14230,30 +14444,6 @@ static void build_rt_func(WasmBuf *out, int n_params, int n_extra,
     WasmBuf body;
     buf_init(&body);
     emit_fn(&body);
-    buf_byte(&body, OP_END);
-
-    WasmBuf func;
-    buf_init(&func);
-    if (n_extra > 0) {
-        buf_leb128_u(&func, 1);
-        buf_leb128_u(&func, (uint32_t)n_extra);
-        buf_byte(&func, WASM_TYPE_I32);
-    } else {
-        buf_leb128_u(&func, 0);
-    }
-    buf_append(&func, &body);
-
-    buf_leb128_u(out, (uint32_t)func.len);
-    buf_append(out, &func);
-
-    buf_free(&func);
-    buf_free(&body);
-}
-
-static void build_rt_arith_func(WasmBuf *out, int n_params, int n_extra, uint8_t op) {
-    WasmBuf body;
-    buf_init(&body);
-    emit_rt_val_arith(&body, op);
     buf_byte(&body, OP_END);
 
     WasmBuf func;
@@ -19476,7 +19666,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         build_rt_func(&sec, 2, 1, emit_rt_val_le);
         build_rt_func(&sec, 2, 1, emit_rt_val_ge);
         /* 23: $val_neg */
-        build_rt_func(&sec, 1, 0, emit_rt_val_neg);
+        build_rt_func(&sec, 1, 3, emit_rt_val_neg);
         /* 24: $val_not */
         build_rt_func(&sec, 1, 0, emit_rt_val_not);
         /* 25: $val_to_str */
@@ -19504,11 +19694,11 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         /* 36: $val_or */
         build_rt_func(&sec, 2, 1, emit_rt_val_or);
         /* 37-41: bit ops */
-        build_rt_arith_func(&sec, 2, 1, OP_I32_AND);
-        build_rt_arith_func(&sec, 2, 1, OP_I32_OR);
-        build_rt_arith_func(&sec, 2, 1, OP_I32_XOR);
-        build_rt_arith_func(&sec, 2, 1, OP_I32_SHL);
-        build_rt_arith_func(&sec, 2, 1, OP_I32_SHR_S);
+        build_rt_func(&sec, 2, 1, emit_rt_val_band);
+        build_rt_func(&sec, 2, 1, emit_rt_val_bor);
+        build_rt_func(&sec, 2, 1, emit_rt_val_bxor);
+        build_rt_func(&sec, 2, 1, emit_rt_val_shl);
+        build_rt_func(&sec, 2, 1, emit_rt_val_shr);
         /* 42: $val_pow (integer exponentiation by squaring) */
         build_rt_func(&sec, 2, 3, emit_rt_val_pow);
         /* 43: $range_new */
@@ -19518,7 +19708,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         /* 45: $val_intdiv (floor division -- matches vm/interp) */
         build_rt_func(&sec, 2, 5, emit_rt_val_floordiv);
         /* 46: $val_bit_not */
-        build_rt_func(&sec, 1, 0, emit_rt_val_bit_not);
+        build_rt_func(&sec, 1, 1, emit_rt_val_bit_not);
         /* 47: $tuple_new */
         build_rt_func(&sec, 1, 1, emit_rt_tuple_new);
         /* 48: $val_nullcoal */

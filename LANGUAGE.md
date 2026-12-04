@@ -657,6 +657,8 @@ Short-circuit: `and` stops if the left side is falsy; `or` stops if the left sid
 | `<<` | Left shift | `1 << 3` → `8` |
 | `>>` | Right shift | `8 >> 2` → `2` |
 
+Bitwise operators work on ints only. A float, bool, string or `null` operand is a type mismatch rather than a guess, so `0xFF & (4 < 2)` raises instead of quietly treating `false` as `0`; use `and` / `or` for booleans. Shifting by a negative count raises, and a left shift that outgrows 64 bits becomes a big int, the same as overflowing `*`.
+
 ### String
 
 | Operator | Description |
@@ -724,7 +726,7 @@ println(x?.foo)                  -- null
 
 ### Compound Assignment
 
-All of these require a `var` binding on the left side.
+`x op= v` means exactly `x = x op v`, for every operator: `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. The left side must be a `var` binding, an index or a field.
 
 ```xs
 var x = 10
@@ -733,9 +735,15 @@ x -= 3                           -- 12
 x *= 2                           -- 24
 x /= 4                           -- 6
 x %= 4                           -- 2
-```
+x **= 3                          -- 8
 
-Also available: `&=`, `|=`, `^=`, `<<=`, `>>=`, `**=`.
+var items = [1]
+items += [2, 3]                  -- [1, 2, 3]
+var wait = 2s
+wait += 500ms                    -- 2.5s
+counts["hits"] += 1
+player.score *= 2
+```
 
 ### Operator Precedence (lowest to highest)
 
@@ -1254,11 +1262,13 @@ fn outer() {
 println(outer())                 -- 30
 ```
 
-### Mutual Recursion
+### Hoisting and Mutual Recursion
 
-Functions can call each other before both are defined (they're hoisted):
+Top-level functions are hoisted: they exist before any other code in the file runs, so a call can come above the declaration, and functions can call each other in any order.
 
 ```xs
+println(is_even(10))             -- true, declared further down
+
 fn is_even(n) {
     if n == 0 { return true }
     return is_odd(n - 1)
@@ -1267,9 +1277,9 @@ fn is_odd(n) {
     if n == 0 { return false }
     return is_even(n - 1)
 }
-println(is_even(10))             -- true
-println(is_odd(7))               -- true
 ```
+
+Variables aren't hoisted. A function can use a top-level variable declared anywhere in the file, but calling it before that declaration has run is an error ("name is not defined").
 
 ### Function Overloading
 
@@ -1446,6 +1456,8 @@ struct Vec2 { x, y } derives Eq, Hash
 #[derive(Eq, Hash)]
 struct Vec3 { x, y, z }
 ```
+
+Fields are always named when building a struct. `Point { 10, 20 }` is a parse error, as is `let p = Point { 10 }`, which says so rather than quietly binding `p` to the type and leaving `{ 10 }` as a separate block.
 
 ### Impl Blocks
 
