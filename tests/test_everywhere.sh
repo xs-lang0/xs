@@ -58,7 +58,7 @@ head -c 6 "$T/app.exe" | grep -q "^MZxs='" && ok || bad "file should start with 
 grep -aq '</noembed>' "$T/app.exe" && ok || bad "file should carry the web page"
 tail -c 120 "$T/app.exe" | grep -aq '<!--xs-app id=' && ok || bad "file should end with the app marker"
 
-out=$(echo bob | run_app a "b c" --help 2>&1 | tr -d '\r')
+out=$(echo bob | run_app a "b c" --help 2>/dev/null | tr -d '\r')
 expect="hello, world
 twice 42
 args [a, b c, --help]

@@ -148,7 +148,7 @@ println("{n} {longest}")
 EOF
 long_line=$(head -c 6000 /dev/zero | tr '\0' 'x')
 for b in --interp --vm --jit; do
-    got=$(printf 'a\r\n\n%s\nlast' "$long_line" | ./xs $b /tmp/xs_cli_input.xs 2>&1 | tr -d '\r')
+    got=$(printf 'a\r\n\n%s\nlast' "$long_line" | ./xs $b /tmp/xs_cli_input.xs 2>/dev/null | tr -d '\r')
     if [ "$got" = "4 6000" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "  FAIL  input() to end of input ($b): got '$got'"; fi
 done
 

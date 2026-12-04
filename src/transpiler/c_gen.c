@@ -325,6 +325,9 @@ static const char *c_libc_names[] = {
     "isalpha","isdigit","isalnum","isspace","isupper","islower","ispunct","isprint","isxdigit","iscntrl","isgraph",
     "tolower","toupper",
     "signal","raise","setjmp","longjmp",
+    /* sockets: on windows the runtime pulls in winsock2.h, which declares these */
+    "socket","bind","listen","accept","connect","send","recv","sendto","recvfrom",
+    "shutdown","select","gethostname",
     NULL
 };
 static int is_c_keyword(const char *name) {
@@ -859,6 +862,105 @@ static void collect_idents(Node *n, const char **out, int *nout, int max) {
     }
 }
 
+/* A `handle` block's arms become one ordinary lambda,
+ *   fn(__xs_aid, __xs_arg) { if __xs_aid == 0 { let m = __xs_arg; ...; return v } ... }
+ * so they reach the enclosing locals through the same boxed-capture path
+ * closures use, and the generated C stays portable (no GCC nested
+ * functions, which clang refuses). Built once per handle node. */
+#define MAX_HANDLES 256
+static Node *handle_nodes[MAX_HANDLES];
+static Node *handle_lams[MAX_HANDLES];
+static int   n_handles = 0;
+
+static Node *handle_lambda(Node *h) {
+    for (int i = 0; i < n_handles; i++)
+        if (handle_nodes[i] == h) return handle_lams[i];
+    NodeList stmts = nodelist_new();
+    for (int i = 0; i < h->handle.arms.len; i++) {
+        EffectArm *a = &h->handle.arms.items[i];
+        NodeList body = nodelist_new();
+        if (a->params.len > 0 && a->params.items[0].name)
+            nodelist_push(&body, mkc_let(a->params.items[0].name, mkc_ident("__xs_arg"), 1));
+        Node *val = NULL;
+        if (a->body && VAL_TAG(a->body) == NODE_BLOCK) {
+            for (int k = 0; k < a->body->block.stmts.len; k++)
+                nodelist_push(&body, a->body->block.stmts.items[k]);
+            val = a->body->block.expr;
+        } else {
+            val = a->body;
+        }
+        Node *ret = node_new(NODE_RETURN, span_zero());
+        ret->ret.value = val ? val : mkc_null_lit();
+        nodelist_push(&body, ret);
+
+        Node *cond = node_new(NODE_BINOP, span_zero());
+        strcpy(cond->binop.op, "==");
+        cond->binop.left = mkc_ident("__xs_aid");
+        cond->binop.right = mkc_int_lit(i);
+        Node *iff = node_new(NODE_IF, span_zero());
+        iff->if_expr.cond = cond;
+        iff->if_expr.then = mkc_block(body, NULL);
+        iff->if_expr.elif_conds = nodelist_new();
+        iff->if_expr.elif_thens = nodelist_new();
+        iff->if_expr.else_branch = NULL;
+        nodelist_push(&stmts, iff);
+    }
+    Node *lam = node_new(NODE_LAMBDA, span_zero());
+    lam->lambda.params = paramlist_new();
+    const char *pnames[2] = { "__xs_aid", "__xs_arg" };
+    for (int k = 0; k < 2; k++) {
+        Param p;
+        memset(&p, 0, sizeof p);
+        p.name = xs_strdup(pnames[k]);
+        paramlist_push(&lam->lambda.params, p);
+    }
+    lam->lambda.body = mkc_block(stmts, mkc_null_lit());
+    lam->lambda.is_generator = 0;
+    lam->lambda.inferred_pure = 0;
+    if (n_handles < MAX_HANDLES) {
+        handle_nodes[n_handles] = h;
+        handle_lams[n_handles] = lam;
+        n_handles++;
+    }
+    return lam;
+}
+
+/* `t op= v` is emitted as `t = t op v`, so every operator goes through
+   the same path (and the same type checks) as the plain binop. The
+   temporary nodes borrow the target and value; free_compound releases
+   only the two shells. */
+static Node *desugar_compound(Node *n) {
+    const char *op = n->assign.op;
+    size_t len = strlen(op);
+    if (len < 2 || op[len - 1] != '=') return NULL;
+    Node *bin = node_new(NODE_BINOP, n->span);
+    memset(bin->binop.op, 0, sizeof bin->binop.op);
+    memcpy(bin->binop.op, op, len - 1);
+    bin->binop.left = n->assign.target;
+    bin->binop.right = n->assign.value;
+    Node *as = node_new(NODE_ASSIGN, n->span);
+    strcpy(as->assign.op, "=");
+    as->assign.target = n->assign.target;
+    as->assign.value = bin;
+    return as;
+}
+static void free_compound(Node *as) {
+    free(as->assign.value);
+    free(as);
+}
+
+/* names bound by top-level `import`: a lambda using `math.sqrt` refers
+   to the module, which the C output resolves statically, not to a local
+   it could capture */
+#define MAX_IMPORT_NAMES 64
+static const char *import_names[MAX_IMPORT_NAMES];
+static int n_import_names = 0;
+static int is_import_name(const char *name) {
+    for (int i = 0; i < n_import_names; i++)
+        if (strcmp(import_names[i], name) == 0) return 1;
+    return 0;
+}
+
 /* recursive lambda scanner */
 static void scan_lambdas(Node *n) {
     if (!n) return;
@@ -901,6 +1003,7 @@ static void scan_lambdas(Node *n) {
                     if (strcmp(skip_names[k], name) == 0) skip = 1;
                 /* skip known functions */
                 if (!skip && lookup_fn_param_count(name) >= 0) skip = 1;
+                if (!skip && is_import_name(name)) skip = 1;
                 if (!skip) li->captures[li->n_captures++] = name;
             }
         }
@@ -964,6 +1067,7 @@ static void scan_lambdas(Node *n) {
         break;
     }
     case NODE_NURSERY: scan_lambdas(n->nursery_.body); break;
+    case NODE_HANDLE: scan_lambdas(n->handle.expr); scan_lambdas(handle_lambda(n)); break;
     case NODE_SPAWN: scan_lambdas(n->spawn_.expr); break;
     case NODE_AWAIT: scan_lambdas(n->await_.expr); break;
     case NODE_SEND_EXPR: scan_lambdas(n->send_expr.target); scan_lambdas(n->send_expr.message); break;
@@ -1491,13 +1595,12 @@ static void emit_expr(SB *s, Node *n, int depth) {
         } else if (strcmp(op, "&") == 0 || strcmp(op, "|") == 0 ||
                    strcmp(op, "^") == 0 || strcmp(op, "<<") == 0 ||
                    strcmp(op, ">>") == 0) {
-            sb_add(s, "XS_INT((");
+            /* '<' / '>' stand for the shifts */
+            sb_printf(s, "xs_bitop('%c', ", op[0]);
             emit_expr(s, n->binop.left, depth);
-            sb_add(s, ").i ");
-            sb_add(s, op);
-            sb_add(s, " (");
+            sb_add(s, ", ");
             emit_expr(s, n->binop.right, depth);
-            sb_add(s, ").i)");
+            sb_addc(s, ')');
         } else if (strcmp(op, "is") == 0) {
             /* type check: val is int/str/bool/float/null/array/map */
             sb_add(s, "xs_is_type(");
@@ -1559,9 +1662,9 @@ static void emit_expr(SB *s, Node *n, int depth) {
             emit_expr(s, n->unary.expr, depth);
             sb_add(s, "))");
         } else if (strcmp(op, "~") == 0) {
-            sb_add(s, "XS_INT(~(");
+            sb_add(s, "xs_bnot(");
             emit_expr(s, n->unary.expr, depth);
-            sb_add(s, ").i)");
+            sb_addc(s, ')');
         } else if (strcmp(op, "?") == 0) {
             /* try operator: if the value is an Err variant, propagate
              * it back up the enclosing fn; otherwise unwrap to the
@@ -2741,7 +2844,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             emit_expr(s, n->method_call.obj, depth);
             sb_add(s, "; xs_val __ta_r = XS_NULL;\n");
             sb_indent(s, depth+1);
-            sb_add(s, "if (__ta.tag == 5) { __ta_r = __ta; } else { xs_val __it = xs_iter(__ta); xs_val __out = xs_array(0); xs_val __v; while (xs_iter_next(&__it, &__v)) xs_arr_push(__out, __v); __ta_r = __out; }\n");
+            sb_add(s, "if (__ta.tag == 5) { __ta_r = __ta; } else { xs_val __it = xs_iter(__ta); xs_val __acc = xs_array(0); xs_val __v; while (xs_iter_next(&__it, &__v)) xs_arr_push(__acc, __v); __ta_r = __acc; }\n");
             sb_indent(s, depth+1);
             sb_add(s, "__ta_r; })");
         } else if (strcmp(meth, "next") == 0) {
@@ -3070,6 +3173,10 @@ static void emit_expr(SB *s, Node *n, int depth) {
         }
         break;
     case NODE_ASSIGN:
+        if (strcmp(n->assign.op, "=") != 0) {
+            Node *plain = desugar_compound(n);
+            if (plain) { emit_expr(s, plain, depth); free_compound(plain); break; }
+        }
         if (n->assign.target && VAL_TAG(n->assign.target) == NODE_INDEX) {
             Node *idx = n->assign.target;
             /* nested index (a[i][j] = v) needs a temporary because xs_index
@@ -3149,8 +3256,13 @@ static void emit_expr(SB *s, Node *n, int depth) {
                             outer_cap_idx = oc; break;
                         }
                 }
+                char capbuf[300];
                 if (is_top_level_var(cap))
-                    sb_printf(s, "__cenv_%d[%d] = &%s;\n", lid, ci, cap);
+                    /* the global is declared under its escaped name (a
+                       top-level `log` is xs_user_log), so take that one's
+                       address, not libm's */
+                    sb_printf(s, "__cenv_%d[%d] = &%s;\n", lid, ci,
+                              safe_name(cap, capbuf, sizeof capbuf));
                 else if (outer_cap_idx >= 0)
                     /* Forwarded from the enclosing lambda's env: re-use
                      * the same box pointer so writes propagate up. */
@@ -3612,14 +3724,11 @@ static void emit_expr(SB *s, Node *n, int depth) {
         emit_expr(s, n->expr_stmt.expr, depth);
         break;
     case NODE_HANDLE: {
-        /* Single-shot effect handler. The arm bodies are compiled as a
-         * GCC nested function (`auto xs_val dispatch(...)`) so they
-         * close over the enclosing C scope without explicit capture
-         * lifting. xs_perform dereferences frame->dispatch to run an
-         * arm in-place; if the arm calls xs_resume, that longjmps back
-         * to the perform site (preserved because we never unwound).
-         * Ports to compilers without nested-function support need an
-         * explicit capture-struct rewrite. */
+        /* Single-shot effect handler. The arms live in a lambda built by
+         * handle_lambda() (registered during scan_lambdas, so captured
+         * locals are boxed like any closure's). xs_perform calls it in
+         * place with the arm index; an arm that calls xs_resume longjmps
+         * back to the perform site, which is still on the stack. */
         static int handle_id_counter = 0;
         int hid = handle_id_counter++;
         const char *eff_name = NULL;
@@ -3628,48 +3737,6 @@ static void emit_expr(SB *s, Node *n, int depth) {
             if (a->effect_name) { eff_name = a->effect_name; break; }
         }
         sb_add(s, "({\n");
-        sb_indent(s, depth + 1);
-        sb_printf(s, "auto xs_val __h%d_dispatch(int aid, xs_val arg);\n", hid);
-        sb_indent(s, depth + 1);
-        sb_printf(s, "xs_val __h%d_dispatch(int aid, xs_val arg) {\n", hid);
-        sb_indent(s, depth + 2);
-        sb_add(s, "switch (aid) {\n");
-        for (int i = 0; i < n->handle.arms.len; i++) {
-            EffectArm *a = &n->handle.arms.items[i];
-            sb_indent(s, depth + 3);
-            sb_printf(s, "case %d: {\n", i);
-            if (a->params.len > 0 && a->params.items[0].name) {
-                sb_indent(s, depth + 4);
-                sb_printf(s, "xs_val %s = arg;\n", a->params.items[0].name);
-            } else {
-                sb_indent(s, depth + 4);
-                sb_add(s, "(void)arg;\n");
-            }
-            if (a->body && VAL_TAG(a->body) == NODE_BLOCK &&
-                a->body->block.stmts.len > 0) {
-                emit_block_body(s, a->body, depth + 4);
-                sb_indent(s, depth + 4);
-                sb_add(s, "return (");
-                if (a->body->block.expr)
-                    emit_expr(s, a->body->block.expr, depth + 4);
-                else sb_add(s, "(xs_val){.tag=4}");
-                sb_add(s, ");\n");
-            } else {
-                sb_indent(s, depth + 4);
-                sb_add(s, "return (");
-                if (a->body) emit_expr(s, a->body, depth + 4);
-                else sb_add(s, "(xs_val){.tag=4}");
-                sb_add(s, ");\n");
-            }
-            sb_indent(s, depth + 3);
-            sb_add(s, "}\n");
-        }
-        sb_indent(s, depth + 2);
-        sb_add(s, "}\n");
-        sb_indent(s, depth + 2);
-        sb_add(s, "return (xs_val){.tag=4};\n");
-        sb_indent(s, depth + 1);
-        sb_add(s, "}\n");
         sb_indent(s, depth + 1);
         sb_printf(s, "XsEffFrame __h%d;\n", hid);
         sb_indent(s, depth + 1);
@@ -3686,7 +3753,9 @@ static void emit_expr(SB *s, Node *n, int depth) {
                       hid, i, a->op_name ? a->op_name : "?");
         }
         sb_indent(s, depth + 1);
-        sb_printf(s, "__h%d.dispatch = __h%d_dispatch;\n", hid, hid);
+        sb_printf(s, "__h%d.handler = ", hid);
+        emit_expr(s, handle_lambda(n), depth + 1);
+        sb_add(s, ";\n");
         sb_indent(s, depth + 1);
         sb_printf(s, "__h%d.prev = __xs_eff_top;\n", hid);
         sb_indent(s, depth + 1);
@@ -4482,21 +4551,21 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 int np = n->fn_decl.params.len;
                 sb_indent(s, depth);
                 if (count_fn_overloads(n->fn_decl.name) > 1) {
-                    sb_printf(s, "static xs_val __xs_wrap_%s_%d(void *__env, xs_val *__args, int __argc) {\n",
+                    sb_printf(s, "static xs_val __xs_wrap_%s_%d(void *__env, xs_val *__args, int __nargs) {\n",
                               n->fn_decl.name, np);
                 } else {
-                    sb_printf(s, "static xs_val __xs_wrap_%s(void *__env, xs_val *__args, int __argc) {\n",
+                    sb_printf(s, "static xs_val __xs_wrap_%s(void *__env, xs_val *__args, int __nargs) {\n",
                               n->fn_decl.name);
                 }
                 sb_indent(s, depth + 1);
-                sb_add(s, "(void)__env; (void)__argc;\n");
+                sb_add(s, "(void)__env; (void)__nargs;\n");
                 sb_indent(s, depth + 1);
                 sb_add(s, "return ");
                 emit_safe_name(s, fn_emit_name);
                 sb_addc(s, '(');
                 for (int p = 0; p < np; p++) {
                     if (p) sb_add(s, ", ");
-                    sb_printf(s, "(__argc > %d ? __args[%d] : XS_NULL)", p, p);
+                    sb_printf(s, "(__nargs > %d ? __args[%d] : XS_NULL)", p, p);
                 }
                 sb_add(s, ");\n");
                 sb_indent(s, depth);
@@ -7230,6 +7299,9 @@ char *transpile_c(Node *program, const char *filename) {
     if (filename) sb_printf(&s, "/* Source: %s */\n", filename);
     sb_add(&s,
         "#define _POSIX_C_SOURCE 200809L\n"
+        /* macos hides st_mtimespec, gethostname and friends under a
+           bare _POSIX_C_SOURCE; this brings them back */
+        "#define _DARWIN_C_SOURCE\n"
         "#include <stdio.h>\n"
         "#include <stdlib.h>\n"
         "#include <string.h>\n"
@@ -7665,9 +7737,46 @@ char *transpile_c(Node *program, const char *filename) {
         "    double db = (b.tag == 1) ? b.f : (double)b.i;\n"
         "    return XS_FLOAT(pow(da, db));\n"
         "}\n\n"
+        "static const char *xs_tname(xs_val v) {\n"
+        "    static const char *names[] = {\"int\",\"float\",\"str\",\"bool\",\"null\",\"array\",\"map\",\"channel\",\"fn\"};\n"
+        "    if (v.tag == XS_DUR_TAG) return \"duration\";\n"
+        "    return (v.tag >= 0 && v.tag < 9) ? names[v.tag] : \"value\";\n"
+        "}\n"
         "static xs_val xs_neg(xs_val a) {\n"
+        "    if (a.tag == 0) return XS_INT(-a.i);\n"
         "    if (a.tag == 1) return XS_FLOAT(-a.f);\n"
-        "    return XS_INT(-a.i);\n"
+        "    if (a.tag == XS_DUR_TAG) return XS_DUR(-a.i);\n"
+        "    char m[96];\n"
+        "    snprintf(m, sizeof m, \"operator '-' is not defined for %s\", xs_tname(a));\n"
+        "    xs_throw_arith(\"type mismatch\", strdup(m));\n"
+        "    return XS_NULL;\n"
+        "}\n"
+        "/* bitwise ops take ints only, as in the interpreter and VM */\n"
+        "static xs_val xs_bitop(int op, xs_val a, xs_val b) {\n"
+        "    const char *os = op == '<' ? \"<<\" : op == '>' ? \">>\" : op == '&' ? \"&\" : op == '|' ? \"|\" : \"^\";\n"
+        "    if (a.tag != 0 || b.tag != 0) {\n"
+        "        char m[128];\n"
+        "        snprintf(m, sizeof m, \"operator '%s' is not defined for %s and %s\", os, xs_tname(a), xs_tname(b));\n"
+        "        xs_throw_arith(\"type mismatch\", strdup(m));\n"
+        "        return XS_NULL;\n"
+        "    }\n"
+        "    switch (op) {\n"
+        "    case '&': return XS_INT(a.i & b.i);\n"
+        "    case '|': return XS_INT(a.i | b.i);\n"
+        "    case '^': return XS_INT(a.i ^ b.i);\n"
+        "    }\n"
+        "    if (b.i < 0) { xs_throw_arith(\"ValueError\", \"shift count cannot be negative\"); return XS_NULL; }\n"
+        "    if (op == '<') return XS_INT(b.i >= 64 ? 0 : (int64_t)((uint64_t)a.i << b.i));\n"
+        "    return XS_INT(b.i >= 64 ? (a.i < 0 ? -1 : 0) : a.i >> b.i);\n"
+        "}\n"
+        "static xs_val xs_bnot(xs_val a) {\n"
+        "    if (a.tag != 0) {\n"
+        "        char m[96];\n"
+        "        snprintf(m, sizeof m, \"operator '~' is not defined for %s\", xs_tname(a));\n"
+        "        xs_throw_arith(\"type mismatch\", strdup(m));\n"
+        "        return XS_NULL;\n"
+        "    }\n"
+        "    return XS_INT(~a.i);\n"
         "}\n\n"
         "static xs_val xs_strcat(xs_val a, xs_val b) {\n"
         "    /* coerce non-string operands so `\"v\" ++ 1` -> \"v1\"; matches\n"
@@ -7915,19 +8024,18 @@ char *transpile_c(Node *program, const char *filename) {
         "static void xs_pop_handler(void) { if (__xs_handler_top > 0) __xs_handler_top--; }\n\n"
 
         "/* effect handler frames. Single-shot semantics. Each handle's\n"
-        " * arms are compiled into a GCC nested-function dispatcher, which\n"
-        " * gives the arm body access to enclosing locals via the trampoline\n"
-        " * GCC builds. xs_perform calls the dispatcher in place: arm calls\n"
-        " * xs_resume to return the value to the perform site, or returns\n"
+        " * arms are one closure taking (arm index, payload). xs_perform calls\n"
+        " * it in place: an arm calls xs_resume to return the value to the\n"
+        " * perform site, or returns\n"
         " * normally to make the arm's value the handle expression's value.\n"
         " * Multi-shot resume needs full continuations and is not supported. */\n"
-        "typedef xs_val (*XsArmDispatch)(int aid, xs_val arg);\n"
+        "static xs_val xs_call(xs_val fn, xs_val *args, int argc);\n"
         "typedef struct XsEffFrame {\n"
         "    const char       *eff_name; /* first arm's effect, kept for diags */\n"
         "    int               n_arms;\n"
         "    const char       *arm_eff_names[16]; /* per-arm effect (e.g. \"Log\") */\n"
         "    const char       *arm_op_names[16];  /* per-arm op (e.g. \"say\") */\n"
-        "    XsArmDispatch     dispatch;\n"
+        "    xs_val            handler;\n"
         "    jmp_buf           exit_jmp;\n"
         "    jmp_buf           resume_jmp;\n"
         "    xs_val            exit_value;\n"
@@ -7949,13 +8057,17 @@ char *transpile_c(Node *program, const char *filename) {
         "            if (strcmp(arm_eff, eff) == 0 && strcmp(f->arm_op_names[i], op) == 0) {\n"
         "                XsEffFrame *prev_active = __xs_eff_active_perform;\n"
         "                __xs_eff_active_perform = f;\n"
+        "                int saved_top = __xs_stack_top;\n"
         "                if (setjmp(f->resume_jmp) == 0) {\n"
-        "                    xs_val r = f->dispatch(i, arg);\n"
+        "                    xs_val hargs[2] = { XS_INT(i), arg };\n"
+        "                    xs_val r = xs_call(f->handler, hargs, 2);\n"
         "                    __xs_eff_active_perform = prev_active;\n"
         "                    f->exit_value = r;\n"
         "                    longjmp(f->exit_jmp, 1);\n"
         "                    return (xs_val){.tag=4}; /* unreachable */\n"
         "                } else {\n"
+        "                    /* resume jumped out of the arm without popping its frames */\n"
+        "                    __xs_stack_top = saved_top;\n"
         "                    __xs_eff_active_perform = prev_active;\n"
         "                    return f->resume_value;\n"
         "                }\n"
@@ -9415,16 +9527,20 @@ char *transpile_c(Node *program, const char *filename) {
         "    ts.tv_nsec = (long)  (ns % 1000000000LL);\n"
         "    nanosleep(&ts, NULL);\n"
         "}\n"
+        /* mtime plus size, like the native runtime's watcher: windows
+           only keeps whole seconds, so two writes in the same second
+           are told apart by the size */
         "static long long __xs_stat_mtime_ns(const char *path) {\n"
         "    struct stat st;\n"
         "    if (stat(path, &st) != 0) return -1;\n"
         "#if defined(__linux__)\n"
-        "    return (long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec;\n"
+        "    long long t = (long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec;\n"
         "#elif defined(__APPLE__)\n"
-        "    return (long long)st.st_mtimespec.tv_sec * 1000000000LL + (long long)st.st_mtimespec.tv_nsec;\n"
+        "    long long t = (long long)st.st_mtimespec.tv_sec * 1000000000LL + (long long)st.st_mtimespec.tv_nsec;\n"
         "#else\n"
-        "    return (long long)st.st_mtime * 1000000000LL;\n"
+        "    long long t = (long long)st.st_mtime * 1000000000LL;\n"
         "#endif\n"
+        "    return (long long)(((unsigned long long)t * 31u + (unsigned long long)st.st_size) & 0x7fffffffffffffffULL);\n"
         "}\n"
         "static void *__xs_watch_thread(void *p) {\n"
         "    __xs_trig_arg *a = (__xs_trig_arg*)p;\n"
@@ -9866,6 +9982,14 @@ char *transpile_c(Node *program, const char *filename) {
     n_top_vars = 0;
     program_root = program;
     prescan_stmts(program);
+    n_import_names = 0;
+    for (int i = 0; program && i < program->program.stmts.len; i++) {
+        Node *st = program->program.stmts.items[i];
+        if (st && VAL_TAG(st) == NODE_IMPORT && st->import.nparts > 0 &&
+            st->import.path[0] && n_import_names < MAX_IMPORT_NAMES)
+            import_names[n_import_names++] = st->import.alias ? st->import.alias
+                                                               : st->import.path[st->import.nparts - 1];
+    }
     scan_lambdas(program);
     scan_top_level_vars(program);
 
@@ -10013,7 +10137,7 @@ char *transpile_c(Node *program, const char *filename) {
     for (int li = 0; li < n_lambdas; li++) {
         Node *ln = lambdas[li].node;
         if (!ln || VAL_TAG(ln) != NODE_LAMBDA) continue;
-        sb_printf(&s, "static xs_val __xs_lambda_%d(void *__env, xs_val *__args, int __argc);\n",
+        sb_printf(&s, "static xs_val __xs_lambda_%d(void *__env, xs_val *__args, int __nargs);\n",
                   lambdas[li].id);
     }
     if (n_lambdas > 0) sb_addc(&s, '\n');
@@ -10022,11 +10146,11 @@ char *transpile_c(Node *program, const char *filename) {
     for (int li = 0; li < n_lambdas; li++) {
         Node *ln = lambdas[li].node;
         if (!ln || VAL_TAG(ln) != NODE_LAMBDA) continue;
-        sb_printf(&s, "static xs_val __xs_lambda_%d(void *__env, xs_val *__args, int __argc) {\n", lambdas[li].id);
+        sb_printf(&s, "static xs_val __xs_lambda_%d(void *__env, xs_val *__args, int __nargs) {\n", lambdas[li].id);
         /* bind params from __args */
         for (int p = 0; p < ln->lambda.params.len; p++) {
             const char *pname = ln->lambda.params.items[p].name;
-            sb_printf(&s, "    xs_val %s = __argc > %d ? __args[%d] : (xs_val){.tag=4};\n",
+            sb_printf(&s, "    xs_val %s = __nargs > %d ? __args[%d] : (xs_val){.tag=4};\n",
                       pname ? pname : "_", p, p);
         }
         /* save defer top so any inner `return` (which now unwinds
