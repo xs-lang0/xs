@@ -1639,6 +1639,17 @@ static Node *wasm_enum_scope_for(CompilerCtx *ctx, Node *obj, const char *varian
     return sc;
 }
 
+/* a method declared without `self` (`fn foo()` in an impl) still gets
+   called on an instance; the receiver isn't one of its params then */
+static int wasm_method_takes_self(CompilerCtx *ctx, int fn_idx) {
+    if (!ctx->fn_infos || fn_idx < 0) return 1;
+    Node *fn = ((FuncInfo*)ctx->fn_infos)[fn_idx].node;
+    if (!fn || VAL_TAG(fn) != NODE_FN_DECL) return 1;
+    if (fn->fn_decl.params.len == 0) return 0;
+    const char *p0 = fn->fn_decl.params.items[0].name;
+    return p0 && strcmp(p0, "self") == 0;
+}
+
 static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!node) {
         emit_null(code);
@@ -3130,6 +3141,7 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                     }
                 }
                 compile_expr(node->method_call.obj, code, locals, ctx);
+                if (!wasm_method_takes_self(ctx, only->fn_idx)) buf_byte(code, OP_DROP);
                 for (int i = 0; i < nargs; i++)
                     compile_expr(node->method_call.args.items[i], code, locals, ctx);
                 emit_call(code, USER_FUNC_BASE + only->fn_idx);
@@ -3214,7 +3226,7 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                     emit_call(code, RT_VAL_EQ);
                     emit_call(code, RT_VAL_TRUTHY);
                     buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
-                    emit_local_get(code, recv_local);
+                    if (wasm_method_takes_self(ctx, e->fn_idx)) emit_local_get(code, recv_local);
                     for (int i = 0; i < nargs; i++) emit_local_get(code, arg_locals[i]);
                     emit_call(code, USER_FUNC_BASE + e->fn_idx);
                     buf_byte(code, OP_ELSE);
@@ -3222,7 +3234,7 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 }
                 /* Default branch (trait default if any, else null) */
                 if (n_defaults > 0) {
-                    emit_local_get(code, recv_local);
+                    if (wasm_method_takes_self(ctx, defaults[0]->fn_idx)) emit_local_get(code, recv_local);
                     for (int i = 0; i < nargs; i++) emit_local_get(code, arg_locals[i]);
                     emit_call(code, USER_FUNC_BASE + defaults[0]->fn_idx);
                 } else {
@@ -16975,8 +16987,23 @@ static void wasm_rewrite_ns_method_calls(Node *n) {
         return;
     }
     case NODE_PROGRAM:
-        for (int i = 0; i < n->program.stmts.len; i++)
-            wasm_rewrite_ns_method_calls(n->program.stmts.items[i]);
+        for (int i = 0; i < n->program.stmts.len; i++) {
+            Node *st = n->program.stmts.items[i];
+            wasm_rewrite_ns_method_calls(st);
+            /* `let lib = lib.Lib { ... }` rebinds the name: from here on
+               `lib` is that value, not the namespace */
+            if (st && (VAL_TAG(st) == NODE_LET || VAL_TAG(st) == NODE_VAR) &&
+                st->let.name && wasm_is_ns_name(st->let.name) && st->let.value &&
+                VAL_TAG(st->let.value) != NODE_LIT_MAP &&
+                !(VAL_TAG(st->let.value) == NODE_IDENT &&
+                  wasm_is_ns_name(st->let.value->ident.name))) {
+                for (int k = 0; k < g_n_wasm_ns_names; k++)
+                    if (g_wasm_ns_names[k] && strcmp(g_wasm_ns_names[k], st->let.name) == 0) {
+                        free(g_wasm_ns_names[k]);
+                        g_wasm_ns_names[k] = NULL;
+                    }
+            }
+        }
         return;
     case NODE_BLOCK:
         for (int i = 0; i < n->block.stmts.len; i++)
@@ -19515,6 +19542,37 @@ static void wasm_resolve_type_aliases(Node *program) {
         }
         if (!name || !valp || !*valp) continue;
         Node *v = *valp;
+        if (VAL_TAG(v) == NODE_IDENT && v->ident.name) {
+            /* `let lib = __use_ns_0`: the alias of a namespace map */
+            for (int j = 0; j < i; j++) {
+                Node *pj = stmts->items[j];
+                if (pj && (VAL_TAG(pj) == NODE_LET || VAL_TAG(pj) == NODE_VAR) &&
+                    pj->let.name && strcmp(pj->let.name, v->ident.name) == 0 &&
+                    pj->let.value && VAL_TAG(pj->let.value) == NODE_LIT_MAP)
+                    v = pj->let.value;
+            }
+        }
+        if (VAL_TAG(v) == NODE_LIT_MAP) {
+            /* a namespace (`use` or module) holding types: `ns.Point {}`
+               builds the type the map's entry names */
+            for (int k = 0; k < v->lit_map.keys.len && k < v->lit_map.vals.len; k++) {
+                Node *key = v->lit_map.keys.items[k];
+                Node *val = v->lit_map.vals.items[k];
+                if (!key || VAL_TAG(key) != NODE_LIT_STRING || !key->lit_string.sval ||
+                    !val || VAL_TAG(val) != NODE_IDENT || g_wasm_n_renames >= WASM_MAX_RENAMES) continue;
+                int is_type = 0;
+                for (int t = 0; t < ntypes; t++)
+                    if (strcmp(types[t], val->ident.name) == 0) { is_type = 1; break; }
+                if (!is_type) continue;
+                size_t len = strlen(name) + strlen(key->lit_string.sval) + 2;
+                char *from = xs_malloc(len);
+                snprintf(from, len, "%s.%s", name, key->lit_string.sval);
+                g_wasm_rename_from[g_wasm_n_renames] = from;
+                g_wasm_rename_to[g_wasm_n_renames] = xs_strdup(val->ident.name);
+                g_wasm_n_renames++;
+            }
+            continue;
+        }
         const char *tname = NULL;
         if (VAL_TAG(v) == NODE_IDENT) tname = v->ident.name;
         else if (VAL_TAG(v) == NODE_FIELD) tname = v->field.name;
@@ -19526,6 +19584,19 @@ static void wasm_resolve_type_aliases(Node *program) {
         g_wasm_rename_to[g_wasm_n_renames] = xs_strdup(tname);
         g_wasm_n_renames++;
         (void)valp;
+    }
+    /* a module's types keep their own names, so `M.Point { ... }` is
+       just `Point { ... }` (after the map entries above, which win) */
+    for (int i = 0; i < g_n_wasm_ns_names; i++) {
+        if (!g_wasm_ns_names[i]) continue;
+        for (int t = 0; t < ntypes && g_wasm_n_renames < WASM_MAX_RENAMES; t++) {
+            size_t len = strlen(g_wasm_ns_names[i]) + strlen(types[t]) + 2;
+            char *from = xs_malloc(len);
+            snprintf(from, len, "%s.%s", g_wasm_ns_names[i], types[t]);
+            g_wasm_rename_from[g_wasm_n_renames] = from;
+            g_wasm_rename_to[g_wasm_n_renames] = xs_strdup(types[t]);
+            g_wasm_n_renames++;
+        }
     }
     if (g_wasm_n_renames > saved) {
         g_wasm_rename_paths_only = 1;

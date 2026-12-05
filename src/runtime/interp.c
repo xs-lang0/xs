@@ -6840,8 +6840,28 @@ do_call: ;
         while (sep) { type_name = sep+2; sep = strstr(type_name,"::"); }
 
         /* Check if it's an enum variant */
-        Value *cls = env_get(i->env, type_name);
-        if (!cls) {
+        Value *cls = NULL;
+        if (strchr(path, '.')) {
+            /* `lib.Point { ... }`: the type lives in a namespace */
+            char part[128];
+            const char *c = path;
+            int pi = 0;
+            while (*c && *c != '.' && pi < 127) part[pi++] = *c++;
+            part[pi] = '\0';
+            cls = env_get(i->env, part);
+            while (cls && *c == '.') {
+                c++;
+                pi = 0;
+                while (*c && *c != '.' && pi < 127) part[pi++] = *c++;
+                part[pi] = '\0';
+                type_name = path + (c - path) - pi;
+                cls = (VAL_TAG(cls) == XS_MAP || VAL_TAG(cls) == XS_MODULE)
+                          ? map_get(cls->map, part) : NULL;
+            }
+        } else {
+            cls = env_get(i->env, type_name);
+        }
+        if (!cls && !strchr(path, '.')) {
             char first[128] = {0};
             const char *c = path;
             int fi=0;

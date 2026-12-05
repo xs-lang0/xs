@@ -1,6 +1,3 @@
--- skip-emit: c, wasm (TODO: the c and wasm transpilers don't lower a
--- module reference made from inside an imported struct's method yet;
--- `fmt.label()` in Vec.kind comes out mangled. interp/vm/jit are fixed.)
 -- A struct returned from an imported file used to come back as a bare
 -- map under the bytecode VM: its methods were gone, and any module the
 -- method reached resolved to null. The interpreter got it right because

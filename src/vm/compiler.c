@@ -1567,9 +1567,29 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
 
         /* resolve the type like any other name: `let P = Point` lives in
            a local slot, and `P { ... }` has to build a Point */
-        if (strstr(path, "::")) emit_a(c, OP_LOAD_GLOBAL, emit_global_name(c, path));
-        else compile_name_load(c, path);
-        int path_k = emit_global_name(c, path);
+        const char *type_name = path;
+        if (strstr(path, "::")) {
+            emit_a(c, OP_LOAD_GLOBAL, emit_global_name(c, path));
+        } else if (strchr(path, '.')) {
+            /* `lib.Point { ... }`: load the namespace, then its member */
+            char part[128];
+            const char *pc = path;
+            int pi = 0;
+            while (*pc && *pc != '.' && pi < 127) part[pi++] = *pc++;
+            part[pi] = '\0';
+            compile_name_load(c, part);
+            while (*pc == '.') {
+                pc++;
+                type_name = pc;
+                pi = 0;
+                while (*pc && *pc != '.' && pi < 127) part[pi++] = *pc++;
+                part[pi] = '\0';
+                emit_a(c, OP_LOAD_FIELD, emit_global_name(c, part));
+            }
+        } else {
+            compile_name_load(c, path);
+        }
+        int path_k = emit_global_name(c, type_name);
         emit(c, MAKE_A(OP_MAKE_INST, 0, (uint16_t)(unsigned)path_k));
         int inst_slot = local_add_hidden(c);
         emit_a(c, OP_STORE_LOCAL, inst_slot);

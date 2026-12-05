@@ -23,6 +23,80 @@ static int node_has_perform(Node *n);
 static int node_has_await(Node *n);
 static void emit_pattern_bindings(SB *s, Node *pat, const char *subject, int depth);
 
+/* `let a = 1` then `let a = a + 1` in one block is fine in xs (the
+   second shadows the first) but a redeclaration error in JS. Each
+   declared name is recorded with the depth its block's statements are
+   emitted at; one declared again at the same depth is emitted as `a$N`,
+   and identifiers resolve through the list. A block's tail expression
+   comes out at the same depth after its statements, so it still sees
+   the renames; declaring at some depth first drops what deeper,
+   already finished blocks left behind. */
+typedef struct { char *name; char *js; int scope; } JsDecl;
+static JsDecl *g_js_decls = NULL;
+static int g_js_n_decls = 0, g_js_cap_decls = 0, g_js_rename_uid = 0;
+
+static const char *js_decl_name(const char *name) {
+    for (int i = g_js_n_decls - 1; i >= 0; i--)
+        if (strcmp(g_js_decls[i].name, name) == 0) return g_js_decls[i].js;
+    return name;
+}
+
+static void js_decls_pop_to(int n) {
+    while (g_js_n_decls > n) {
+        g_js_n_decls--;
+        free(g_js_decls[g_js_n_decls].name);
+        free(g_js_decls[g_js_n_decls].js);
+    }
+}
+
+static void js_decls_drop_deeper(int depth) {
+    while (g_js_n_decls > 0 && g_js_decls[g_js_n_decls - 1].scope > depth) {
+        g_js_n_decls--;
+        free(g_js_decls[g_js_n_decls].name);
+        free(g_js_decls[g_js_n_decls].js);
+    }
+}
+
+/* record a declaration made at `depth`; returns the JS name for it */
+static const char *js_declare(const char *name, int depth) {
+    js_decls_drop_deeper(depth);
+    int again = 0;
+    for (int i = g_js_n_decls - 1; i >= 0 && g_js_decls[i].scope == depth; i--)
+        if (strcmp(g_js_decls[i].name, name) == 0) { again = 1; break; }
+    if (g_js_n_decls == g_js_cap_decls) {
+        g_js_cap_decls = g_js_cap_decls ? g_js_cap_decls * 2 : 64;
+        g_js_decls = xs_realloc(g_js_decls, (size_t)g_js_cap_decls * sizeof(JsDecl));
+    }
+    char buf[300];
+    if (again) snprintf(buf, sizeof buf, "%s$%d", name, ++g_js_rename_uid);
+    else snprintf(buf, sizeof buf, "%s", name);
+    JsDecl *d = &g_js_decls[g_js_n_decls++];
+    d->name = xs_strdup(name);
+    d->js = xs_strdup(buf);
+    d->scope = depth;
+    return d->js;
+}
+
+/* `let name = value;` with the value emitted before the name is
+   declared, so `let a = a + 1` still reads the outer `a` */
+static void emit_js_let(SB *s, const char *name, Node *pattern, Node *value,
+                        const char *kw, int depth) {
+    SB val;
+    sb_init(&val);
+    if (value) emit_expr(&val, value, depth);
+    sb_indent(s, depth);
+    sb_printf(s, "%s ", kw);
+    if (name) sb_add(s, js_declare(name, depth));
+    else if (pattern) emit_expr(s, pattern, depth);
+    else sb_add(s, "_");
+    if (value) {
+        sb_add(s, " = ");
+        if (val.data) sb_add(s, val.data);
+    }
+    sb_add(s, ";\n");
+    free(val.data);
+}
+
 /* `defer` pushes a closure onto the function's __xs_defers, and the
    function body runs them newest first in a finally. A body is emitted
    into a scratch buffer between defer_scope_begin / _end; only if a
@@ -31,13 +105,14 @@ static void emit_pattern_bindings(SB *s, Node *pat, const char *subject, int dep
    runs right away. */
 static int g_js_fn_defers = -1;
 
-typedef struct { SB *out; SB buf; int saved; } DeferScope;
+typedef struct { SB *out; SB buf; int saved; int decls; } DeferScope;
 
 static SB *defer_scope_begin(DeferScope *d, SB *s) {
     d->out = s;
     sb_init(&d->buf);
     d->saved = g_js_fn_defers;
     g_js_fn_defers = 0;
+    d->decls = g_js_n_decls;   /* a function body is its own scope */
     return &d->buf;
 }
 
@@ -60,6 +135,7 @@ static SB *defer_scope_end(DeferScope *d, int depth) {
     }
     free(d->buf.data);
     g_js_fn_defers = d->saved;
+    js_decls_pop_to(d->decls);
     return s;
 }
 
@@ -599,7 +675,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
         else if (n->ident.name && is_js_reserved(n->ident.name))
             sb_printf(s, "__xs_%s", n->ident.name);
         else
-            sb_add(s, n->ident.name);
+            sb_add(s, n->ident.name ? js_decl_name(n->ident.name) : n->ident.name);
         if (wrap_del) sb_printf(s, ", \"%s\")", n->ident.name);
         break;
     }
@@ -2730,37 +2806,13 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             }
             break;
         }
-        sb_indent(s, depth);
-        sb_add(s, "let ");
-        if (n->let.name) sb_add(s, n->let.name);
-        else if (n->let.pattern) emit_expr(s, n->let.pattern, depth);
-        else sb_add(s, "_");
-        if (n->let.value) {
-            sb_add(s, " = ");
-            emit_expr(s, n->let.value, depth);
-        }
-        sb_add(s, ";\n");
+        emit_js_let(s, n->let.name, n->let.pattern, n->let.value, "let", depth);
         break;
     case NODE_VAR:
-        sb_indent(s, depth);
-        sb_add(s, "let ");
-        if (n->let.name) sb_add(s, n->let.name);
-        else if (n->let.pattern) emit_expr(s, n->let.pattern, depth);
-        else sb_add(s, "_");
-        if (n->let.value) {
-            sb_add(s, " = ");
-            emit_expr(s, n->let.value, depth);
-        }
-        sb_add(s, ";\n");
+        emit_js_let(s, n->let.name, n->let.pattern, n->let.value, "let", depth);
         break;
     case NODE_CONST:
-        sb_indent(s, depth);
-        sb_printf(s, "const %s", n->const_.name);
-        if (n->const_.value) {
-            sb_add(s, " = ");
-            emit_expr(s, n->const_.value, depth);
-        }
-        sb_add(s, ";\n");
+        emit_js_let(s, n->const_.name, NULL, n->const_.value, "const", depth);
         break;
     case NODE_FN_DECL: {
         int __saved_n_deleted = js_n_deleted_vars;
@@ -3751,9 +3803,9 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 const char *dst = (n->use_.name_aliases && n->use_.name_aliases[i])
                                       ? n->use_.name_aliases[i] : src;
                 if (src && dst && strcmp(src, dst) != 0)
-                    sb_printf(s, "%s: %s", src, dst);
+                    sb_printf(s, "%s: %s", src, js_declare(dst, depth));
                 else if (src)
-                    sb_add(s, src);
+                    sb_printf(s, "%s: %s", src, js_declare(src, depth));
             }
             sb_add(s, " } = (() => {\n");
         } else {
@@ -3763,7 +3815,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             } else {
                 js_derive_use_alias(n->use_.path, alias, sizeof(alias));
             }
-            sb_printf(s, "const %s = (() => {\n", alias);
+            sb_printf(s, "const %s = (() => {\n", js_declare(alias, depth));
         }
         /* a `use` inside the module is relative to the module itself */
         char saved_dir[sizeof g_js_src_dir];
@@ -3771,6 +3823,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         const char *msl = strrchr(resolved, '/');
         if (msl) snprintf(g_js_src_dir, sizeof g_js_src_dir, "%.*s", (int)(msl - resolved), resolved);
         else g_js_src_dir[0] = '\0';
+        int decls_mark = g_js_n_decls;   /* the module body is its own scope */
         for (int i = 0; i < modprog->program.stmts.len; i++) {
             Node *st = modprog->program.stmts.items[i];
             if (!st) continue;
@@ -3784,12 +3837,12 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             for (int i = 0; i < exp.n; i++) {
                 if (i) sb_add(s, ",");
                 sb_addc(s, ' ');
-                if (exp.aliases[i] && exp.locals[i] &&
-                    strcmp(exp.aliases[i], exp.locals[i]) != 0) {
-                    sb_printf(s, "%s: %s", exp.aliases[i], exp.locals[i]);
-                } else {
-                    sb_add(s, exp.locals[i]);
-                }
+                const char *pub = exp.aliases[i] ? exp.aliases[i] : exp.locals[i];
+                const char *loc = exp.locals[i] ? js_decl_name(exp.locals[i]) : pub;
+                if (pub && loc && strcmp(pub, loc) != 0)
+                    sb_printf(s, "%s: %s", pub, loc);
+                else
+                    sb_add(s, loc);
             }
         } else {
             int first = 1;
@@ -3798,11 +3851,15 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 if (!nm) continue;
                 if (!first) sb_add(s, ",");
                 sb_addc(s, ' ');
-                sb_add(s, nm);
+                if (strcmp(js_decl_name(nm), nm) != 0)
+                    sb_printf(s, "%s: %s", nm, js_decl_name(nm));
+                else
+                    sb_add(s, nm);
                 first = 0;
             }
         }
         sb_add(s, " };\n");
+        js_decls_pop_to(decls_mark);
         sb_indent(s, depth);
         sb_add(s, "})();\n");
         break;
@@ -4013,6 +4070,8 @@ char *transpile_js(Node *program, const char *filename) {
     }
     SB s;
     sb_init(&s);
+    js_decls_drop_deeper(-1);
+    g_js_rename_uid = 0;
 
     /* preamble */
     sb_add(&s, "// Generated by xs transpile --target js\n");

@@ -1597,6 +1597,40 @@ static void parse_call_args(Parser *p, NodeList *args, NodePairList *kwargs) {
     }
 }
 
+/* the `lib` of `lib.Point { ... }`: a plain name, else NULL */
+static const char *dotted_type_path(Node *left) {
+    if (left && VAL_TAG(left) == NODE_IDENT && left->ident.name) return left->ident.name;
+    return NULL;
+}
+
+/* `{ field: value, ..rest }` after a struct name; takes ownership of path */
+static Node *parse_struct_init_fields(Parser *p, Span span, char *path) {
+    pp_advance(p); /* { */
+    Node *si = node_new(NODE_STRUCT_INIT, span);
+    si->struct_init.path   = path;
+    si->struct_init.fields = nodepairlist_new();
+    si->struct_init.rest   = NULL;
+    while (!pp_check2(p, TK_RBRACE, TK_EOF)) {
+        if (pp_check(p, TK_DOTDOT) || pp_check(p, TK_DOTDOTDOT)) {
+            pp_advance(p);
+            si->struct_init.rest = parse_expr(p, 0);
+            if (pp_check(p, TK_COMMA)) pp_advance(p);
+            continue;
+        }
+        Token *fn_tok = pp_peek(p, 0);
+        if (!is_ident_or_kw(fn_tok->kind)) break;
+        pp_advance(p);
+        char *fname = xs_strdup(fn_tok->sval ? fn_tok->sval : token_kind_name(fn_tok->kind));
+        pp_expect(p, TK_COLON, "expected ':' in struct init");
+        Node *fval = parse_expr(p, 0);
+        nodepairlist_push(&si->struct_init.fields, fname, fval);
+        free(fname);
+        pp_match(p, TK_COMMA);
+    }
+    pp_expect(p, TK_RBRACE, "expected '}' in struct init");
+    return si;
+}
+
 /* postfix */
 static Node *parse_postfix(Parser *p, Node *left) {
     while (1) {
@@ -1624,6 +1658,19 @@ static Node *parse_postfix(Parser *p, Node *left) {
                     n->method_call.kwargs   = kwargs;
                     n->method_call.optional = 0;
                     left = n;
+                } else if (fname[0] >= 'A' && fname[0] <= 'Z' && dotted_type_path(left) &&
+                           paren->kind == TK_LBRACE && paren->span.line == name_tok->span.line &&
+                           ((is_ident_or_kw(pp_peek(p, 1)->kind) && pp_peek(p, 2)->kind == TK_COLON) ||
+                            pp_peek(p, 1)->kind == TK_DOTDOT || pp_peek(p, 1)->kind == TK_DOTDOTDOT)) {
+                    /* `lib.Point { x: 1 }`: a struct from a `use`d file
+                       or a module. Needs a field or `..` inside, so that
+                       `if obj.Done {}` stays an if with an empty block. */
+                    char path[512];
+                    snprintf(path, sizeof path, "%s.%s", dotted_type_path(left), fname);
+                    free(fname);
+                    node_free(left);
+                    left = parse_struct_init_fields(p, tok->span, xs_strdup(path));
+                    continue;
                 } else {
                     Node *n = node_new(NODE_FIELD, tok->span);
                     n->field.obj      = left;

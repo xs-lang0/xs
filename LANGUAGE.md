@@ -2416,6 +2416,9 @@ println(math_utils.TAU)                -- 6.2831
 println(math_utils.helper)             -- null (not exported)
 println(math_utils.rgbToHex(255, 0, 0))-- callable under the alias
 println(math_utils.rgb_to_hex)         -- null (alias is the only public name)
+
+let p = math_utils.Point { x: 1, y: 2 } -- an exported struct, built here
+println(p.x + p.y)                     -- 3
 ```
 
 A file with no `export { ... }` list at all falls back to exposing
@@ -2436,11 +2439,13 @@ module Utils {
     module text {
         fn shout(s) { return s.upper() }
     }
+    struct Pair { a, b }
 }
 println(Utils.triple(4))         -- 12
 println(Utils.sextuple(1))       -- 6
 println(Utils.factor)            -- 3
 println(Utils.text.shout("hi"))  -- HI
+println(Utils.Pair { a: 1, b: 2 }.a)  -- 1
 ```
 
 Functions inside a module can call each other in any order, like

@@ -640,6 +640,30 @@ static void add_boxed_var(const char *name) {
     if (n_boxed < MAX_BOXED) boxed_vars[n_boxed++] = name;
 }
 
+/* `let b = 2` then `let b = b * 5` in one block shadows in xs but would
+   be a redefinition in C. Names declared in the C function being
+   emitted are kept with the depth of their block; a second declaration
+   at the same depth becomes an assignment to the variable already
+   there (the value is computed first, so it still reads the old one).
+   Cleared at the start of every emitted function. */
+#define MAX_C_DECLS 1024
+static const char *g_c_decl_name[MAX_C_DECLS];
+static int g_c_decl_depth[MAX_C_DECLS];
+static int g_c_n_decls = 0;
+
+static void c_decls_reset(void) { g_c_n_decls = 0; }
+
+static int c_redeclared(const char *name, int depth) {
+    while (g_c_n_decls > 0 && g_c_decl_depth[g_c_n_decls - 1] > depth) g_c_n_decls--;
+    for (int i = g_c_n_decls - 1; i >= 0 && g_c_decl_depth[i] == depth; i--)
+        if (strcmp(g_c_decl_name[i], name) == 0) return 1;
+    if (g_c_n_decls < MAX_C_DECLS) {
+        g_c_decl_name[g_c_n_decls] = name;
+        g_c_decl_depth[g_c_n_decls++] = depth;
+    }
+    return 0;
+}
+
 static int captured_by_a_lambda(const char *name) {
     for (int li = 0; li < n_lambdas; li++)
         for (int ci = 0; ci < lambdas[li].n_captures; ci++)
@@ -651,6 +675,10 @@ static int captured_by_a_lambda(const char *name) {
    captures, as fn decls do for theirs */
 static void box_method_params(SB *s, int depth, ParamList *pl) {
     n_boxed = 0;
+    c_decls_reset();
+    c_redeclared("self", depth);
+    for (int p = 0; p < pl->len; p++)
+        if (pl->items[p].name) c_redeclared(pl->items[p].name, depth);
     for (int p = -1; p < pl->len; p++) {
         const char *pname = p < 0 ? "self" : pl->items[p].name;
         if (!pname || (p >= 0 && strcmp(pname, "self") == 0)) continue;
@@ -4537,12 +4565,19 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                         { is_captured = 1; break; }
             if (is_captured) {
                 /* heap-allocate so closure can outlive this scope */
+                int again = c_redeclared(n->let.name, depth);
                 sb_indent(s, depth);
-                sb_printf(s, "xs_val *__box_%s = (xs_val*)malloc(sizeof(xs_val));\n", n->let.name);
-                sb_indent(s, depth);
-                sb_printf(s, "*__box_%s = ", n->let.name);
+                if (!again)
+                    sb_printf(s, "xs_val *__box_%s = (xs_val*)malloc(sizeof(xs_val));\n", n->let.name);
+                else
+                    sb_add(s, "{ xs_val __redecl = ");
+                if (!again) {
+                    sb_indent(s, depth);
+                    sb_printf(s, "*__box_%s = ", n->let.name);
+                }
                 if (n->let.value) emit_expr(s, n->let.value, depth);
                 else sb_add(s, "XS_NULL");
+                if (again) sb_printf(s, "; *__box_%s = __redecl; }", n->let.name);
                 sb_add(s, ";\n");
                 add_boxed_var(n->let.name);
                 break;
@@ -4578,7 +4613,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
              * immutable. emit a plain xs_val so taking &x in xs_map_put
              * doesn't discard a const qualifier; the sema layer already
              * rejects rebinding before we get here. */
-            sb_add(s, "xs_val ");
+            if (!n->let.name || !c_redeclared(n->let.name, depth))
+                sb_add(s, "xs_val ");
             if (n->let.name) sb_add(s, n->let.name);
             else sb_add(s, "_");
             if (n->let.value) {
@@ -4612,12 +4648,18 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         }
         if (is_captured && n->let.name) {
             /* heap-allocate for closure capture */
+            int again = c_redeclared(n->let.name, depth);
             sb_indent(s, depth);
-            sb_printf(s, "xs_val *__box_%s = (xs_val*)malloc(sizeof(xs_val));\n", n->let.name);
-            sb_indent(s, depth);
-            sb_printf(s, "*__box_%s = ", n->let.name);
+            if (!again) {
+                sb_printf(s, "xs_val *__box_%s = (xs_val*)malloc(sizeof(xs_val));\n", n->let.name);
+                sb_indent(s, depth);
+                sb_printf(s, "*__box_%s = ", n->let.name);
+            } else {
+                sb_add(s, "{ xs_val __redecl = ");
+            }
             if (n->let.value) emit_expr(s, n->let.value, depth);
             else sb_add(s, "XS_NULL");
+            if (again) sb_printf(s, "; *__box_%s = __redecl; }", n->let.name);
             sb_add(s, ";\n");
             add_boxed_var(n->let.name);
         } else if (!n->let.name && n->let.pattern) {
@@ -4633,7 +4675,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             emit_pattern_bindings(s, n->let.pattern, tname, depth);
         } else {
             sb_indent(s, depth);
-            sb_add(s, "xs_val ");
+            if (!n->let.name || !c_redeclared(n->let.name, depth))
+                sb_add(s, "xs_val ");
             if (n->let.name) sb_add(s, n->let.name);
             else sb_add(s, "_");
             if (n->let.value) {
@@ -4681,6 +4724,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             seen_main = 1;
             sb_indent(s, depth);
             sb_add(s, "int main(int argc, char **argv) {\n");
+            c_decls_reset();
             sb_indent(s, depth + 1);
             sb_add(s, "xs_user_argc = argc; xs_user_argv = argv;\n");
             sb_indent(s, depth + 1);
@@ -4749,6 +4793,11 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                     sb_add(s, ";\n");
                 }
             }
+            /* params share the body's C scope */
+            c_decls_reset();
+            for (int p = 0; p < n->fn_decl.params.len; p++)
+                if (n->fn_decl.params.items[p].name)
+                    c_redeclared(n->fn_decl.params.items[p].name, depth + 1);
             /* box params that are captured by lambdas */
             for (int p = 0; p < n->fn_decl.params.len; p++) {
                 const char *pname = n->fn_decl.params.items[p].name;
@@ -7581,6 +7630,27 @@ static void c_resolve_type_aliases(Node *program) {
         }
         if (!name || !valp || !*valp) continue;
         Node *v = *valp;
+        if (VAL_TAG(v) == NODE_LIT_MAP) {
+            /* a namespace (`use` or module) holding types: `ns.Point {}`
+               builds the type the map's entry names */
+            for (int k = 0; k < v->lit_map.keys.len && k < v->lit_map.vals.len; k++) {
+                Node *key = v->lit_map.keys.items[k];
+                Node *val = v->lit_map.vals.items[k];
+                if (!key || VAL_TAG(key) != NODE_LIT_STRING || !key->lit_string.sval ||
+                    !val || VAL_TAG(val) != NODE_IDENT || g_n_renames >= MAX_C_RENAMES) continue;
+                int is_type = 0;
+                for (int t = 0; t < ntypes; t++)
+                    if (strcmp(types[t], val->ident.name) == 0) { is_type = 1; break; }
+                if (!is_type) continue;
+                size_t len = strlen(name) + strlen(key->lit_string.sval) + 2;
+                char *from = xs_malloc(len);
+                snprintf(from, len, "%s.%s", name, key->lit_string.sval);
+                g_rename_from[g_n_renames] = from;
+                g_rename_to[g_n_renames] = xs_strdup(val->ident.name);
+                g_n_renames++;
+            }
+            continue;
+        }
         const char *tname = NULL;
         if (VAL_TAG(v) == NODE_IDENT) tname = v->ident.name;
         else if (VAL_TAG(v) == NODE_FIELD) tname = v->field.name;
@@ -7592,6 +7662,18 @@ static void c_resolve_type_aliases(Node *program) {
         g_rename_to[g_n_renames] = xs_strdup(tname);
         g_n_renames++;
         (void)valp;
+    }
+    /* a module's types keep their own names, so `M.Point { ... }` is
+       just `Point { ... }` (after the map entries above, which win) */
+    for (int i = 0; i < g_n_c_ns_names; i++) {
+        for (int t = 0; t < ntypes && g_n_renames < MAX_C_RENAMES; t++) {
+            size_t len = strlen(g_c_ns_names[i]) + strlen(types[t]) + 2;
+            char *from = xs_malloc(len);
+            snprintf(from, len, "%s.%s", g_c_ns_names[i], types[t]);
+            g_rename_from[g_n_renames] = from;
+            g_rename_to[g_n_renames] = xs_strdup(types[t]);
+            g_n_renames++;
+        }
     }
     if (g_n_renames > saved) {
         g_c_rename_paths_only = 1;
@@ -7823,6 +7905,13 @@ char *transpile_c(Node *program, const char *filename) {
         "#include <math.h>\n"
         "#include <time.h>\n"
         "#include <setjmp.h>\n"
+        "#if defined(__MINGW64__)\n"
+        "/* mingw's setjmp records the frame, so longjmp runs a full SEH unwind\n"
+        "   back to it, which at -O2 can walk into a bad frame and crash. C has\n"
+        "   nothing to unwind; with no frame recorded longjmp just restores. */\n"
+        "#undef setjmp\n"
+        "#define setjmp(b) _setjmp((b), NULL)\n"
+        "#endif\n"
         "#include <sys/stat.h>\n"
         "#include <sys/types.h>\n"
         "#include <pthread.h>\n"
@@ -8555,9 +8644,22 @@ char *transpile_c(Node *program, const char *filename) {
         "}\n"
         "static void xs_pop_finally(void) { if (__xs_finally_top > 0) __xs_finally_top--; }\n\n"
 
-        "/* handler push/pop */\n"
+        "/* handler push/pop. Each handler remembers how deep the defer and\n"
+        " * call stacks were at its try: a throw runs the defers above that\n"
+        " * and no further, and the catch resumes with the try's call stack. */\n"
+        "static int __xs_handler_defer_top[XS_MAX_HANDLERS];\n"
+        "static int __xs_handler_stack_top[XS_MAX_HANDLERS];\n"
         "static void xs_push_handler(jmp_buf *jb) {\n"
-        "    if (__xs_handler_top < XS_MAX_HANDLERS) __xs_handlers[__xs_handler_top++] = jb;\n"
+        "    if (__xs_handler_top < XS_MAX_HANDLERS) {\n"
+        "        __xs_handler_defer_top[__xs_handler_top] = __xs_defer_top;\n"
+        "        __xs_handler_stack_top[__xs_handler_top] = __xs_stack_top;\n"
+        "        __xs_handlers[__xs_handler_top++] = jb;\n"
+        "    }\n"
+        "}\n"
+        "static void xs_unwind_to_handler(void) {\n"
+        "    int h = __xs_handler_top - 1;\n"
+        "    xs_run_defers(h >= 0 ? __xs_handler_defer_top[h] : 0);\n"
+        "    if (h >= 0) __xs_stack_top = __xs_handler_stack_top[h];\n"
         "}\n"
         "static void xs_pop_handler(void) { if (__xs_handler_top > 0) __xs_handler_top--; }\n\n"
 
@@ -8649,16 +8751,21 @@ char *transpile_c(Node *program, const char *filename) {
         "        case 6: __xs_exception_tag = 6; break; /* map */\n"
         "        default: __xs_exception_tag = 0; break;\n"
         "    }\n"
-        "    /* run defers during stack unwinding */\n"
+        "    if (__xs_handler_top > 0) {\n"
+        "        xs_unwind_to_handler();\n"
+        "        longjmp(*__xs_handlers[--__xs_handler_top], 1);\n"
+        "    }\n"
         "    xs_run_defers(0);\n"
-        "    if (__xs_handler_top > 0) longjmp(*__xs_handlers[--__xs_handler_top], 1);\n"
         "    fprintf(stderr, \"unhandled exception: %s\\n\", xs_to_str(v));\n"
         "    xs_print_stack_trace();\n"
         "    abort();\n"
         "}\n"
         "static void xs_rethrow(void) {\n"
         "    /* re-throw the current exception to the next outer handler */\n"
-        "    if (__xs_handler_top > 0) longjmp(*__xs_handlers[--__xs_handler_top], 1);\n"
+        "    if (__xs_handler_top > 0) {\n"
+        "        xs_unwind_to_handler();\n"
+        "        longjmp(*__xs_handlers[--__xs_handler_top], 1);\n"
+        "    }\n"
         "    fprintf(stderr, \"unhandled exception (rethrown): %s\\n\", xs_to_str(__xs_exception));\n"
         "    xs_print_stack_trace();\n"
         "    abort();\n"
@@ -10647,6 +10754,7 @@ char *transpile_c(Node *program, const char *filename) {
                 }
             } else if (VAL_TAG(st) == NODE_TAG_DECL && st->tag_decl.name) {
                 sb_printf(&s, "static xs_val %s(", st->tag_decl.name);
+                c_decls_reset();
                 for (int p = 0; p < st->tag_decl.params.len; p++)
                     sb_add(&s, "xs_val, ");
                 sb_add(&s, "xs_val);\n");
@@ -10706,8 +10814,12 @@ char *transpile_c(Node *program, const char *filename) {
         Node *ln = lambdas[li].node;
         if (!ln || VAL_TAG(ln) != NODE_LAMBDA) continue;
         sb_printf(&s, "static xs_val __xs_lambda_%d(void *__env, xs_val *__args, int __nargs) {\n", lambdas[li].id);
-        /* a lambda is its own scope for boxed locals */
+        /* a lambda is its own scope for boxed locals and declarations */
         n_boxed = 0;
+        c_decls_reset();
+        for (int p = 0; p < ln->lambda.params.len; p++)
+            if (ln->lambda.params.items[p].name)
+                c_redeclared(ln->lambda.params.items[p].name, 1);
         /* bind params from __args */
         for (int p = 0; p < ln->lambda.params.len; p++) {
             const char *pname = ln->lambda.params.items[p].name;
@@ -10867,6 +10979,7 @@ char *transpile_c(Node *program, const char *filename) {
         sb_add(&s, "static xs_val __trigger_registry_fn_fn(void *e, xs_val *a, int n) { (void)e;(void)n; int i=(int)a[0].i; if(i<0||i>=__xs_trigger_reg_size())return XS_NULL; return XS_STR(strdup(__xs_trigger_reg[i].fn)); }\n");
 
         sb_add(&s, "int main(int argc, char **argv) {\n");
+        c_decls_reset();
         sb_add(&s, "    xs_user_argc = argc; xs_user_argv = argv;\n");
         sb_add(&s, "    xs_val __trigger_registry_size = xs_fn_new(__trigger_registry_size_fn, NULL);\n");
         sb_add(&s, "    xs_val __trigger_registry_name = xs_fn_new(__trigger_registry_name_fn, NULL);\n");
