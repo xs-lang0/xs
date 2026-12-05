@@ -14733,6 +14733,9 @@ static int is_top_level_fn(FuncMap *funcs, const char *name) {
     return (idx >= 0 && idx < g_n_top_level_funcs);
 }
 
+/* drops from out[] the names body binds itself (defined further down) */
+static void wasm_scrub_direct_binds(Node *body, char **out, int *n);
+
 static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
                               char **out, int *n, int max) {
     if (!node || *n >= max) return;
@@ -14915,41 +14918,31 @@ static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
             collect_free_vars(node->struct_init.fields.items[i].val, params, funcs, out, n, max);
         break;
     }
-    case NODE_LAMBDA: {
-        /* A nested lambda's free vars must propagate up so the enclosing
+    case NODE_LAMBDA:
+    case NODE_FN_DECL: {
+        /* A nested fn's free vars must propagate up so the enclosing
            function can capture them and forward through its env. Without
            this, only the innermost lambda knows about transitively-used
-           outer locals, and the env chain breaks at the middle level. */
-        collect_free_vars(node->lambda.body, &node->lambda.params, funcs, out, n, max);
-        /* Inner lambda's own params are not free in the outer: scrub
-           them so we don't accidentally capture e.g. a param-shadowed
-           outer name. */
-        for (int p = 0; p < node->lambda.params.len; p++) {
-            const char *pn = node->lambda.params.items[p].name;
-            if (!pn) continue;
-            for (int i = 0; i < *n; ) {
-                if (strcmp(out[i], pn) == 0) {
-                    free(out[i]);
-                    for (int j = i; j < *n - 1; j++) out[j] = out[j + 1];
-                    (*n)--;
-                } else i++;
-            }
-        }
-        break;
-    }
-    case NODE_FN_DECL: {
-        if (!node->fn_decl.body) break;
-        collect_free_vars(node->fn_decl.body, &node->fn_decl.params, funcs, out, n, max);
-        for (int p = 0; p < node->fn_decl.params.len; p++) {
-            const char *pn = node->fn_decl.params.items[p].name;
-            if (!pn) continue;
-            for (int i = 0; i < *n; ) {
-                if (strcmp(out[i], pn) == 0) {
-                    free(out[i]);
-                    for (int j = i; j < *n - 1; j++) out[j] = out[j + 1];
-                    (*n)--;
-                } else i++;
-            }
+           outer locals, and the env chain breaks at the middle level.
+           Collected apart first: the nested fn's own params and locals
+           aren't free in it, and what is free in it may still be one of
+           ours (a param here), which isn't free in us either. */
+        int is_lam = VAL_TAG(node) == NODE_LAMBDA;
+        Node *nb = is_lam ? node->lambda.body : node->fn_decl.body;
+        ParamList *np = is_lam ? &node->lambda.params : &node->fn_decl.params;
+        if (!nb) break;
+        char *tmp[256];
+        int tn = 0;
+        collect_free_vars(nb, np, funcs, tmp, &tn, 256);
+        wasm_scrub_direct_binds(nb, tmp, &tn);
+        for (int i = 0; i < tn; i++) {
+            int keep = 1;
+            for (int p = 0; p < params->len && keep; p++)
+                if (params->items[p].name && strcmp(params->items[p].name, tmp[i]) == 0) keep = 0;
+            for (int j = 0; j < *n && keep; j++)
+                if (strcmp(out[j], tmp[i]) == 0) keep = 0;
+            if (keep && *n < max) out[(*n)++] = tmp[i];
+            else free(tmp[i]);
         }
         break;
     }
@@ -14970,6 +14963,7 @@ static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, in
         out[count].n_captures = 0;
         collect_free_vars(node->lambda.body, &node->lambda.params, funcs,
                           out[count].captures, &out[count].n_captures, MAX_CAPTURES);
+        wasm_scrub_direct_binds(node->lambda.body, out[count].captures, &out[count].n_captures);
         /* If there are captures, add __env as first hidden param */
         if (out[count].n_captures > 0)
             out[count].n_params = node->lambda.params.len + 1;
@@ -15002,6 +14996,7 @@ static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, in
             out[count].n_captures = 0;
             collect_free_vars(node->fn_decl.body, &node->fn_decl.params, funcs,
                               out[count].captures, &out[count].n_captures, MAX_CAPTURES);
+            wasm_scrub_direct_binds(node->fn_decl.body, out[count].captures, &out[count].n_captures);
             if (out[count].n_captures > 0)
                 out[count].n_params = node->fn_decl.params.len + 1;
             else
@@ -15099,6 +15094,21 @@ static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, in
         }
         if (node->fn_decl.body) count = collect_nested(node->fn_decl.body, out, max, funcs, count);
         break;
+    case NODE_IMPL_DECL:
+    case NODE_CLASS_DECL:
+    case NODE_TRAIT_DECL: {
+        /* Methods are registered under their type by collect_functions;
+           only the lambdas inside their bodies are new here. */
+        NodeList *ms = VAL_TAG(node) == NODE_IMPL_DECL ? &node->impl_decl.members :
+                       VAL_TAG(node) == NODE_CLASS_DECL ? &node->class_decl.members :
+                       &node->trait_decl.methods;
+        for (int i = 0; i < ms->len && count < max; i++) {
+            Node *m = ms->items[i];
+            if (m && VAL_TAG(m) == NODE_FN_DECL && m->fn_decl.body)
+                count = collect_nested(m->fn_decl.body, out, max, funcs, count);
+        }
+        break;
+    }
     default:
         break;
     }
@@ -19929,6 +19939,546 @@ static const char *find_unsupported_for_wasm(Node *n) {
     }
 }
 
+/* ---- generic child walk ----
+   Calls f on the slot of every child node, so a pass can read or
+   replace it. Field-for-field the same set node_free releases. */
+typedef void (*WvFn)(Node **slot, void *ud);
+
+static void wv_list(NodeList *l, WvFn f, void *ud) {
+    for (int i = 0; i < l->len; i++) if (l->items[i]) f(&l->items[i], ud);
+}
+static void wv_pairs(NodePairList *l, WvFn f, void *ud) {
+    for (int i = 0; i < l->len; i++) if (l->items[i].val) f(&l->items[i].val, ud);
+}
+static void wv_params(ParamList *l, WvFn f, void *ud) {
+    for (int i = 0; i < l->len; i++)
+        if (l->items[i].default_val) f(&l->items[i].default_val, ud);
+}
+static void wv_arms(MatchArmList *l, WvFn f, void *ud) {
+    for (int i = 0; i < l->len; i++) {
+        if (l->items[i].pattern) f(&l->items[i].pattern, ud);
+        if (l->items[i].guard) f(&l->items[i].guard, ud);
+        if (l->items[i].body) f(&l->items[i].body, ud);
+    }
+}
+
+static void wv_children(Node *n, WvFn f, void *ud) {
+#define WV(x) do { if (x) f(&(x), ud); } while (0)
+    if (!n) return;
+    switch (VAL_TAG(n)) {
+    case NODE_LIT_STRING: case NODE_INTERP_STRING: wv_list(&n->lit_string.parts, f, ud); break;
+    case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
+        wv_list(&n->lit_array.elems, f, ud);
+        WV(n->lit_array.repeat_val); WV(n->lit_array.repeat_cnt);
+        break;
+    case NODE_LIT_MAP: wv_list(&n->lit_map.keys, f, ud); wv_list(&n->lit_map.vals, f, ud); break;
+    case NODE_BINOP: WV(n->binop.left); WV(n->binop.right); break;
+    case NODE_UNARY: WV(n->unary.expr); break;
+    case NODE_ASSIGN: WV(n->assign.target); WV(n->assign.value); break;
+    case NODE_CALL:
+        WV(n->call.callee); wv_list(&n->call.args, f, ud); wv_pairs(&n->call.kwargs, f, ud);
+        break;
+    case NODE_METHOD_CALL:
+        WV(n->method_call.obj); wv_list(&n->method_call.args, f, ud);
+        wv_pairs(&n->method_call.kwargs, f, ud);
+        break;
+    case NODE_INDEX: WV(n->index.obj); WV(n->index.index); break;
+    case NODE_FIELD: WV(n->field.obj); break;
+    case NODE_IF:
+        WV(n->if_expr.cond); WV(n->if_expr.then);
+        wv_list(&n->if_expr.elif_conds, f, ud); wv_list(&n->if_expr.elif_thens, f, ud);
+        WV(n->if_expr.else_branch);
+        break;
+    case NODE_MATCH: WV(n->match.subject); wv_arms(&n->match.arms, f, ud); break;
+    case NODE_WHILE: WV(n->while_loop.cond); WV(n->while_loop.body); break;
+    case NODE_FOR: WV(n->for_loop.pattern); WV(n->for_loop.iter); WV(n->for_loop.body); break;
+    case NODE_LOOP: WV(n->loop.body); break;
+    case NODE_BREAK: WV(n->brk.value); break;
+    case NODE_RETURN: WV(n->ret.value); break;
+    case NODE_YIELD: WV(n->yield_.value); break;
+    case NODE_THROW: WV(n->throw_.value); break;
+    case NODE_TRY:
+        WV(n->try_.body); wv_arms(&n->try_.catch_arms, f, ud); WV(n->try_.finally_block);
+        break;
+    case NODE_DEFER: WV(n->defer_.body); break;
+    case NODE_LAMBDA: wv_params(&n->lambda.params, f, ud); WV(n->lambda.body); break;
+    case NODE_BLOCK: wv_list(&n->block.stmts, f, ud); WV(n->block.expr); break;
+    case NODE_CAST: WV(n->cast.expr); break;
+    case NODE_RANGE: WV(n->range.start); WV(n->range.end); break;
+    case NODE_STRUCT_INIT: wv_pairs(&n->struct_init.fields, f, ud); WV(n->struct_init.rest); break;
+    case NODE_SPREAD: WV(n->spread.expr); break;
+    case NODE_LIST_COMP:
+        WV(n->list_comp.element); wv_list(&n->list_comp.clause_pats, f, ud);
+        wv_list(&n->list_comp.clause_iters, f, ud); wv_list(&n->list_comp.clause_conds, f, ud);
+        break;
+    case NODE_MAP_COMP:
+        WV(n->map_comp.key); WV(n->map_comp.value); wv_list(&n->map_comp.clause_pats, f, ud);
+        wv_list(&n->map_comp.clause_iters, f, ud); wv_list(&n->map_comp.clause_conds, f, ud);
+        break;
+    case NODE_LET: case NODE_VAR: WV(n->let.pattern); WV(n->let.value); break;
+    case NODE_CONST: WV(n->const_.value); break;
+    case NODE_EXPR_STMT: WV(n->expr_stmt.expr); break;
+    case NODE_FN_DECL:
+        wv_params(&n->fn_decl.params, f, ud); WV(n->fn_decl.body);
+        for (int i = 0; i < n->fn_decl.n_decorators; i++)
+            for (int j = 0; j < n->fn_decl.decorators[i].n_args; j++)
+                WV(n->fn_decl.decorators[i].args[j]);
+        break;
+    case NODE_CLASS_DECL: wv_list(&n->class_decl.members, f, ud); break;
+    case NODE_IMPL_DECL: wv_list(&n->impl_decl.members, f, ud); break;
+    case NODE_TRAIT_DECL: wv_list(&n->trait_decl.methods, f, ud); break;
+    case NODE_MODULE_DECL: wv_list(&n->module_decl.body, f, ud); break;
+    case NODE_PAT_TUPLE: wv_list(&n->pat_tuple.elems, f, ud); break;
+    case NODE_PAT_STRUCT:
+        wv_pairs(&n->pat_struct.fields, f, ud); wv_list(&n->pat_struct.defaults, f, ud);
+        break;
+    case NODE_PAT_ENUM: wv_list(&n->pat_enum.args, f, ud); break;
+    case NODE_PAT_OR: WV(n->pat_or.left); WV(n->pat_or.right); break;
+    case NODE_PAT_RANGE: WV(n->pat_range.start); WV(n->pat_range.end); break;
+    case NODE_PAT_SLICE: wv_list(&n->pat_slice.elems, f, ud); break;
+    case NODE_PAT_GUARD: WV(n->pat_guard.pattern); WV(n->pat_guard.guard); break;
+    case NODE_PAT_EXPR: WV(n->pat_expr.expr); break;
+    case NODE_PAT_CAPTURE: WV(n->pat_capture.pattern); break;
+    case NODE_PAT_STRING_CONCAT: WV(n->pat_str_concat.rest); break;
+    case NODE_PAT_MAP:
+        for (int j = 0; j < n->pat_map.nfields; j++) WV(n->pat_map.sub[j]);
+        break;
+    case NODE_TAG_DECL: wv_params(&n->tag_decl.params, f, ud); WV(n->tag_decl.body); break;
+    case NODE_BIND: WV(n->bind_decl.expr); break;
+    case NODE_PAUSE: WV(n->pause_.duration); break;
+    case NODE_PROGRAM: wv_list(&n->program.stmts, f, ud); break;
+    case NODE_PERFORM: wv_list(&n->perform.args, f, ud); break;
+    case NODE_HANDLE:
+        WV(n->handle.expr);
+        for (int i = 0; i < n->handle.arms.len; i++) {
+            wv_params(&n->handle.arms.items[i].params, f, ud);
+            WV(n->handle.arms.items[i].body);
+        }
+        break;
+    case NODE_RESUME: WV(n->resume_.value); break;
+    case NODE_AWAIT: WV(n->await_.expr); break;
+    case NODE_NURSERY: WV(n->nursery_.body); break;
+    case NODE_SPAWN: WV(n->spawn_.expr); break;
+    case NODE_ACTOR_DECL:
+        wv_pairs(&n->actor_decl.state_fields, f, ud); wv_list(&n->actor_decl.methods, f, ud);
+        break;
+    case NODE_SEND_EXPR: WV(n->send_expr.target); WV(n->send_expr.message); break;
+    case NODE_DO_EXPR: WV(n->do_expr.body); break;
+    case NODE_WITH: WV(n->with_.expr); WV(n->with_.body); break;
+    default: break;
+    }
+#undef WV
+}
+
+static int wv_is_fn(Node *n) {
+    return n && (VAL_TAG(n) == NODE_FN_DECL || VAL_TAG(n) == NODE_LAMBDA ||
+                 VAL_TAG(n) == NODE_TAG_DECL);
+}
+
+static Node **wv_fn_body(Node *n) {
+    switch (VAL_TAG(n)) {
+    case NODE_FN_DECL:  return &n->fn_decl.body;
+    case NODE_LAMBDA:   return &n->lambda.body;
+    case NODE_TAG_DECL: return &n->tag_decl.body;
+    default:            return NULL;
+    }
+}
+
+static ParamList *wv_fn_params(Node *n) {
+    switch (VAL_TAG(n)) {
+    case NODE_FN_DECL:  return &n->fn_decl.params;
+    case NODE_LAMBDA:   return &n->lambda.params;
+    case NODE_TAG_DECL: return &n->tag_decl.params;
+    default:            return NULL;
+    }
+}
+
+/* ---- defer ----
+   The body of a function that runs a `defer` moves into a lambda it
+   calls right away, so a `return` anywhere in it lands back in the
+   function, which then runs the deferred closures newest first:
+
+     let __xs_defers = []
+     let __xs_dres = (fn() { body })()
+     while __xs_defers.len() > 0 { let __xs_df = __xs_defers.pop(); __xs_df() }
+     __xs_dres
+
+   and each `defer b` becomes `__xs_defers.push(fn() { b })`, a closure
+   over the locals as they are when it runs, like the other backends.
+   Generators and tag bodies keep the static list compile_stmt builds:
+   their yields have to stay in the function itself. */
+static void wd_find(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (wv_is_fn(n)) return;
+    if (VAL_TAG(n) == NODE_DEFER) { *(int *)ud = 1; return; }
+    wv_children(n, wd_find, ud);
+}
+
+static void wd_replace(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (wv_is_fn(n)) return;
+    if (VAL_TAG(n) == NODE_DEFER) {
+        Node *body = n->defer_.body ? n->defer_.body : mk_null_lit();
+        wv_children(body, wd_replace, ud);
+        Node *lam = mk_lambda(0, NULL, body);
+        Node *push = mk_method_call(mk_ident("__xs_defers"), "push", &lam, 1);
+        n->defer_.body = NULL;
+        node_free(n);
+        *slot = mk_expr_stmt(push);
+        return;
+    }
+    wv_children(n, wd_replace, ud);
+}
+
+static void wd_lower_fn(Node *fn) {
+    if (VAL_TAG(fn) == NODE_TAG_DECL) return;
+    if (VAL_TAG(fn) == NODE_LAMBDA && fn->lambda.is_generator) return;
+    if (VAL_TAG(fn) == NODE_FN_DECL && fn->fn_decl.is_generator) return;
+    Node **bslot = wv_fn_body(fn);
+    if (!bslot || !*bslot) return;
+    int found = 0;
+    wd_find(bslot, &found);
+    if (!found) return;
+    wd_replace(bslot, NULL);
+
+    NodeList stmts = nodelist_new();
+    Node *arr = node_new(NODE_LIT_ARRAY, span_zero());
+    arr->lit_array.elems = nodelist_new();
+    nodelist_push(&stmts, mk_let("__xs_defers", arr, 0));
+    Node *inner = mk_lambda(0, NULL, *bslot);
+    Node *call = node_new(NODE_CALL, span_zero());
+    call->call.callee = inner;
+    call->call.args = nodelist_new();
+    call->call.kwargs = nodepairlist_new();
+    nodelist_push(&stmts, mk_let("__xs_dres", call, 0));
+
+    Node *len = mk_method_call(mk_ident("__xs_defers"), "len", NULL, 0);
+    Node *cond = node_new(NODE_BINOP, span_zero());
+    strcpy(cond->binop.op, ">");
+    cond->binop.left = len;
+    cond->binop.right = mk_int_lit(0);
+    NodeList ws = nodelist_new();
+    nodelist_push(&ws, mk_let("__xs_df",
+        mk_method_call(mk_ident("__xs_defers"), "pop", NULL, 0), 0));
+    nodelist_push(&ws, mk_expr_stmt(mk_call_named("__xs_df", NULL, 0)));
+    Node *wh = node_new(NODE_WHILE, span_zero());
+    wh->while_loop.cond = cond;
+    wh->while_loop.body = mk_block(ws, NULL);
+    wh->while_loop.label = NULL;
+    nodelist_push(&stmts, wh);
+
+    *bslot = mk_block(stmts, mk_ident("__xs_dres"));
+}
+
+static void wd_walk(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (wv_is_fn(n)) wd_lower_fn(n);
+    wv_children(n, wd_walk, ud);
+}
+
+static void wasm_lower_defers(Node *program) {
+    wv_children(program, wd_walk, NULL);
+}
+
+/* growable name set for the passes below (NameSet stops at 32) */
+typedef struct { char **names; int n, cap; } WSet;
+
+static void ws_init(WSet *s) { s->names = NULL; s->n = s->cap = 0; }
+static int ws_has(WSet *s, const char *name) {
+    for (int i = 0; i < s->n; i++) if (strcmp(s->names[i], name) == 0) return 1;
+    return 0;
+}
+static void ws_add(WSet *s, const char *name) {
+    if (!name || ws_has(s, name)) return;
+    if (s->n == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 16;
+        s->names = xs_realloc(s->names, (size_t)s->cap * sizeof(char *));
+    }
+    s->names[s->n++] = xs_strdup(name);
+}
+static void ws_free(WSet *s) {
+    for (int i = 0; i < s->n; i++) free(s->names[i]);
+    free(s->names);
+    ws_init(s);
+}
+
+/* names a fn body binds itself, not counting nested fns */
+static void wb_pat(Node *p, WSet *out);
+static void wb_pat_cb(Node **slot, void *ud) { wb_pat(*slot, ud); }
+static void wb_pat(Node *p, WSet *out) {
+    if (!p) return;
+    if (VAL_TAG(p) == NODE_PAT_IDENT && p->pat_ident.name) ws_add(out, p->pat_ident.name);
+    if (VAL_TAG(p) == NODE_PAT_CAPTURE && p->pat_capture.name) ws_add(out, p->pat_capture.name);
+    if (VAL_TAG(p) == NODE_PAT_SLICE && p->pat_slice.rest) ws_add(out, p->pat_slice.rest);
+    wv_children(p, wb_pat_cb, out);
+}
+
+static void wb_direct(Node **slot, void *ud) {
+    WSet *out = ud;
+    Node *n = *slot;
+    if (wv_is_fn(n)) return;
+    switch (VAL_TAG(n)) {
+    case NODE_LET: case NODE_VAR:
+        if (n->let.name) ws_add(out, n->let.name);
+        wb_pat(n->let.pattern, out);
+        break;
+    case NODE_CONST: if (n->const_.name) ws_add(out, n->const_.name); break;
+    case NODE_FOR: wb_pat(n->for_loop.pattern, out); break;
+    case NODE_MATCH:
+        for (int i = 0; i < n->match.arms.len; i++) wb_pat(n->match.arms.items[i].pattern, out);
+        break;
+    case NODE_TRY:
+        for (int i = 0; i < n->try_.catch_arms.len; i++)
+            wb_pat(n->try_.catch_arms.items[i].pattern, out);
+        break;
+    case NODE_WITH: if (n->with_.name) ws_add(out, n->with_.name); break;
+    case NODE_LIST_COMP: wv_list(&n->list_comp.clause_pats, wb_pat_cb, out); break;
+    case NODE_MAP_COMP: wv_list(&n->map_comp.clause_pats, wb_pat_cb, out); break;
+    default: break;
+    }
+    wv_children(n, wb_direct, ud);
+}
+
+static void wasm_scrub_direct_binds(Node *body, char **out, int *n) {
+    if (!body) return;
+    WSet own;
+    ws_init(&own);
+    wb_direct(&body, &own);
+    for (int i = 0; i < *n; ) {
+        if (ws_has(&own, out[i])) {
+            free(out[i]);
+            for (int j = i; j < *n - 1; j++) out[j] = out[j + 1];
+            (*n)--;
+        } else i++;
+    }
+    ws_free(&own);
+}
+
+/* ---- closures that share their variables ----
+   A closure gets its captures copied into its env when it is made, so
+   by itself a later write on either side never reaches the other. A
+   local that a closure captures and that anything assigns lives in a
+   one-element array instead: the declaration makes the array, reads
+   and writes go through [0], and the array is what gets copied. Each
+   run of the declaration makes a new one, so closures made in a loop
+   still get one per iteration. */
+typedef struct {
+    WSet decl;      /* plain let / var / param names of this fn */
+    WSet bad;       /* bound some other way here (patterns, loops) */
+    WSet assigned;  /* assigned anywhere, nested fns included */
+    WSet captured;  /* used inside a nested fn */
+} BoxScan;
+
+static void bx_add_pattern_names(Node *p, WSet *out);
+static void bx_pat_cb(Node **slot, void *ud) { bx_add_pattern_names(*slot, ud); }
+static void bx_add_pattern_names(Node *p, WSet *out) {
+    if (!p) return;
+    if (VAL_TAG(p) == NODE_PAT_IDENT && p->pat_ident.name) ws_add(out, p->pat_ident.name);
+    if (VAL_TAG(p) == NODE_PAT_CAPTURE && p->pat_capture.name) ws_add(out, p->pat_capture.name);
+    if (VAL_TAG(p) == NODE_PAT_SLICE && p->pat_slice.rest) ws_add(out, p->pat_slice.rest);
+    wv_children(p, bx_pat_cb, out);
+}
+
+/* every name used or assigned in a nested fn */
+static void bx_nested(Node **slot, void *ud) {
+    BoxScan *bs = ud;
+    Node *n = *slot;
+    if (VAL_TAG(n) == NODE_IDENT && n->ident.name) ws_add(&bs->captured, n->ident.name);
+    if (VAL_TAG(n) == NODE_ASSIGN && n->assign.target &&
+        VAL_TAG(n->assign.target) == NODE_IDENT && n->assign.target->ident.name)
+        ws_add(&bs->assigned, n->assign.target->ident.name);
+    wv_children(n, bx_nested, ud);
+}
+
+static void bx_scan(Node **slot, void *ud) {
+    BoxScan *bs = ud;
+    Node *n = *slot;
+    if (wv_is_fn(n)) { wv_children(n, bx_nested, ud); return; }
+    switch (VAL_TAG(n)) {
+    case NODE_ASSIGN:
+        if (n->assign.target && VAL_TAG(n->assign.target) == NODE_IDENT &&
+            n->assign.target->ident.name)
+            ws_add(&bs->assigned, n->assign.target->ident.name);
+        break;
+    case NODE_LET: case NODE_VAR:
+        if (n->let.name && (!n->let.pattern || VAL_TAG(n->let.pattern) == NODE_PAT_IDENT))
+            ws_add(&bs->decl, n->let.name);
+        else
+            bx_add_pattern_names(n->let.pattern, &bs->bad);
+        break;
+    case NODE_FOR: bx_add_pattern_names(n->for_loop.pattern, &bs->bad); break;
+    case NODE_MATCH:
+        for (int i = 0; i < n->match.arms.len; i++)
+            bx_add_pattern_names(n->match.arms.items[i].pattern, &bs->bad);
+        break;
+    case NODE_TRY:
+        for (int i = 0; i < n->try_.catch_arms.len; i++)
+            bx_add_pattern_names(n->try_.catch_arms.items[i].pattern, &bs->bad);
+        break;
+    case NODE_WITH: if (n->with_.name) ws_add(&bs->bad, n->with_.name); break;
+    case NODE_LIST_COMP:
+        wv_list(&n->list_comp.clause_pats, bx_pat_cb, &bs->bad);
+        break;
+    case NODE_MAP_COMP:
+        wv_list(&n->map_comp.clause_pats, bx_pat_cb, &bs->bad);
+        break;
+    default: break;
+    }
+    wv_children(n, bx_scan, ud);
+}
+
+/* every name a nested fn binds itself: those uses aren't ours */
+static void bx_binds(Node **slot, void *ud) {
+    WSet *out = ud;
+    Node *n = *slot;
+    if (wv_is_fn(n)) {
+        ParamList *pl = wv_fn_params(n);
+        for (int i = 0; pl && i < pl->len; i++) {
+            if (pl->items[i].name) ws_add(out, pl->items[i].name);
+            bx_add_pattern_names(pl->items[i].pattern, out);
+        }
+        if (VAL_TAG(n) == NODE_FN_DECL && n->fn_decl.name) ws_add(out, n->fn_decl.name);
+    }
+    if ((VAL_TAG(n) == NODE_LET || VAL_TAG(n) == NODE_VAR) && n->let.name)
+        ws_add(out, n->let.name);
+    if (VAL_TAG(n) == NODE_CONST && n->const_.name) ws_add(out, n->const_.name);
+    if (VAL_TAG(n) == NODE_LET || VAL_TAG(n) == NODE_VAR) bx_add_pattern_names(n->let.pattern, out);
+    if (VAL_TAG(n) == NODE_FOR) bx_add_pattern_names(n->for_loop.pattern, out);
+    if (VAL_TAG(n) == NODE_MATCH)
+        for (int i = 0; i < n->match.arms.len; i++)
+            bx_add_pattern_names(n->match.arms.items[i].pattern, out);
+    if (VAL_TAG(n) == NODE_TRY)
+        for (int i = 0; i < n->try_.catch_arms.len; i++)
+            bx_add_pattern_names(n->try_.catch_arms.items[i].pattern, out);
+    if (VAL_TAG(n) == NODE_WITH && n->with_.name) ws_add(out, n->with_.name);
+    wv_children(n, bx_binds, ud);
+}
+
+static Node *bx_cell(Node *ident) {
+    Node *idx = node_new(NODE_INDEX, span_zero());
+    idx->index.obj = ident;
+    idx->index.index = mk_int_lit(0);
+    return idx;
+}
+
+static void bx_rewrite(Node **slot, void *ud) {
+    WSet *boxed = ud;
+    Node *n = *slot;
+    if (wv_is_fn(n)) {
+        WSet own;
+        ws_init(&own);
+        bx_binds(slot, &own);
+        WSet rest;
+        ws_init(&rest);
+        for (int i = 0; i < boxed->n; i++)
+            if (!ws_has(&own, boxed->names[i])) ws_add(&rest, boxed->names[i]);
+        if (rest.n > 0) wv_children(n, bx_rewrite, &rest);
+        ws_free(&own);
+        ws_free(&rest);
+        return;
+    }
+    switch (VAL_TAG(n)) {
+    case NODE_IDENT:
+        if (n->ident.name && ws_has(boxed, n->ident.name)) *slot = bx_cell(n);
+        return;
+    case NODE_ASSIGN:
+        if (n->assign.target && VAL_TAG(n->assign.target) == NODE_IDENT &&
+            ws_has(boxed, n->assign.target->ident.name)) {
+            n->assign.target = bx_cell(n->assign.target);
+            if (n->assign.value) bx_rewrite(&n->assign.value, ud);
+            return;
+        }
+        break;
+    case NODE_LET: case NODE_VAR:
+        if (n->let.name && ws_has(boxed, n->let.name) &&
+            (!n->let.pattern || VAL_TAG(n->let.pattern) == NODE_PAT_IDENT)) {
+            if (n->let.value) bx_rewrite(&n->let.value, ud);
+            Node *arr = node_new(NODE_LIT_ARRAY, span_zero());
+            arr->lit_array.elems = nodelist_new();
+            nodelist_push(&arr->lit_array.elems, n->let.value ? n->let.value : mk_null_lit());
+            n->let.value = arr;
+            return;
+        }
+        break;
+    default: break;
+    }
+    wv_children(n, bx_rewrite, ud);
+}
+
+static void bx_box_fn(Node *fn) {
+    Node **bslot = wv_fn_body(fn);
+    ParamList *pl = wv_fn_params(fn);
+    if (!bslot || !*bslot) return;
+    BoxScan bs;
+    ws_init(&bs.decl); ws_init(&bs.bad);
+    ws_init(&bs.assigned); ws_init(&bs.captured);
+    for (int i = 0; pl && i < pl->len; i++) {
+        if (pl->items[i].name &&
+            (!pl->items[i].pattern || VAL_TAG(pl->items[i].pattern) == NODE_PAT_IDENT))
+            ws_add(&bs.decl, pl->items[i].name);
+        else
+            bx_add_pattern_names(pl->items[i].pattern, &bs.bad);
+    }
+    bx_scan(bslot, &bs);
+
+    WSet boxed;
+    ws_init(&boxed);
+    for (int i = 0; i < bs.decl.n; i++) {
+        const char *nm = bs.decl.names[i];
+        if (ws_has(&bs.captured, nm) && ws_has(&bs.assigned, nm) &&
+            !ws_has(&bs.bad, nm))
+            ws_add(&boxed, nm);
+    }
+    if (boxed.n > 0) {
+        bx_rewrite(bslot, &boxed);
+        /* a boxed param arrives as a plain value: rename it and box it
+           under its own name on entry */
+        NodeList pre = nodelist_new();
+        for (int i = 0; pl && i < pl->len; i++) {
+            const char *pn = pl->items[i].name;
+            if (!pn || !ws_has(&boxed, pn)) continue;
+            char raw[256];
+            snprintf(raw, sizeof raw, "__xs_raw_%s", pn);
+            Node *arr = node_new(NODE_LIT_ARRAY, span_zero());
+            arr->lit_array.elems = nodelist_new();
+            nodelist_push(&arr->lit_array.elems, mk_ident(raw));
+            nodelist_push(&pre, mk_let(pn, arr, 1));
+            free(pl->items[i].name);
+            pl->items[i].name = xs_strdup(raw);
+            if (pl->items[i].pattern && VAL_TAG(pl->items[i].pattern) == NODE_PAT_IDENT) {
+                free(pl->items[i].pattern->pat_ident.name);
+                pl->items[i].pattern->pat_ident.name = xs_strdup(raw);
+            }
+        }
+        if (pre.len > 0) {
+            Node *body = *bslot;
+            if (VAL_TAG(body) == NODE_BLOCK) {
+                for (int i = 0; i < body->block.stmts.len; i++)
+                    nodelist_push(&pre, body->block.stmts.items[i]);
+                free(body->block.stmts.items);
+                body->block.stmts = pre;
+            } else {
+                *bslot = mk_block(pre, body);
+            }
+        } else {
+            nodelist_free(&pre);
+        }
+    }
+    ws_free(&boxed);
+    ws_free(&bs.decl); ws_free(&bs.bad);
+    ws_free(&bs.assigned); ws_free(&bs.captured);
+}
+
+static void bx_walk(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (wv_is_fn(n)) bx_box_fn(n);
+    wv_children(n, bx_walk, ud);
+}
+
+static void wasm_box_shared_captures(Node *program) {
+    wv_children(program, bx_walk, NULL);
+}
+
 int transpile_wasm(Node *program, const char *filename, const char *out_path) {
     if (!program || !out_path) return 1;
 
@@ -19968,6 +20518,11 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
        NODE_YIELD: a one-arg indirect dispatch via RT_CALL1. The body
        is free to ignore the param. */
     wasm_normalize_tag_block_lambdas(program);
+
+    /* `defer` bodies become closures run on the way out, and locals a
+       closure shares with its function get a cell (see each pass). */
+    wasm_lower_defers(program);
+    wasm_box_shared_captures(program);
 
     const char *unsupported = find_unsupported_for_wasm(program);
     if (unsupported) {
