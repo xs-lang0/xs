@@ -25,6 +25,7 @@
 #include "vm/bytecode.h"
 #include "core/xs.h"
 #include "core/value.h"
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,15 +47,14 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
 }
 #else
 
-/* --- VM layout offsets (must stay in sync with vm.h / bytecode.h).
- * The tier-1 JIT asserts these via a regression test; we reuse the
- * same numbers rather than duplicating the probe. */
-#define VM_OFF_SP            16
-#define VM_OFF_FRAMES        24
-#define VM_OFF_FRAME_COUNT   36
-#define FRAME_OFF_IP          8
-#define FRAME_OFF_BASE       16
-#define FRAME_SIZE         2120
+/* --- VM layout offsets, taken from the structs so a change to
+ * CallFrame (say, DeferEntry growing) can't leave a stale size here. */
+#define VM_OFF_SP            ((int)offsetof(VM, sp))
+#define VM_OFF_FRAMES        ((int)offsetof(VM, frames))
+#define VM_OFF_FRAME_COUNT   ((int)offsetof(VM, frame_count))
+#define FRAME_OFF_IP         ((int)offsetof(CallFrame, ip))
+#define FRAME_OFF_BASE       ((int)offsetof(CallFrame, base))
+#define FRAME_SIZE           ((int)sizeof(CallFrame))
 #define VAL_OFF_REFCOUNT      4
 
 /* --- tiny emitter --- */

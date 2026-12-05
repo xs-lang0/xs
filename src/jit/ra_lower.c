@@ -338,6 +338,10 @@ IRFunc *ralow_lower(XSProto *proto) {
         Opcode op = INSTR_OPCODE(proto->chunk.code[i]);
         if (!op_supported(op))
             return bail(NULL, RALOW_BAIL_UNSUPPORTED_OP, (int)op);
+        /* a defer that pops its closure, and the stub that calls it,
+           don't fit the linear stack model */
+        if (op == OP_DEFER_PUSH && INSTR_A(proto->chunk.code[i]))
+            return bail(NULL, RALOW_BAIL_UNSUPPORTED_OP, (int)op);
         if (op == OP_CALL) {
             int argc = INSTR_C(proto->chunk.code[i]);
             if (argc > IR_MAX_CALL_ARGS)

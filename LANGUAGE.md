@@ -1231,7 +1231,7 @@ fn run(f: forall<T> fn(T) -> T, x) {
 
 ### Closures
 
-Closures capture variables by reference through an environment chain. Mutations inside a closure are visible to the outer scope.
+Closures capture variables by reference through an environment chain: a write on either side, inside the closure or in the function that made it, is visible to the other. A closure made inside a loop captures that iteration's variables.
 
 ```xs
 fn make_counter() {
@@ -2027,7 +2027,7 @@ panic("fatal: out of memory")
 
 ### Defer
 
-`defer` schedules a block to run when the enclosing function returns. Multiple defers execute in LIFO (last-in, first-out) order.
+`defer` schedules a block to run when the enclosing function returns, whether it returns normally, early, or because an exception was thrown. Multiple defers execute in LIFO (last-in, first-out) order.
 
 ```xs
 fn example() {
@@ -2043,7 +2043,20 @@ example()
 -- third
 ```
 
-Defers run even if an exception is thrown.
+A deferred block works like a closure: it sees the function's variables as they are when it runs, and a `defer` inside a loop keeps that iteration's values.
+
+```xs
+fn example() {
+    var status = "starting"
+    defer println("finished: {status}")
+    for i in 0..2 { defer println("undo step {i}") }
+    status = "done"
+}
+example()
+-- undo step 1
+-- undo step 0
+-- finished: done
+```
 
 ### When to Use What
 

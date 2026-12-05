@@ -2827,8 +2827,15 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
     }
 
     case NODE_DEFER: {
-        int defer_start = emit_jump(c, OP_DEFER_PUSH);
-        compile_node(c, n->defer_.body, 0);
+        /* The body is a closure made here, so it captures locals the
+           way any closure does (a defer in a loop sees its own
+           iteration). The frame keeps it; the stub below calls it. */
+        ParamList none = paramlist_new();
+        int idx = compile_fn(c, NULL, &none, n->defer_.body);
+        emit_make_closure(c, idx);
+        int defer_start = emit_jump_a(c, OP_DEFER_PUSH, 1);
+        emit(c, MAKE_B(OP_CALL, 0, 0, 0));
+        emit(c, MAKE_A(OP_POP, 0, 0));
         emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
         emit(c, MAKE_A(OP_RETURN, 0, 0));
         patch_jump(c, defer_start);

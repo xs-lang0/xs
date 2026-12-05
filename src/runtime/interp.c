@@ -452,7 +452,9 @@ void interp_free(Interp *i) {
     CF_CLEAR(i);
     env_decref(i->env);
     env_decref(i->globals);
+    for (int di = 0; di < i->defers.len; di++) env_decref(i->defers.envs[di]);
     free(i->defers.items);
+    free(i->defers.envs);
     while (i->effect_stack) {
         EffectFrame *frame = i->effect_stack;
         i->effect_stack = frame->prev;
@@ -1351,16 +1353,21 @@ tail_call_entry: ;
                 Value *body_val = interp_eval(i, fn->body);
                 if (i->cf.signal == CF_TAIL_CALL) {
                     value_decref(body_val);
-                    for (int di = i->defers.len - 1; di >= defer_base; di--) {
+                    while (i->defers.len > defer_base) {
+                        int di = --i->defers.len;
                         Node *db = i->defers.items[di];
+                        Env *denv = i->defers.envs[di];
                         int saved_sig = i->cf.signal;
                         i->cf.signal = 0; i->cf.value = NULL; i->cf.label = NULL;
+                        Env *cur_env = i->env;
+                        i->env = denv;
                         interp_exec(i, db);
+                        i->env = cur_env;
+                        env_decref(denv);
                         if (!i->cf.signal) {
                             i->cf.signal = saved_sig;
                         }
                     }
-                    i->defers.len = defer_base;
 
                     Value *tc_callee = i->tc_callee; i->tc_callee = NULL;
                     tc_args = i->tc_args;   i->tc_args = NULL;
@@ -1396,13 +1403,19 @@ tail_call_entry: ;
         }
         if (!result) result = value_incref(XS_NULL_VAL);
 
-        for (int di = i->defers.len - 1; di >= defer_base; di--) {
+        while (i->defers.len > defer_base) {
+            int di = --i->defers.len;
             Node *db = i->defers.items[di];
+            Env *denv = i->defers.envs[di];
             int saved_sig = i->cf.signal;
             Value *saved_val = i->cf.value;
             char *saved_lbl = i->cf.label;
             i->cf.signal = 0; i->cf.value = NULL; i->cf.label = NULL;
+            Env *cur_env = i->env;
+            i->env = denv;
             interp_exec(i, db);
+            i->env = cur_env;
+            env_decref(denv);
             if (!i->cf.signal) {
                 i->cf.signal = saved_sig;
                 i->cf.value  = saved_val;
@@ -1412,7 +1425,6 @@ tail_call_entry: ;
                 free(saved_lbl);
             }
         }
-        i->defers.len = defer_base;
 
         if (fn->ret_type_name && !value_matches_type(result, fn->ret_type_name)) {
             xs_runtime_error(i->current_span, "type mismatch", NULL,
@@ -10664,7 +10676,9 @@ void interp_exec(Interp *i, Node *stmt) {
         if (i->defers.len >= i->defers.cap) {
             i->defers.cap = i->defers.cap ? i->defers.cap * 2 : 8;
             i->defers.items = xs_realloc(i->defers.items, i->defers.cap * sizeof(Node*));
+            i->defers.envs = xs_realloc(i->defers.envs, i->defers.cap * sizeof(Env*));
         }
+        i->defers.envs[i->defers.len] = env_incref(i->env);
         i->defers.items[i->defers.len++] = stmt->defer_.body;
         break;
     }

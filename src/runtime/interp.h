@@ -56,7 +56,8 @@ struct Interp {
     int      depth;
     const char *filename;
 
-    struct { Node **items; int len, cap; } defers;
+    /* each defer runs in the scope it was registered in */
+    struct { Node **items; Env **envs; int len, cap; } defers;
     Value  *yield_collect;
     int     yield_limit;     /* max yields before stopping, 0 = unlimited */
     /* Lazy-generator handoff. When lazy_yield_chan is set, every

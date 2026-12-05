@@ -29,6 +29,18 @@
 #define CL       (FRAME->closure_val->cl)
 #define PROTO    (CL->proto)
 
+/* Pop the frame's newest defer and point it at its code. A defer whose
+   body was compiled as a closure gets that closure pushed for the stub
+   (CALL 0; POP; PUSH_NULL; RETURN) to call. */
+static void vm_enter_defer(VM *vm, CallFrame *cf) {
+    DeferEntry *e = &cf->defer_stack[--cf->defer_depth];
+    cf->ip = e->defer_ip;
+    if (e->fn) {
+        PUSH(e->fn);
+        e->fn = NULL;
+    }
+}
+
 /* Globals the executing frame resolves names against. A closure brought
    in from a `use`d file carries that file's global table, so its body
    sees the file it was written in; the main program (and any frame whose
@@ -3284,8 +3296,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 Value *dret = POP();
                 value_decref(dret);
                 if (frame->defer_depth > 0) {
-                    frame->defer_depth--;
-                    frame->ip = frame->defer_stack[frame->defer_depth].defer_ip;
+                    vm_enter_defer(vm, frame);
                 } else if (vm->pending_throw_exc &&
                            vm->pending_throw_frame == vm->frame_count - 1) {
                     /* This frame was mid-throw; all defers have run.
@@ -3316,8 +3327,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             vm->pending_throw_frame = vm->frame_count - 1;
                             vm->pending_throw_exc = exc;
                             cf->defer_return_ip = cf->ip;
-                            cf->defer_depth--;
-                            cf->ip = cf->defer_stack[cf->defer_depth].defer_ip;
+                            vm_enter_defer(vm, cf);
                             frame = cf; VM_REFRESH_PROTO_LOCALS();
                             handled = 1;
                             break;
@@ -3369,8 +3379,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             if (frame->defer_depth > 0) {
                 PUSH(result);
                 frame->defer_return_ip = frame->ip - 1;
-                frame->defer_depth--;
-                frame->ip = frame->defer_stack[frame->defer_depth].defer_ip;
+                vm_enter_defer(vm, frame);
                 break;
             }
             int returning_frame_owned_init_inst = frame->owns_init_inst;
@@ -6327,8 +6336,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if (vm->pending_throw_exc) value_decref(vm->pending_throw_exc);
                     vm->pending_throw_exc = exc;
                     cf->defer_return_ip = cf->ip;
-                    cf->defer_depth--;
-                    cf->ip = cf->defer_stack[cf->defer_depth].defer_ip;
+                    vm_enter_defer(vm, cf);
                     frame = cf; VM_REFRESH_PROTO_LOCALS();
                     handled = 1;
                     break;
@@ -7206,9 +7214,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
 
         case OP_DEFER_PUSH: {
+            /* A=1: the defer body is a closure on the stack */
+            Value *dfn = INSTR_A(instr) ? POP() : NULL;
             if (frame->defer_depth < VM_DEFER_MAX) {
-                frame->defer_stack[frame->defer_depth++].defer_ip =
-                    frame->ip; /* ip already advanced past DEFER_PUSH */
+                DeferEntry *e = &frame->defer_stack[frame->defer_depth++];
+                e->defer_ip = frame->ip; /* ip already advanced past DEFER_PUSH */
+                e->fn = dfn;
+            } else if (dfn) {
+                value_decref(dfn);
             }
             frame->ip += INSTR_sBx(instr);
             break;
@@ -7216,8 +7229,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         case OP_DEFER_RUN: {
             if (frame->defer_depth > 0) {
                 frame->defer_return_ip = frame->ip;
-                frame->defer_depth--;
-                frame->ip = frame->defer_stack[frame->defer_depth].defer_ip;
+                vm_enter_defer(vm, frame);
             }
             break;
         }

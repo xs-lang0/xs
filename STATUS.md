@@ -122,8 +122,10 @@ captured by an inner closure (shadow-model guard). Control-flow ops
 `OP_EFFECT_*` family, the `OP_DEFER_*` family) and the actor /
 module / kwarg / import set lower through the `vm_step_jit` deopt
 trampoline rather than full native code, so calling code stays in
-tier-2 across `actor.method()`, `import math`, generators, etc. No
-template-JIT middle tier.
+tier-2 across `actor.method()`, `import math`, generators, etc. A
+function that uses `defer` itself runs on the VM: each defer pushes
+a closure, which the linear stack model doesn't follow. Its callers
+still compile. No template-JIT middle tier.
 
 | Feature | Status |
 |---------|--------|

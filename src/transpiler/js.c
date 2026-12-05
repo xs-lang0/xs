@@ -23,6 +23,46 @@ static int node_has_perform(Node *n);
 static int node_has_await(Node *n);
 static void emit_pattern_bindings(SB *s, Node *pat, const char *subject, int depth);
 
+/* `defer` pushes a closure onto the function's __xs_defers, and the
+   function body runs them newest first in a finally. A body is emitted
+   into a scratch buffer between defer_scope_begin / _end; only if a
+   defer landed directly in it (not in a nested fn) does it get the
+   wrapper. g_js_fn_defers is -1 outside any function, where a defer
+   runs right away. */
+static int g_js_fn_defers = -1;
+
+typedef struct { SB *out; SB buf; int saved; } DeferScope;
+
+static SB *defer_scope_begin(DeferScope *d, SB *s) {
+    d->out = s;
+    sb_init(&d->buf);
+    d->saved = g_js_fn_defers;
+    g_js_fn_defers = 0;
+    return &d->buf;
+}
+
+static SB *defer_scope_end(DeferScope *d, int depth) {
+    SB *s = d->out;
+    if (g_js_fn_defers) {
+        sb_indent(s, depth);
+        sb_add(s, "const __xs_defers = [];\n");
+        sb_indent(s, depth);
+        sb_add(s, "try {\n");
+    }
+    if (d->buf.data) sb_add(s, d->buf.data);
+    if (g_js_fn_defers) {
+        sb_indent(s, depth);
+        sb_add(s, "} finally {\n");
+        sb_indent(s, depth + 1);
+        sb_add(s, "for (let __i = __xs_defers.length - 1; __i >= 0; __i--) __xs_defers[__i]();\n");
+        sb_indent(s, depth);
+        sb_add(s, "}\n");
+    }
+    free(d->buf.data);
+    g_js_fn_defers = d->saved;
+    return s;
+}
+
 /* Names that have been `del`'d in the current emit scope. Mirrors the
  * C transpiler's tracking; reset per transpile_js call and saved /
  * restored across function bodies so a fn-local `del y` doesn't bleed
@@ -1392,6 +1432,8 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, "function*");
             emit_params(s, &n->lambda.params);
             sb_add(s, " {\n");
+            DeferScope ds;
+            s = defer_scope_begin(&ds, s);
             if (n->lambda.body && VAL_TAG(n->lambda.body) == NODE_BLOCK) {
                 emit_block_body(s, n->lambda.body, depth + 1);
                 if (n->lambda.body->block.expr) {
@@ -1406,6 +1448,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 emit_expr(s, n->lambda.body, depth + 1);
                 sb_add(s, ";\n");
             }
+            s = defer_scope_end(&ds, depth + 1);
             sb_indent(s, depth);
             sb_addc(s, '}');
         } else {
@@ -1413,6 +1456,8 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, " => ");
             if (n->lambda.body && VAL_TAG(n->lambda.body) == NODE_BLOCK) {
                 sb_add(s, "{\n");
+                DeferScope ds;
+                s = defer_scope_begin(&ds, s);
                 emit_block_body(s, n->lambda.body, depth + 1);
                 if (n->lambda.body->block.expr) {
                     sb_indent(s, depth + 1);
@@ -1420,6 +1465,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
                     emit_expr(s, n->lambda.body->block.expr, depth + 1);
                     sb_add(s, ";\n");
                 }
+                s = defer_scope_end(&ds, depth + 1);
                 sb_indent(s, depth);
                 sb_addc(s, '}');
             } else {
@@ -1779,6 +1825,8 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, " {\n");
             int saved_in_method = in_class_method;
             in_class_method = 1;
+            DeferScope ds;
+            s = defer_scope_begin(&ds, s);
             if (m->fn_decl.body && VAL_TAG(m->fn_decl.body) == NODE_BLOCK) {
                 emit_block_body(s, m->fn_decl.body, depth + 3);
                 /* trailing block expr -> return value (matches XS semantics
@@ -1793,6 +1841,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             } else if (m->fn_decl.body) {
                 emit_block_body(s, m->fn_decl.body, depth + 3);
             }
+            s = defer_scope_end(&ds, depth + 3);
             in_class_method = saved_in_method;
             sb_indent(s, depth + 2);
             sb_add(s, "}\n");
@@ -2452,20 +2501,6 @@ static void emit_block_body(SB *s, Node *block, int depth) {
     }
 }
 
-/* collect defer bodies from a block */
-static void emit_deferred(SB *s, Node *block, int depth) {
-    if (!block || VAL_TAG(block) != NODE_BLOCK) return;
-    /* Emit deferred bodies in reverse order (LIFO) */
-    for (int i = block->block.stmts.len - 1; i >= 0; i--) {
-        Node *st = block->block.stmts.items[i];
-        if (st && VAL_TAG(st) == NODE_DEFER && st->defer_.body) {
-            sb_indent(s, depth);
-            emit_expr(s, st->defer_.body, depth);
-            sb_add(s, ";\n");
-        }
-    }
-}
-
 /* control-flow nodes that have a stmt-form emitter; emitting them
    through emit_expr wraps them in an IIFE, which silently breaks
    `yield` inside generators. At tail position we can just emit them
@@ -2482,15 +2517,6 @@ static int is_stmt_only_expr(Node *n) {
     default:
         return 0;
     }
-}
-
-static int block_has_defers(Node *block) {
-    if (!block || VAL_TAG(block) != NODE_BLOCK) return 0;
-    for (int i = 0; i < block->block.stmts.len; i++) {
-        if (block->block.stmts.items[i] && VAL_TAG(block->block.stmts.items[i]) == NODE_DEFER)
-            return 1;
-    }
-    return 0;
 }
 
 /* does this subtree contain a NODE_PERFORM (outside of a nested fn)?
@@ -2781,53 +2807,27 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             body_depth = depth + 2;
         }
         if (n->fn_decl.body) {
-            int has_defer = block_has_defers(n->fn_decl.body);
-            if (has_defer) {
-                sb_indent(s, body_depth);
-                sb_add(s, "try {\n");
-                if (VAL_TAG(n->fn_decl.body) == NODE_BLOCK) {
-                    /* emit non-defer statements */
-                    for (int i = 0; i < n->fn_decl.body->block.stmts.len; i++) {
-                        Node *st = n->fn_decl.body->block.stmts.items[i];
-                        if (st && VAL_TAG(st) != NODE_DEFER)
-                            emit_stmt(s, st, body_depth + 1);
-                    }
-                    if (n->fn_decl.body->block.expr) {
-                        if (is_stmt_only_expr(n->fn_decl.body->block.expr)) {
-                            emit_stmt(s, n->fn_decl.body->block.expr, body_depth + 1);
-                        } else {
-                            sb_indent(s, body_depth + 1);
-                            sb_add(s, "return ");
-                            emit_expr(s, n->fn_decl.body->block.expr, body_depth + 1);
-                            sb_add(s, ";\n");
-                        }
+            DeferScope ds;
+            s = defer_scope_begin(&ds, s);
+            if (VAL_TAG(n->fn_decl.body) == NODE_BLOCK) {
+                emit_block_body(s, n->fn_decl.body, body_depth);
+                if (n->fn_decl.body->block.expr) {
+                    if (is_stmt_only_expr(n->fn_decl.body->block.expr)) {
+                        emit_stmt(s, n->fn_decl.body->block.expr, body_depth);
+                    } else {
+                        sb_indent(s, body_depth);
+                        sb_add(s, "return ");
+                        emit_expr(s, n->fn_decl.body->block.expr, body_depth);
+                        sb_add(s, ";\n");
                     }
                 }
-                sb_indent(s, body_depth);
-                sb_add(s, "} finally {\n");
-                emit_deferred(s, n->fn_decl.body, body_depth + 1);
-                sb_indent(s, body_depth);
-                sb_add(s, "}\n");
             } else {
-                if (VAL_TAG(n->fn_decl.body) == NODE_BLOCK) {
-                    emit_block_body(s, n->fn_decl.body, body_depth);
-                    if (n->fn_decl.body->block.expr) {
-                        if (is_stmt_only_expr(n->fn_decl.body->block.expr)) {
-                            emit_stmt(s, n->fn_decl.body->block.expr, body_depth);
-                        } else {
-                            sb_indent(s, body_depth);
-                            sb_add(s, "return ");
-                            emit_expr(s, n->fn_decl.body->block.expr, body_depth);
-                            sb_add(s, ";\n");
-                        }
-                    }
-                } else {
-                    sb_indent(s, body_depth);
-                    sb_add(s, "return ");
-                    emit_expr(s, n->fn_decl.body, body_depth);
-                    sb_add(s, ";\n");
-                }
+                sb_indent(s, body_depth);
+                sb_add(s, "return ");
+                emit_expr(s, n->fn_decl.body, body_depth);
+                sb_add(s, ";\n");
             }
+            s = defer_scope_end(&ds, body_depth);
         }
         if (wraps_tryop) {
             sb_indent(s, depth + 1);
@@ -3205,22 +3205,25 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_add(s, ";\n");
         break;
     case NODE_DEFER: {
-        /* defer in statement context: wrap remaining code in try/finally.
-           When used inside a function body the FN_DECL handler takes care of it.
-           Standalone defers outside function bodies are emitted as comments
-           with an immediate try/finally for the single deferred expression. */
+        /* Inside a function: push a closure for the body's finally to
+           run (see defer_scope_begin). Outside one there is nothing to
+           wait for, so it runs right away. */
+        Node *db = n->defer_.body;
         sb_indent(s, depth);
-        sb_add(s, "/* defer */ (() => {\n");
-        sb_indent(s, depth + 1);
-        sb_add(s, "try {} finally {\n");
-        sb_indent(s, depth + 2);
-        if (n->defer_.body) emit_expr(s, n->defer_.body, depth + 2);
-        else sb_add(s, "undefined");
-        sb_add(s, ";\n");
-        sb_indent(s, depth + 1);
-        sb_add(s, "}\n");
+        if (g_js_fn_defers >= 0) {
+            g_js_fn_defers = 1;
+            sb_add(s, "__xs_defers.push(() => {\n");
+        } else {
+            sb_add(s, "(() => {\n");
+        }
+        if (db && VAL_TAG(db) == NODE_BLOCK) {
+            emit_block_body(s, db, depth + 1);
+            if (db->block.expr) emit_stmt(s, db->block.expr, depth + 1);
+        } else if (db) {
+            emit_stmt(s, db, depth + 1);
+        }
         sb_indent(s, depth);
-        sb_add(s, "})();\n");
+        sb_add(s, g_js_fn_defers >= 0 ? "});\n" : "})();\n");
         break;
     }
     case NODE_YIELD:
@@ -3318,6 +3321,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_add(s, " {\n");
                 int save_cm = in_class_method;
                 in_class_method = 1;
+                DeferScope ds;
+                s = defer_scope_begin(&ds, s);
                 if (m->fn_decl.body && VAL_TAG(m->fn_decl.body) == NODE_BLOCK) {
                     emit_block_body(s, m->fn_decl.body, depth + 1);
                     if (m->fn_decl.body->block.expr) {
@@ -3327,6 +3332,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                         sb_add(s, ";\n");
                     }
                 }
+                s = defer_scope_end(&ds, depth + 1);
                 in_class_method = save_cm;
                 sb_indent(s, depth);
                 sb_add(s, "};\n");
@@ -3361,6 +3367,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                     sb_add(s, " {\n");
                     int save_cm = in_class_method;
                     in_class_method = 1;
+                    DeferScope ds;
+                    s = defer_scope_begin(&ds, s);
                     if (VAL_TAG(defm->fn_decl.body) == NODE_BLOCK) {
                         emit_block_body(s, defm->fn_decl.body, depth + 1);
                         if (defm->fn_decl.body->block.expr) {
@@ -3375,6 +3383,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                         emit_expr(s, defm->fn_decl.body, depth + 1);
                         sb_add(s, ";\n");
                     }
+                    s = defer_scope_end(&ds, depth + 1);
                     in_class_method = save_cm;
                     sb_indent(s, depth);
                     sb_add(s, "};\n");
@@ -3527,6 +3536,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 emit_params_ex(s, &m->fn_decl.params, 1);
                 sb_add(s, " {\n");
                 in_class_method = 1;
+                DeferScope ds;
+                s = defer_scope_begin(&ds, s);
                 if (m->fn_decl.body && VAL_TAG(m->fn_decl.body) == NODE_BLOCK) {
                     emit_block_body(s, m->fn_decl.body, depth + 2);
                     if (m->fn_decl.body->block.expr) {
@@ -3541,6 +3552,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                     emit_expr(s, m->fn_decl.body, depth + 2);
                     sb_add(s, ";\n");
                 }
+                s = defer_scope_end(&ds, depth + 2);
                 in_class_method = 0;
                 sb_indent(s, depth + 1);
                 sb_add(s, "}\n");
@@ -3818,6 +3830,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_add(s, ") {\n");
         int saved_tag = in_tag_body;
         in_tag_body = 1;
+        DeferScope ds;
+        s = defer_scope_begin(&ds, s);
         if (n->tag_decl.body) {
             if (VAL_TAG(n->tag_decl.body) == NODE_BLOCK) {
                 emit_block_body(s, n->tag_decl.body, depth + 1);
@@ -3835,6 +3849,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 emit_stmt(s, n->tag_decl.body, depth + 1);
             }
         }
+        s = defer_scope_end(&ds, depth + 1);
         in_tag_body = saved_tag;
         sb_indent(s, depth);
         sb_add(s, "}\n");

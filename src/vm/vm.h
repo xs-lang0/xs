@@ -44,6 +44,7 @@ typedef struct Upvalue {
 
 typedef struct {
     Instruction *defer_ip;
+    Value       *fn;   /* the defer body as a closure, called by the stub at defer_ip */
 } DeferEntry;
 
 /* call frame */

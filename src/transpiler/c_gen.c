@@ -617,7 +617,7 @@ static void register_bound_expr(const char *name, Node *expr) {
 /* track if we're inside an impl/actor method (self is a pointer) */
 static int in_method_body = 0;
 static const char *current_class_name = NULL;
-/* When > 0, `yield` lowers to `xs_call(__block, args, n)` so tagged
+/* When > 0, `yield` lowers to `xs_call(__xs_block, args, n)` so tagged
  * blocks (`tag X(...) { ... yield ... }`) call back into the block
  * the caller passed at the call site. */
 static int in_tag_body = 0;
@@ -627,7 +627,7 @@ static Node *program_root = NULL;
 static LambdaInfo *current_lambda = NULL;
 
 /* track boxed variables in the current enclosing scope */
-#define MAX_BOXED 32
+#define MAX_BOXED 256
 static const char *boxed_vars[MAX_BOXED];
 static int n_boxed = 0;
 
@@ -638,6 +638,30 @@ static int is_boxed_var(const char *name) {
 }
 static void add_boxed_var(const char *name) {
     if (n_boxed < MAX_BOXED) boxed_vars[n_boxed++] = name;
+}
+
+static int captured_by_a_lambda(const char *name) {
+    for (int li = 0; li < n_lambdas; li++)
+        for (int ci = 0; ci < lambdas[li].n_captures; ci++)
+            if (strcmp(lambdas[li].captures[ci], name) == 0) return 1;
+    return 0;
+}
+
+/* method prologue: box `self` and any param a closure in the body
+   captures, as fn decls do for theirs */
+static void box_method_params(SB *s, int depth, ParamList *pl) {
+    n_boxed = 0;
+    for (int p = -1; p < pl->len; p++) {
+        const char *pname = p < 0 ? "self" : pl->items[p].name;
+        if (!pname || (p >= 0 && strcmp(pname, "self") == 0)) continue;
+        if (!captured_by_a_lambda(pname)) continue;
+        sb_indent(s, depth);
+        sb_printf(s, "xs_val *__box_%s = (xs_val*)malloc(sizeof(xs_val));\n", pname);
+        char nbuf[256];
+        sb_indent(s, depth);
+        sb_printf(s, "*__box_%s = %s;\n", pname, safe_name(pname, nbuf, sizeof nbuf));
+        add_boxed_var(pname);
+    }
 }
 
 /* Top-level let/var/const names. Emitted as static xs_val at file scope
@@ -800,6 +824,14 @@ static void collect_idents(Node *n, const char **out, int *nout, int max) {
         collect_idents(n->try_.finally_block, out, nout, max); break;
     case NODE_SPAWN: collect_idents(n->spawn_.expr, out, nout, max); break;
     case NODE_AWAIT: collect_idents(n->await_.expr, out, nout, max); break;
+    case NODE_INTERP_STRING:
+        for (int i = 0; i < n->lit_string.parts.len; i++)
+            collect_idents(n->lit_string.parts.items[i], out, nout, max);
+        break;
+    case NODE_LOOP:  collect_idents(n->loop.body, out, nout, max); break;
+    case NODE_CONST: collect_idents(n->const_.value, out, nout, max); break;
+    case NODE_YIELD: collect_idents(n->yield_.value, out, nout, max); break;
+    case NODE_DEFER: collect_idents(n->defer_.body, out, nout, max); break;
     case NODE_LAMBDA: {
         /* A nested lambda's free vars are also free vars of the outer,
          * so the outer can box and forward them. Subtract the inner
@@ -926,6 +958,54 @@ static Node *handle_lambda(Node *h) {
         n_handles++;
     }
     return lam;
+}
+
+/* A defer body becomes a no-argument lambda, for the same reason the
+ * handle arms do: it reads the enclosing locals through boxed captures
+ * instead of a GCC nested function. */
+#define MAX_DEFERS_C 1024
+static Node *defer_nodes[MAX_DEFERS_C];
+static Node *defer_lams[MAX_DEFERS_C];
+static int   n_defers_c = 0;
+
+static Node *defer_lambda(Node *d) {
+    for (int i = 0; i < n_defers_c; i++)
+        if (defer_nodes[i] == d) return defer_lams[i];
+    Node *lam = node_new(NODE_LAMBDA, span_zero());
+    lam->lambda.params = paramlist_new();
+    lam->lambda.body = d->defer_.body ? d->defer_.body : mkc_null_lit();
+    lam->lambda.is_generator = 0;
+    lam->lambda.inferred_pure = 0;
+    if (n_defers_c < MAX_DEFERS_C) {
+        defer_nodes[n_defers_c] = d;
+        defer_lams[n_defers_c] = lam;
+        n_defers_c++;
+    }
+    return lam;
+}
+
+/* an expression that can't have an effect, so where it runs relative
+   to its neighbours doesn't matter */
+static int c_is_leaf(Node *e) {
+    if (!e) return 1;
+    switch (VAL_TAG(e)) {
+    case NODE_LIT_INT: case NODE_LIT_FLOAT: case NODE_LIT_STRING:
+    case NODE_LIT_BOOL: case NODE_LIT_NULL: case NODE_LIT_CHAR:
+    case NODE_LIT_BIGINT: case NODE_LIT_DURATION:
+    case NODE_IDENT: case NODE_LAMBDA:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* 1 when no element can have an effect (or there are fewer than two),
+   so emitting them as plain C call arguments can't reorder anything */
+static int c_leaves_only(NodeList *l) {
+    if (l->len < 2) return 1;
+    for (int i = 0; i < l->len; i++)
+        if (!c_is_leaf(l->items[i])) return 0;
+    return 1;
 }
 
 /* `t op= v` is emitted as `t = t op v`, so every operator goes through
@@ -1110,6 +1190,7 @@ static void scan_lambdas(Node *n) {
     }
     case NODE_NURSERY: scan_lambdas(n->nursery_.body); break;
     case NODE_HANDLE: scan_lambdas(n->handle.expr); scan_lambdas(handle_lambda(n)); break;
+    case NODE_DEFER: scan_lambdas(defer_lambda(n)); break;
     case NODE_SPAWN: scan_lambdas(n->spawn_.expr); break;
     case NODE_AWAIT: scan_lambdas(n->await_.expr); break;
     case NODE_SEND_EXPR: scan_lambdas(n->send_expr.target); scan_lambdas(n->send_expr.message); break;
@@ -1241,7 +1322,7 @@ static void prescan_stmts(Node *program) {
          * sites and bare references resolve to the C function symbol. */
         if (VAL_TAG(st) == NODE_TAG_DECL && st->tag_decl.name) {
             register_fn_sig_pure(st->tag_decl.name,
-                                 st->tag_decl.params.len + 1, /* + __block */
+                                 st->tag_decl.params.len + 1, /* + __xs_block */
                                  0);
         }
         /* register function signatures for default param padding */
@@ -1422,6 +1503,23 @@ static void emit_expr(SB *s, Node *n, int depth) {
             break;
         }
         const char *ctor = (VAL_TAG(n) == NODE_LIT_TUPLE) ? "xs_tuple" : "xs_array";
+        if (!c_leaves_only(&n->lit_array.elems)) {
+            /* C leaves the order of call arguments open (gcc goes right
+               to left), so elements with effects go through temps to run
+               left to right like everywhere else */
+            int aid = defer_label_counter++;
+            sb_add(s, "({ ");
+            for (int i = 0; i < n->lit_array.elems.len; i++) {
+                sb_printf(s, "xs_val __ae%d_%d = ", aid, i);
+                emit_expr(s, n->lit_array.elems.items[i], depth);
+                sb_add(s, "; ");
+            }
+            sb_printf(s, "%s(%d", ctor, n->lit_array.elems.len);
+            for (int i = 0; i < n->lit_array.elems.len; i++)
+                sb_printf(s, ", __ae%d_%d", aid, i);
+            sb_add(s, "); })");
+            break;
+        }
         sb_printf(s, "%s(%d", ctor, n->lit_array.elems.len);
         for (int i = 0; i < n->lit_array.elems.len; i++) {
             sb_add(s, ", ");
@@ -1475,6 +1573,28 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_printf(s, "__mr_%d; })", mid);
             break;
         }
+        if (!c_leaves_only(&n->lit_map.vals)) {
+            /* values with effects run in source order, as for arrays */
+            int mid = defer_label_counter++;
+            sb_add(s, "({ ");
+            for (int i = 0; i < n->lit_map.vals.len; i++) {
+                sb_printf(s, "xs_val __me%d_%d = ", mid, i);
+                emit_expr(s, n->lit_map.vals.items[i], depth);
+                sb_add(s, "; ");
+            }
+            sb_printf(s, "xs_map(%d", n->lit_map.keys.len);
+            for (int i = 0; i < n->lit_map.keys.len; i++) {
+                sb_add(s, ", ");
+                Node *mk = n->lit_map.keys.items[i];
+                if (mk && VAL_TAG(mk) == NODE_IDENT)
+                    sb_printf(s, "XS_STR(\"%s\")", mk->ident.name);
+                else
+                    emit_expr(s, mk, depth);
+                sb_printf(s, ", __me%d_%d", mid, i);
+            }
+            sb_add(s, "); })");
+            break;
+        }
         sb_printf(s, "xs_map(%d", n->lit_map.keys.len);
         for (int i = 0; i < n->lit_map.keys.len; i++) {
             sb_add(s, ", ");
@@ -1521,6 +1641,9 @@ static void emit_expr(SB *s, Node *n, int depth) {
                     { cap_idx = ci; break; }
             if (cap_idx >= 0)
                 sb_printf(s, "(*((xs_val**)__env)[%d])", cap_idx);
+            else if (is_boxed_var(n->ident.name))
+                /* the lambda's own local, boxed for a closure inside it */
+                sb_printf(s, "(*__box_%s)", n->ident.name);
             else
                 emit_safe_name(s, n->ident.name);
         } else if (is_boxed_var(n->ident.name)) {
@@ -1550,6 +1673,27 @@ static void emit_expr(SB *s, Node *n, int depth) {
     }
     case NODE_BINOP: {
         const char *op = n->binop.op;
+        /* operands become C call arguments, whose order C leaves open:
+           when both can have effects, the left one runs first into a temp */
+        if (!c_is_leaf(n->binop.left) && !c_is_leaf(n->binop.right) &&
+            strcmp(op, "and") != 0 && strcmp(op, "or") != 0 &&
+            strcmp(op, "&&") != 0 && strcmp(op, "||") != 0 &&
+            strcmp(op, "??") != 0 && strcmp(op, "|>") != 0) {
+            int bid = defer_label_counter++;
+            char tname[32];
+            snprintf(tname, sizeof tname, "__bl%d", bid);
+            sb_printf(s, "({ xs_val %s = ", tname);
+            emit_expr(s, n->binop.left, depth);
+            sb_add(s, "; ");
+            Node *left = n->binop.left;
+            Node *tmp = mkc_ident(tname);
+            n->binop.left = tmp;
+            emit_expr(s, n, depth);
+            n->binop.left = left;
+            node_free(tmp);
+            sb_add(s, "; })");
+            break;
+        }
         if (strcmp(op, "+") == 0) {
             sb_add(s, "xs_add(");
             emit_expr(s, n->binop.left, depth);
@@ -1921,6 +2065,11 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 /* (|x| x + 1)(7) and friends. */
                 might_be_closure = 1;
             }
+            if (n->call.callee && VAL_TAG(n->call.callee) != NODE_IDENT) {
+                /* any other computed callee (`fs.pop()()`) is a value
+                   too, never a C symbol */
+                might_be_closure = 1;
+            }
             /* variable calls might be closures if the var was assigned from a function
                that returns closures */
             if (n->call.callee && VAL_TAG(n->call.callee) == NODE_IDENT &&
@@ -2077,7 +2226,9 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 strcmp(on, "collections") == 0 ||
                 strcmp(on, "process") == 0 || strcmp(on, "db") == 0 ||
                 strcmp(on, "base64") == 0)
-                mod_name = on;
+                /* only when imported: otherwise it's a variable that
+                   happens to share the name (say `let fs = [...]`) */
+                if (is_import_name(on)) mod_name = on;
         }
         /* check if receiver is a known struct/class instance whose impl
          * defines a method by the same name; route there directly so the
@@ -2965,11 +3116,23 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, "; xs_iter_next_val(&__it_n); })");
         } else if (strcmp(meth, "map") == 0 || strcmp(meth, "filter") == 0 ||
                    strcmp(meth, "reduce") == 0 || strcmp(meth, "fold") == 0 ||
-                   strcmp(meth, "any") == 0 ||
+                   strcmp(meth, "any") == 0 || strcmp(meth, "each") == 0 ||
                    strcmp(meth, "all") == 0) {
             /* array method with callback: use xs_call */
             int mid = defer_label_counter++;
-            if (strcmp(meth, "map") == 0) {
+            if (strcmp(meth, "each") == 0) {
+                sb_printf(s, "({ xs_arr *__src_%d = (xs_arr*)(", mid);
+                emit_expr(s, n->method_call.obj, depth); sb_printf(s, ").p;\n");
+                sb_indent(s, depth+1); sb_printf(s, "xs_val __fn_%d = ", mid);
+                if (n->method_call.args.len > 0) emit_expr(s, n->method_call.args.items[0], depth);
+                else sb_add(s, "XS_NULL");
+                sb_add(s, ";\n");
+                sb_indent(s, depth+1); sb_printf(s, "for (int __i=0; __src_%d && __i < __src_%d->len; __i++) {\n", mid, mid);
+                sb_indent(s, depth+2); sb_printf(s, "xs_val __a = __src_%d->items[__i];\n", mid);
+                sb_indent(s, depth+2); sb_printf(s, "xs_call(__fn_%d, &__a, 1);\n", mid);
+                sb_indent(s, depth+1); sb_add(s, "}\n");
+                sb_indent(s, depth); sb_add(s, "XS_NULL; })");
+            } else if (strcmp(meth, "map") == 0) {
                 sb_printf(s, "({ xs_val __am_%d = xs_array(0);\n", mid);
                 sb_indent(s, depth+1); sb_printf(s, "xs_arr *__src_%d = (xs_arr*)(", mid);
                 emit_expr(s, n->method_call.obj, depth); sb_printf(s, ").p;\n");
@@ -3061,8 +3224,10 @@ static void emit_expr(SB *s, Node *n, int depth) {
                     emit_expr(s, n->method_call.args.items[i], depth);
                 }
                 sb_addc(s, ')');
-            } else if (n_impl_types == 1 && !g_c_dispatch_fallback) {
-                /* single impl type: assume method belongs to it */
+            } else if (n_impl_types == 1 && !g_c_dispatch_fallback &&
+                       impl_type_has_method(impl_types[0].type_name, meth)) {
+                /* single impl type that has this method: assume it's
+                   the receiver's (anything else is a builtin method) */
                 sb_printf(s, "%s_%s(", impl_types[0].type_name, meth);
                 emit_expr(s, n->method_call.obj, depth);
                 for (int i = 0; i < n->method_call.args.len; i++) {
@@ -3628,8 +3793,8 @@ static void emit_expr(SB *s, Node *n, int depth) {
         if (in_tag_body > 0) {
             /* yield-as-block-call: invoke the callback passed by the
              * tagged-block caller. yield with a value treats it as
-             * the sole arg to __block(). */
-            sb_add(s, "xs_call(__block, (xs_val[]){");
+             * the sole arg to __xs_block(). */
+            sb_add(s, "xs_call(__xs_block, (xs_val[]){");
             if (n->yield_.value) emit_expr(s, n->yield_.value, depth);
             else sb_add(s, "XS_NULL");
             sb_add(s, "}, ");
@@ -5026,39 +5191,16 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         emit_expr(s, n->throw_.value, depth);
         sb_add(s, ");\n");
         break;
-    case NODE_DEFER: {
-        /* defer: register a cleanup function on the defer stack.
-           We emit an inline block and register it via xs_push_defer.
-           For simplicity, we use a static nested function (GCC extension)
-           or emit the body inline with a saved marker. */
+    case NODE_DEFER:
         sb_indent(s, depth);
-        sb_add(s, "{ /* defer registration */\n");
-        sb_indent(s, depth + 1);
-        sb_printf(s, "auto void __defer_fn_%d(void);\n", defer_label_counter);
-        sb_indent(s, depth + 1);
-        sb_printf(s, "void __defer_fn_%d(void) {\n", defer_label_counter);
-        if (n->defer_.body) {
-            if (VAL_TAG(n->defer_.body) == NODE_BLOCK) {
-                emit_block_body(s, n->defer_.body, depth + 2);
-            } else {
-                sb_indent(s, depth + 2);
-                emit_expr(s, n->defer_.body, depth + 2);
-                sb_add(s, ";\n");
-            }
-        }
-        sb_indent(s, depth + 1);
-        sb_add(s, "}\n");
-        sb_indent(s, depth + 1);
-        sb_printf(s, "xs_push_defer(__defer_fn_%d);\n", defer_label_counter);
-        defer_label_counter++;
-        sb_indent(s, depth);
-        sb_add(s, "}\n");
+        sb_add(s, "xs_push_defer(");
+        emit_expr(s, defer_lambda(n), depth);
+        sb_add(s, ");\n");
         break;
-    }
     case NODE_YIELD:
         sb_indent(s, depth);
         if (in_tag_body > 0) {
-            sb_add(s, "xs_call(__block, (xs_val[]){");
+            sb_add(s, "xs_call(__xs_block, (xs_val[]){");
             if (n->yield_.value) emit_expr(s, n->yield_.value, depth);
             else sb_add(s, "XS_NULL");
             sb_add(s, "}, ");
@@ -5145,6 +5287,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_add(s, ") {\n");
                 sb_indent(s, depth + 1);
                 sb_add(s, "int __saved_defer_top = __xs_defer_top;\n");
+                box_method_params(s, depth + 1, &m->fn_decl.params);
                 in_method_body = 1;
                 const char *prev_cls = current_class_name;
                 current_class_name = n->impl_decl.type_name;
@@ -5153,10 +5296,12 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                         emit_stmt(s, m->fn_decl.body->block.stmts.items[si], depth + 1);
                     if (m->fn_decl.body->block.expr) {
                         sb_indent(s, depth + 1);
-                        sb_add(s, "return ");
+                        sb_add(s, "{ xs_val __ret_v = ");
                         emit_expr(s, m->fn_decl.body->block.expr, depth + 1);
-                        sb_add(s, ";\n");
+                        sb_add(s, "; xs_run_defers(__saved_defer_top); return __ret_v; }\n");
                     } else {
+                        sb_indent(s, depth + 1);
+                        sb_add(s, "xs_run_defers(__saved_defer_top);\n");
                         sb_indent(s, depth + 1);
                         sb_add(s, "return XS_NULL;\n");
                     }
@@ -5166,6 +5311,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 }
                 current_class_name = prev_cls;
                 in_method_body = 0;
+                n_boxed = 0;
                 sb_indent(s, depth);
                 sb_add(s, "}\n\n");
                 /* bound-method helper so `obj.method` produces an xs_val. */
@@ -5305,6 +5451,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                  * decl prologue. */
                 sb_indent(s, depth + 1);
                 sb_add(s, "int __saved_defer_top = __xs_defer_top;\n");
+                box_method_params(s, depth + 1, &m->fn_decl.params);
                 const char *prev_cls = current_class_name;
                 current_class_name = n->class_decl.name;
                 if (m->fn_decl.body && VAL_TAG(m->fn_decl.body) == NODE_BLOCK) {
@@ -5321,12 +5468,15 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                         sb_add(s, ";\n");
                     } else if (be) {
                         sb_indent(s, depth + 1);
-                        sb_add(s, "return ");
+                        sb_add(s, "{ xs_val __ret_v = ");
                         emit_expr(s, be, depth + 1);
-                        sb_add(s, ";\n");
+                        sb_add(s, "; xs_run_defers(__saved_defer_top); return __ret_v; }\n");
                     }
                 }
                 current_class_name = prev_cls;
+                n_boxed = 0;
+                sb_indent(s, depth + 1);
+                sb_add(s, "xs_run_defers(__saved_defer_top);\n");
                 sb_indent(s, depth + 1);
                 sb_add(s, "return XS_NULL;\n");
                 sb_indent(s, depth);
@@ -5541,14 +5691,14 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                   n->bind_decl.name ? n->bind_decl.name : "_bind");
         break;
     case NODE_TAG_DECL:
-        /* Emit as regular function with __block as last param */
+        /* Emit as regular function with __xs_block as last param */
         sb_indent(s, depth);
         sb_printf(s, "static xs_val %s(", n->tag_decl.name ? n->tag_decl.name : "_tag");
         for (int ti = 0; ti < n->tag_decl.params.len; ti++) {
             Param *pm = &n->tag_decl.params.items[ti];
             sb_printf(s, "xs_val %s, ", pm->name ? pm->name : "_");
         }
-        sb_add(s, "xs_val __block) {\n");
+        sb_add(s, "xs_val __xs_block) {\n");
         sb_indent(s, depth + 1);
         sb_add(s, "xs_push_frame(\"");
         sb_add(s, n->tag_decl.name ? n->tag_decl.name : "_tag");
@@ -8379,15 +8529,19 @@ char *transpile_c(Node *program, const char *filename) {
         "}\n\n"
 
         "/* defer stack */\n"
-        "typedef void (*xs_defer_fn)(void);\n"
+        "static xs_val xs_call(xs_val fn, xs_val *args, int argc);\n"
         "#define XS_MAX_DEFERS 256\n"
-        "static xs_defer_fn __xs_defers[XS_MAX_DEFERS];\n"
+        "static xs_val __xs_defers[XS_MAX_DEFERS];\n"
         "static int __xs_defer_top = 0;\n"
-        "static void xs_push_defer(xs_defer_fn fn) {\n"
+        "static void xs_push_defer(xs_val fn) {\n"
         "    if (__xs_defer_top < XS_MAX_DEFERS) __xs_defers[__xs_defer_top++] = fn;\n"
         "}\n"
         "static void xs_run_defers(int from) {\n"
-        "    for (int i = __xs_defer_top - 1; i >= from; i--) __xs_defers[i]();\n"
+        "    /* pop each one before it runs, so a defer that throws is not run again */\n"
+        "    while (__xs_defer_top > from) {\n"
+        "        xs_val fn = __xs_defers[--__xs_defer_top];\n"
+        "        xs_call(fn, NULL, 0);\n"
+        "    }\n"
         "    __xs_defer_top = from;\n"
         "}\n\n"
 
@@ -10527,6 +10681,14 @@ char *transpile_c(Node *program, const char *filename) {
         sb_addc(&s, '\n');
     }
 
+    /* the top-level globals, ahead of the lambda bodies that take their
+     * address (a tentative definition; the real one comes with main) */
+    for (int i = 0; i < n_top_vars; i++) {
+        char nbuf[256];
+        sb_printf(&s, "static xs_val %s;\n",
+            safe_name(top_level_vars[i], nbuf, sizeof nbuf));
+    }
+
     /* forward-declare every lambda so an earlier-emitted lambda body
      * can hand off to a later one. Mutual / nested lambda chains both
      * need this; without the prototypes gcc errors with
@@ -10544,11 +10706,29 @@ char *transpile_c(Node *program, const char *filename) {
         Node *ln = lambdas[li].node;
         if (!ln || VAL_TAG(ln) != NODE_LAMBDA) continue;
         sb_printf(&s, "static xs_val __xs_lambda_%d(void *__env, xs_val *__args, int __nargs) {\n", lambdas[li].id);
+        /* a lambda is its own scope for boxed locals */
+        n_boxed = 0;
         /* bind params from __args */
         for (int p = 0; p < ln->lambda.params.len; p++) {
             const char *pname = ln->lambda.params.items[p].name;
             sb_printf(&s, "    xs_val %s = __nargs > %d ? __args[%d] : (xs_val){.tag=4};\n",
                       pname ? pname : "_", p, p);
+        }
+        /* box params a nested lambda captures, as named fns do */
+        for (int p = 0; p < ln->lambda.params.len; p++) {
+            const char *pname = ln->lambda.params.items[p].name;
+            if (!pname) continue;
+            int is_captured = 0;
+            for (int lj = 0; lj < n_lambdas && !is_captured; lj++) {
+                if (lj == li) continue;
+                for (int ci = 0; ci < lambdas[lj].n_captures; ci++)
+                    if (strcmp(lambdas[lj].captures[ci], pname) == 0) { is_captured = 1; break; }
+            }
+            if (is_captured) {
+                sb_printf(&s, "    xs_val *__box_%s = (xs_val*)malloc(sizeof(xs_val));\n", pname);
+                sb_printf(&s, "    *__box_%s = %s;\n", pname, pname);
+                add_boxed_var(pname);
+            }
         }
         /* save defer top so any inner `return` (which now unwinds
          * defers + pops a frame) finds the symbols it needs. */
@@ -10584,6 +10764,7 @@ char *transpile_c(Node *program, const char *filename) {
                        "    return (xs_val){.tag=4};\n");
         }
         current_lambda = NULL;
+        n_boxed = 0;
         sb_add(&s, "}\n\n");
     }
 
