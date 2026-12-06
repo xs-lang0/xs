@@ -16,7 +16,8 @@
  *   x19                       VM*                    (pinned, callee-saved)
  *   x20                       current CallFrame*     (refreshed after calls)
  *   x21, x22, x23             vreg storage           (callee-saved)
- *   x24..x28                  callee-saved but unused
+ *   x24                       frame_count on entry (the exits use it)
+ *   x25..x28                  callee-saved but unused
  *   x29 (FP), x30 (LR)        frame pointer / link register
  *
  * Spill slots live at [x29 - disp], matching the x86 path's rbp-relative
@@ -103,7 +104,7 @@ static int phys_to_arm(int phys) {
  *   [x29 + 32] saved x21   -- vreg phys 0
  *   [x29 + 40] saved x22   -- vreg phys 1
  *   [x29 + 48] saved x23   -- vreg phys 2
- *   [x29 + 56] saved x24   -- unused (paired for STP)
+ *   [x29 + 56] saved x24   -- frame_count on entry (see the exits)
  *   [x29 + 64] RC stash    -- scratch word reused by IR_CALL etc.
  *   [x29 + 72..] spill slots (8 B each)
  *
@@ -438,6 +439,8 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
     /* X_VM = X0 (first arg) */
     a_mov_reg(&em, X_VM, 0);
     emit_refresh_frame(&em);
+    /* w24 = frame_count on entry; callee-saved, so it survives calls */
+    a_ldr_w_off(&em, 24, X_VM, VM_OFF_FRAME_COUNT);
 
     /* Load each local from frame->base[i] into its persistent vreg. */
     for (int i = 0; i < f->n_locals; i++) {
@@ -752,6 +755,46 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
                 break;
             }
 
+            case IR_TAIL_CALL: {
+                /* Same as the x86 backend: locals back into the frame,
+                 * callee + args onto vm->sp, frame->ip on the TAIL_CALL,
+                 * vm_tail_call_jit, then out through ok_exit with 0. */
+                for (int si = 0; si < f->n_locals; si++) {
+                    if (!(f->local_written && f->local_written[si])) continue;
+                    IRVReg lv = f->local_vregs[si];
+                    a_ldr_off(&em, 1, X_FRAME, FRAME_OFF_BASE);
+                    a_ldr_off(&em, 0, 1, si * 8);
+                    emit_load_vreg(&em, lv, a, 2);
+                    a_str_off(&em, 2, 1, si * 8);
+                    size_t cbz = em.pos;
+                    emit_u32(&em, 0xB4000000u | 0u);
+                    a_call_abs(&em, (void *)(uintptr_t)value_decref);
+                    {
+                        int64_t diff = ((int64_t)em.pos - (int64_t)cbz) / 4;
+                        uint32_t w = 0xB4000000u | (((uint32_t)(diff & 0x7FFFF)) << 5);
+                        em.buf[cbz] = (uint8_t)w;
+                        em.buf[cbz + 1] = (uint8_t)(w >> 8);
+                        em.buf[cbz + 2] = (uint8_t)(w >> 16);
+                        em.buf[cbz + 3] = (uint8_t)(w >> 24);
+                    }
+                }
+                emit_load_vreg(&em, in->src1, a, 0);
+                emit_vmsp_push_x0(&em);
+                for (int k = 0; k < in->imm; k++) {
+                    emit_load_vreg(&em, in->call_args[k], a, 0);
+                    emit_vmsp_push_x0(&em);
+                }
+                a_mov_imm64(&em, 0, (uint64_t)(uintptr_t)(code_base + bc_off));
+                a_str_off(&em, 0, X_FRAME, FRAME_OFF_IP);
+                a_mov_reg(&em, 0, X_VM);
+                a_mov_imm64(&em, 1, (uint64_t)(uint32_t)in->imm);
+                a_call_abs(&em, (void *)(uintptr_t)vm_tail_call_jit);
+                a_mov_imm64(&em, 0, 0);
+                size_t p_ok = a_b_ph(&em);
+                ADD_OK_EXIT(p_ok);
+                break;
+            }
+
             case IR_CALL: {
                 /* Mirror the x86 path: flush callee + args to vm->sp,
                  * stash baseline frame_count in our scratch word, then
@@ -963,26 +1006,18 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
         }
     }
 
-    /* --- Exit epilogues --- */
+    /* --- Exit epilogues ---
+     * err_exit and deopt_exit are one: if the step left our frame in
+     * place, hand the locals back to their slots and return 0 (the VM
+     * carries on from frame->ip); if it already unwound past us, the
+     * slots are gone, so release our references and return 1. Same as
+     * the x86 backend. */
     size_t err_exit_pos = em.pos;
-    for (int si = 0; si < f->n_locals; si++) {
-        if (!(f->local_written && f->local_written[si])) continue;
-        IRVReg lv = f->local_vregs[si];
-        emit_load_vreg(&em, lv, a, 0);
-        size_t cbz = em.pos;
-        emit_u32(&em, 0xB4000000u | 0u);
-        a_call_abs(&em, (void *)(uintptr_t)value_decref);
-        {
-            int64_t diff = ((int64_t)em.pos - (int64_t)cbz) / 4;
-            uint32_t w = 0xB4000000u | (((uint32_t)(diff & 0x7FFFF)) << 5);
-            em.buf[cbz] = (uint8_t)w;
-            em.buf[cbz + 1] = (uint8_t)(w >> 8);
-            em.buf[cbz + 2] = (uint8_t)(w >> 16);
-            em.buf[cbz + 3] = (uint8_t)(w >> 24);
-        }
-    }
-
     size_t deopt_exit_pos = em.pos;
+    /* w1 = frame_count ; CMP w1, w24 ; B.LT gone */
+    a_ldr_w_off(&em, 1, X_VM, VM_OFF_FRAME_COUNT);
+    emit_u32(&em, 0x6B00001Fu | ((uint32_t)24u << 16) | ((uint32_t)1u << 5));
+    size_t j_gone = a_bcond_ph(&em, CC_LT);
     for (int si = 0; si < f->n_locals; si++) {
         if (!(f->local_written && f->local_written[si])) continue;
         IRVReg lv = f->local_vregs[si];
@@ -1002,18 +1037,37 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
             em.buf[cbz + 3] = (uint8_t)(w >> 24);
         }
     }
-    /* MOV w0, #0 ; restore; ret
-     * (err_exit flows into deopt_exit writeback then here, returning
-     * 0 -- the vm state carries the actual error via vm->error.) */
-    a_mov_imm64(&em, 0, 0);
-    /* LDP x23, x24, [sp, #48] */
-    emit_u32(&em, 0xA9400000u | 23u | (24u << 10) | (31u << 5) | ((uint32_t)(48/8) << 15));
-    emit_u32(&em, 0xA9400000u | 21u | (22u << 10) | (31u << 5) | ((uint32_t)(32/8) << 15));
-    emit_u32(&em, 0xA9400000u | 19u | (20u << 10) | (31u << 5) | ((uint32_t)(16/8) << 15));
-    emit_u32(&em, 0xA9400000u | 29u | (30u << 10) | (31u << 5));
-    /* ADD sp, sp, #sub_amt */
-    emit_u32(&em, 0x910003FFu | ((uint32_t)(sub_amt & 0xFFFu) << 10));
-    a_ret(&em);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            patch_bcond(&em, j_gone, em.pos);
+            for (int si = 0; si < f->n_locals; si++) {
+                if (!(f->local_written && f->local_written[si])) continue;
+                IRVReg lv = f->local_vregs[si];
+                emit_load_vreg(&em, lv, a, 0);
+                size_t cbz = em.pos;
+                emit_u32(&em, 0xB4000000u | 0u);
+                a_call_abs(&em, (void *)(uintptr_t)value_decref);
+                {
+                    int64_t diff = ((int64_t)em.pos - (int64_t)cbz) / 4;
+                    uint32_t w = 0xB4000000u | (((uint32_t)(diff & 0x7FFFF)) << 5);
+                    em.buf[cbz] = (uint8_t)w;
+                    em.buf[cbz + 1] = (uint8_t)(w >> 8);
+                    em.buf[cbz + 2] = (uint8_t)(w >> 16);
+                    em.buf[cbz + 3] = (uint8_t)(w >> 24);
+                }
+            }
+        }
+        /* MOV w0, #pass ; restore ; ret */
+        a_mov_imm64(&em, 0, (uint64_t)pass);
+        /* LDP x23, x24, [sp, #48] */
+        emit_u32(&em, 0xA9400000u | 23u | (24u << 10) | (31u << 5) | ((uint32_t)(48/8) << 15));
+        emit_u32(&em, 0xA9400000u | 21u | (22u << 10) | (31u << 5) | ((uint32_t)(32/8) << 15));
+        emit_u32(&em, 0xA9400000u | 19u | (20u << 10) | (31u << 5) | ((uint32_t)(16/8) << 15));
+        emit_u32(&em, 0xA9400000u | 29u | (30u << 10) | (31u << 5));
+        /* ADD sp, sp, #sub_amt */
+        emit_u32(&em, 0x910003FFu | ((uint32_t)(sub_amt & 0xFFFu) << 10));
+        a_ret(&em);
+    }
 
     size_t ok_exit_pos = em.pos;
     /* MOV w1, w0 ; MOV w0, #0 ; CMP w1, #0 ; CSET w0, LT.  Matches x86:

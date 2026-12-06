@@ -2732,6 +2732,11 @@ run_file:;
                         value_decref(argv_val);
                     }
                     int jit_rc = vm_run_with(vm, proto, fn);
+                    /* compiled main can hand its frame back to the VM (a
+                       control-flow op, a tail call it couldn't make
+                       itself); run whatever is left */
+                    if (jit_rc == 0 && vm->frame_count > 0)
+                        jit_rc = tier2_run_until(vm, 0) < 0 ? 1 : 0;
                     trigger_fire_on_start(NULL);
                     trigger_run_event_loop(NULL);
                     trigger_fire_on_exit(NULL);

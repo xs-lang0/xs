@@ -269,7 +269,9 @@ static int *find_block_starts(XSProto *p, int *n_out) {
     for (int i = 0; i < p->chunk.len; i++) {
         Instruction ins = p->chunk.code[i];
         Opcode op = INSTR_OPCODE(ins);
-        if (op == OP_JUMP || op == OP_LOOP) {
+        if (op == OP_TAIL_CALL && i + 1 < p->chunk.len) {
+            ADD(i + 1);
+        } else if (op == OP_JUMP || op == OP_LOOP || op == OP_DEFER_PUSH) {
             int tgt = i + 1 + (int)INSTR_sBx(ins);
             ADD(tgt);
             if (i + 1 < p->chunk.len) ADD(i + 1);
@@ -277,7 +279,7 @@ static int *find_block_starts(XSProto *p, int *n_out) {
             int tgt = i + 1 + (int)INSTR_sBx(ins);
             ADD(tgt);
             ADD(i + 1);
-        } else if (op == OP_RETURN && i + 1 < p->chunk.len) {
+        } else if ((op == OP_RETURN || op == OP_THROW) && i + 1 < p->chunk.len) {
             ADD(i + 1);
         }
     }
@@ -337,10 +339,6 @@ IRFunc *ralow_lower(XSProto *proto) {
     for (int i = 0; i < proto->chunk.len; i++) {
         Opcode op = INSTR_OPCODE(proto->chunk.code[i]);
         if (!op_supported(op))
-            return bail(NULL, RALOW_BAIL_UNSUPPORTED_OP, (int)op);
-        /* a defer that pops its closure, and the stub that calls it,
-           don't fit the linear stack model */
-        if (op == OP_DEFER_PUSH && INSTR_A(proto->chunk.code[i]))
             return bail(NULL, RALOW_BAIL_UNSUPPORTED_OP, (int)op);
         if (op == OP_CALL) {
             int argc = INSTR_C(proto->chunk.code[i]);
@@ -407,6 +405,22 @@ IRFunc *ralow_lower(XSProto *proto) {
     }
 
     VRegStack vs = {0};
+
+    /* The code between a DEFER_PUSH and its jump target is the deferred
+     * stub. Compiled code jumps over it and never runs it: the VM enters
+     * it when the frame returns or unwinds (a return out of compiled
+     * code with defers pending goes the slow way through vm_step_jit),
+     * so its blocks only get a placeholder. */
+    uint8_t *in_stub = xs_calloc((size_t)proto->chunk.len + 1, 1);
+    for (int i = 0; i < proto->chunk.len; i++) {
+        Instruction ins = proto->chunk.code[i];
+        if (INSTR_OPCODE(ins) == OP_TAIL_CALL && i + 1 < proto->chunk.len &&
+            INSTR_OPCODE(proto->chunk.code[i + 1]) == OP_RETURN)
+            in_stub[i + 1] = 1;
+        if (INSTR_OPCODE(ins) != OP_DEFER_PUSH) continue;
+        int tgt = i + 1 + (int)INSTR_sBx(ins);
+        for (int k = i + 1; k < tgt && k < proto->chunk.len; k++) in_stub[k] = 1;
+    }
 
     /* Stack-merge phi support.
      *
@@ -475,6 +489,11 @@ IRFunc *ralow_lower(XSProto *proto) {
         int pc_hi = (bi + 1 < n_starts) ? starts[bi + 1] : proto->chunk.len;
         f->blocks[bi].start = f->n_insts;
         vs.len = 0;  /* reset per-block stack simulation */
+        if (in_stub[pc_lo]) {
+            ir_emit(f, IR_VM_STEP_CF, -1, -1, -1, 0, pc_lo);
+            f->blocks[bi].n_succ = 0;
+            goto end_block;
+        }
         /* Push the phi vregs that successors saw fit to assign for
          * this block's input stack height. */
         if (stack_in_count[bi] > 0) {
@@ -860,7 +879,14 @@ IRFunc *ralow_lower(XSProto *proto) {
              * effect handler invocation, defer jump). tier2_run_until
              * or the interpreter resumes from wherever the op left
              * the frame. */
-            case OP_THROW:
+            case OP_THROW: {
+                /* never falls through: what follows is only reached by
+                   a jump, with that jump's stack */
+                IRVReg a = vstack_pop(&vs);
+                ir_emit(f, IR_VM_STEP_CF, -1, a, -1, 0, pc);
+                f->blocks[bi].n_succ = 0;
+                goto end_block;
+            }
             case OP_AWAIT:
             case OP_YIELD:
             case OP_SPAWN: {
@@ -869,14 +895,16 @@ IRFunc *ralow_lower(XSProto *proto) {
                 break;
             }
             case OP_TAIL_CALL: {
+                /* The RETURN right after it is folded in: the callee's
+                   frame replaces ours, so nothing comes back here. */
                 int argc = c;
                 IRVReg args[IR_MAX_CALL_ARGS];
                 for (int i = argc - 1; i >= 0; i--) args[i] = vstack_pop(&vs);
                 IRVReg callee = vstack_pop(&vs);
-                int idx = ir_emit(f, IR_VM_STEP_CF, -1, callee, -1, argc, pc);
+                int idx = ir_emit(f, IR_TAIL_CALL, -1, callee, -1, argc, pc);
                 for (int i = 0; i < argc; i++) f->insts[idx].call_args[i] = args[i];
-                /* Tail call never returns to us; no push to vstack. */
-                break;
+                f->blocks[bi].n_succ = 0;
+                goto end_block;
             }
             case OP_EFFECT_CALL: {
                 int argc = (int)INSTR_A(ins);
@@ -899,10 +927,22 @@ IRFunc *ralow_lower(XSProto *proto) {
                 ir_emit(f, IR_VM_STEP_CF, -1, -1, -1, 0, pc);
                 break;
             }
-            case OP_DEFER_PUSH:
+            case OP_DEFER_PUSH: {
+                /* The step records the defer on the frame (A=1: taking
+                 * the closure off the stack); then we jump over the
+                 * stub like the VM does and carry on compiled. */
+                IRVReg dfn = INSTR_A(ins) ? vstack_pop(&vs) : (IRVReg)-1;
+                ir_emit(f, IR_VM_STEP, -1, dfn, -1, 0, pc);
+                int tgt = pc + 1 + sbx;
+                int tb = pc_to_block(starts, n_starts, tgt);
+                COMMIT_SUCC(tb, pc);
+                ir_emit(f, IR_JUMP, -1, -1, -1, tb, pc);
+                f->blocks[bi].succ[0] = tb;
+                f->blocks[bi].n_succ = 1;
+                goto end_block;
+            }
             case OP_DEFER_RUN: {
-                /* Both alter frame->ip -- DEFER_PUSH jumps past the
-                 * deferred block, DEFER_RUN jumps back into it. */
+                /* runs a try's finally: the VM jumps into the stub */
                 ir_emit(f, IR_VM_STEP_CF, -1, -1, -1, 0, pc);
                 break;
             }
@@ -990,6 +1030,7 @@ IRFunc *ralow_lower(XSProto *proto) {
             default:
                 /* Shouldn't reach here -- op_supported() filtered these. */
                 free(starts);
+                free(in_stub);
                 free(vs.v);
                 free(stack_in_count);
                 free(phi_vregs);
@@ -1017,6 +1058,7 @@ IRFunc *ralow_lower(XSProto *proto) {
         f->blocks[bi].end = f->n_insts;
     }
     free(starts);
+    free(in_stub);
     int underflowed = vs.underflow;
     int phi_disagree_final = phi_disagree;
     free(vs.v);
@@ -1527,6 +1569,9 @@ static int ir_try_inline_self(IRFunc *f) {
 
     /* Safety: every CALL must target self. */
     if (!ir_callees_are_all_self(f, orig_n_insts)) return 0;
+    /* a cloned tail call would replace the outer frame */
+    for (int i = 0; i < orig_n_insts; i++)
+        if (f->insts[i].op == IR_TAIL_CALL) return 0;
 
     /* Count CALL sites and apply a budget so we don't blow up tiny
      * helper functions into megabytes of code. */

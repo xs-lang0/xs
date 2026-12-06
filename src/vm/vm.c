@@ -205,44 +205,32 @@ static Value *vm_int_fn(Interp *interp, Value **args, int argc) {
     if (argc < 1) return xs_int(0);
     Value *v = args[0];
     if (VAL_TAG(v) == XS_INT)   return xs_int(VAL_INT(v));
+    if (VAL_TAG(v) == XS_BIGINT) return value_incref(v);
     if (VAL_TAG(v) == XS_BOOL)  return xs_int(VAL_INT(v) ? 1 : 0);
-    if (VAL_TAG(v) == XS_FLOAT) {
-        /* NaN -> exposed LLONG_MIN under C cast. Reject explicitly. */
+    if (VAL_TAG(v)==XS_FLOAT) {
         if (isnan(v->f) || isinf(v->f)) {
             xs_runtime_error(vm_current_span(g_vm_for_invoke), "TypeError", NULL,
                              "int(): can't convert non-finite float");
             return value_incref(XS_NULL_VAL);
         }
-        return xs_int((int64_t)v->f);
+        return xs_int_from_double(v->f);
     }
-    if (VAL_TAG(v) == XS_STR) {
-        const char *s = v->s;
-        while (*s == ' ' || *s == '\t') s++;
-        if (!*s) {
-            xs_runtime_error(vm_current_span(g_vm_for_invoke), "ValueError", NULL,
-                             "int(): empty string");
-            return value_incref(XS_NULL_VAL);
-        }
-        char *end = NULL;
-        errno = 0;
-        long long iv = strtoll(s, &end, 0);
-        if (end == s) {
+    if (VAL_TAG(v)==XS_STR) {
+        Value *r = NULL;
+        switch (xs_parse_int(v->s, &r)) {
+        case 0: return r;
+        case 1:
+            xs_runtime_error(vm_current_span(g_vm_for_invoke), "ValueError", NULL, "int(): empty string");
+            break;
+        case 2:
             xs_runtime_error(vm_current_span(g_vm_for_invoke), "ValueError", NULL,
                              "int(): invalid literal: '%s'", v->s);
-            return value_incref(XS_NULL_VAL);
-        }
-        while (end && (*end == ' ' || *end == '\t')) end++;
-        if (end && *end) {
+            break;
+        default:
             xs_runtime_error(vm_current_span(g_vm_for_invoke), "ValueError", NULL,
                              "int(): trailing characters in '%s'", v->s);
-            return value_incref(XS_NULL_VAL);
         }
-        if (errno == ERANGE) {
-            xs_runtime_error(vm_current_span(g_vm_for_invoke), "OverflowError", NULL,
-                             "int(): value out of range: '%s'", v->s);
-            return value_incref(XS_NULL_VAL);
-        }
-        return xs_int((int64_t)iv);
+        return value_incref(XS_NULL_VAL);
     }
     xs_runtime_error(vm_current_span(g_vm_for_invoke), "TypeError", NULL,
                      "int(): cannot convert from this type");
@@ -279,6 +267,7 @@ static Value *vm_float_fn(Interp *interp, Value **args, int argc) {
         }
         return xs_float(d);
     }
+    if (VAL_TAG(v) == XS_BIGINT) return xs_float(bigint_to_double(v->bigint));
     xs_runtime_error(vm_current_span(g_vm_for_invoke), "TypeError", NULL,
                      "float(): cannot convert from this type");
     return value_incref(XS_NULL_VAL);
@@ -299,6 +288,8 @@ static Value *vm_type(Interp *interp, Value **args, int argc) {
         "fn", /* closure */
     };
     int tag = (int)VAL_TAG(args[0]);
+    if (tag == XS_ENUM_VAL && args[0]->en && args[0]->en->type_name)
+        return xs_str(args[0]->en->type_name);
     /* Class/struct instances are stored as XS_MAP tagged with __type
        in the VM. Surface the type name so type(Foo()) is "Foo" rather
        than "map", matching --interp's XS_INST handling. */
@@ -394,25 +385,20 @@ static Value *vm_pow(Interp *interp, Value **args, int argc) {
     return xs_float(pow(a, b));
 }
 
+Value *builtin_floor(Interp *, Value **, int);
+Value *builtin_ceil(Interp *, Value **, int);
+Value *builtin_round(Interp *, Value **, int);
+
 static Value *vm_floor(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc < 1) return xs_int(0);
-    double v = VAL_TAG(args[0])==XS_INT ? (double)VAL_INT(args[0]) : args[0]->f;
-    return xs_int((int64_t)floor(v));
+    return builtin_floor(interp, args, argc);
 }
 
 static Value *vm_ceil(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc < 1) return xs_int(0);
-    double v = VAL_TAG(args[0])==XS_INT ? (double)VAL_INT(args[0]) : args[0]->f;
-    return xs_int((int64_t)ceil(v));
+    return builtin_ceil(interp, args, argc);
 }
 
 static Value *vm_round(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc < 1) return xs_int(0);
-    double v = VAL_TAG(args[0])==XS_INT ? (double)VAL_INT(args[0]) : args[0]->f;
-    return xs_int((int64_t)round(v));
+    return builtin_round(interp, args, argc);
 }
 
 static Value *vm_assert(Interp *interp, Value **args, int argc) {
@@ -783,36 +769,38 @@ static Value *vm_copy(Interp *interp, Value **args, int argc) {
 
 static Value *vm_Ok(Interp *interp, Value **args, int argc) {
     (void)interp;
-    Value *r = xs_map_new();
-    Value *tag = xs_str("Ok"); map_set(r->map, "_tag", tag); value_decref(tag);
-    Value *val = argc >= 1 ? value_incref(args[0]) : xs_null();
-    map_set(r->map, "_val", val); value_decref(val);
-    return r;
+    return xs_make_result("Ok", argc >= 1 ? args[0] : XS_NULL_VAL);
 }
 
 static Value *vm_Err(Interp *interp, Value **args, int argc) {
     (void)interp;
-    Value *r = xs_map_new();
-    Value *tag = xs_str("Err"); map_set(r->map, "_tag", tag); value_decref(tag);
-    Value *val = argc >= 1 ? value_incref(args[0]) : xs_null();
-    map_set(r->map, "_val", val); value_decref(val);
-    return r;
+    return xs_make_result("Err", argc >= 1 ? args[0] : XS_NULL_VAL);
 }
 
 static Value *vm_Some(Interp *interp, Value **args, int argc) {
     (void)interp;
-    Value *r = xs_map_new();
-    Value *tag = xs_str("Some"); map_set(r->map, "_tag", tag); value_decref(tag);
-    Value *val = argc >= 1 ? value_incref(args[0]) : xs_null();
-    map_set(r->map, "_val", val); value_decref(val);
-    return r;
+    return xs_make_result("Some", argc >= 1 ? args[0] : XS_NULL_VAL);
 }
 
 static Value *vm_None_fn(Interp *interp, Value **args, int argc) {
     (void)interp; (void)args; (void)argc;
-    Value *r = xs_map_new();
-    Value *tag = xs_str("None"); map_set(r->map, "_tag", tag); value_decref(tag);
-    return r;
+    return value_incref(XS_NULL_VAL);
+}
+
+/* the two halves of `expr?` (see NODE_UNARY in the compiler) */
+static Value *vm_try_is_err(Interp *interp, Value **args, int argc) {
+    (void)interp;
+    return xs_bool(argc >= 1 && xs_result_is_err(args[0]));
+}
+
+static Value *vm_try_unwrap(Interp *interp, Value **args, int argc) {
+    (void)interp;
+    return argc >= 1 ? xs_result_unwrap_ok(args[0]) : value_incref(XS_NULL_VAL);
+}
+
+static Value *vm_result_call(void *ctx, Value *fn, Value **args, int argc) {
+    Value *r = vm_invoke((VM *)ctx, fn, args, argc);
+    return r ? r : value_incref(XS_NULL_VAL);
 }
 
 /* Defined in builtins.c; reused so format() works the same in both
@@ -1489,6 +1477,8 @@ static void vm_register_stdlib(VM *vm) {
     REG("Err",     vm_Err);
     REG("Some",    vm_Some);
     REG("None",    vm_None_fn);
+    REG("__xs_try_is_err", vm_try_is_err);
+    REG("__xs_try_unwrap", vm_try_unwrap);
     REG("format",  vm_format);
     REG("sprintf", vm_format);
     REG("todo",    vm_todo);
@@ -1726,6 +1716,14 @@ void vm_grow_stack(VM *vm) {
     vm->stack_cap = new_cap;
 }
 
+/* Compiled code stores operands straight into vm->sp, up to a callee and
+   IR_MAX_CALL_ARGS arguments at a time, without the capacity check PUSH
+   does; a new frame leaves room for that, so deep recursion grows the
+   stack here instead of writing past it. */
+static void vm_stack_headroom(VM *vm) {
+    while (vm->sp - vm->stack + 64 >= vm->stack_cap) vm_grow_stack(vm);
+}
+
 static void vm_grow_frames(VM *vm) {
     /* Handle the fresh-VM case: frames_cap == 0 means doubling stays at 0,
        which realloc treats as "free and allocate 1 byte" and the caller
@@ -1825,6 +1823,7 @@ static int call_frame_push(VM *vm, Value *closure_val, int argc) {
     frame->yield_index  = 0;
     frame->owns_init_inst = 0;
     for (int i = 0; i < cl->proto->nlocals - arity; i++) PUSH(xs_null());
+    vm_stack_headroom(vm);
     return 0;
 }
 
@@ -2117,6 +2116,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     frame = cf; VM_REFRESH_PROTO_LOCALS();
                     frame->ip = te->catch_ip;
                     g_xs_throw_from_runtime = 0;
+                    handled = 1;
+                    break;
+                }
+                /* same as OP_THROW: a frame's defers run before the
+                   error leaves it */
+                if (cf->defer_depth > 0) {
+                    vm->pending_throw_frame = vm->frame_count - 1;
+                    if (vm->pending_throw_exc) value_decref(vm->pending_throw_exc);
+                    vm->pending_throw_exc = exc;
+                    cf->defer_return_ip = cf->ip;
+                    vm_enter_defer(vm, cf);
+                    frame = cf; VM_REFRESH_PROTO_LOCALS();
                     handled = 1;
                     break;
                 }
@@ -2440,6 +2451,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Span s = {0};
                     xs_runtime_error(s, "division by zero", NULL, "cannot divide by zero");
                     r = value_incref(XS_NULL_VAL);
+                } else if (VAL_INT(b) == -1) {
+                    r = xs_safe_neg(VAL_INT(a)); /* MIN / -1 is past 64 bits */
                 } else r = xs_int(VAL_INT(a) / VAL_INT(b));
             } else if ((VAL_TAG(a)==XS_INT||VAL_TAG(a)==XS_BIGINT) && (VAL_TAG(b)==XS_INT||VAL_TAG(b)==XS_BIGINT)) {
                 r = xs_numeric_div(a, b);
@@ -2468,8 +2481,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     xs_runtime_error(s, "modulo by zero", NULL, "cannot take modulo with zero divisor");
                     r = value_incref(XS_NULL_VAL);
                 } else {
-                    /* Truncated modulo (sign of dividend), matches C. */
-                    r = xs_int(VAL_INT(a) % VAL_INT(b));
+                    /* Truncated modulo (sign of dividend), matches C;
+                       MIN % -1 traps in C, and x % -1 is 0 anyway */
+                    r = xs_int(VAL_INT(b) == -1 ? 0 : VAL_INT(a) % VAL_INT(b));
                 }
             } else if (VAL_TAG(a) == XS_MAP && (r = vm_try_dunder(vm, a, "__mod__", b)) != NULL) {
                 /* dunder */
@@ -2866,6 +2880,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     r = xs_str(obj->en->variant);
                 else if (strcmp(name, "type") == 0 || strcmp(name, "__type") == 0)
                     r = xs_str(obj->en->type_name);
+                else if (strcmp(name, "_val") == 0) {
+                    /* the payload, as enum patterns read it: the value
+                       itself for one field, a tuple for more */
+                    XSArray *d = obj->en->arr_data;
+                    if (!d || d->len == 0) r = value_incref(XS_NULL_VAL);
+                    else if (d->len == 1) r = value_incref(d->items[0]);
+                    else {
+                        r = xs_tuple_new();
+                        for (int k = 0; k < d->len; k++)
+                            array_push(r->arr, value_incref(d->items[k]));
+                    }
+                }
             } else if ((VAL_TAG(obj) == XS_TUPLE || VAL_TAG(obj) == XS_ARRAY) && name[0] >= '0' && name[0] <= '9') {
                 int64_t idx2 = atoll(name);
                 if (idx2 >= 0 && idx2 < obj->arr->len)
@@ -2952,7 +2978,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             PUSH(v); break;
         }
 
-        case OP_CALL: {
+        case OP_CALL: op_call: {
             int argc   = (int)INSTR_C(instr);
             Value *callee = vm->sp[-argc - 1];
             /* Overload set: pick a candidate whose arity matches argc.
@@ -3247,48 +3273,35 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
 
         case OP_TAIL_CALL: {
-            int argc   = (int)INSTR_C(instr);
+            /* `return f(...)` with nothing left to run after it (the
+               compiler leaves out returns inside a try and functions
+               with a defer): drop this frame first, so f takes its
+               place and deep tail recursion runs in constant frames.
+               The call itself is OP_CALL's, from the caller's frame;
+               when anything here still needs the frame it's just an
+               ordinary call and the RETURN after it does the rest. */
+            int argc = (int)INSTR_C(instr);
             Value *callee = vm->sp[-argc - 1];
-            if (VAL_TAG(callee) == XS_NATIVE) {
-                Value **args = vm->sp - argc;
-                Value *result = callee->native(NULL, args, argc);
-                for (int i = 0; i < argc; i++) value_decref(POP());
-                value_decref(POP());
+            /* Compiled code never steps this with its own frame still
+               live: it hands the locals back first (IR_TAIL_CALL). */
+            if (VAL_TAG(callee) == XS_CLOSURE &&
+                vm->frame_count - 1 > stop_frame &&
+                frame->closure_val && !frame->is_generator && !frame->yield_arr &&
+                !frame->owns_init_inst && !vm->init_inst &&
+                frame->defer_depth == 0 && frame->try_depth == 0 &&
+                !frame->defer_return_ip && argc < 64) {
+                Value *moved[65];
+                Value **from = vm->sp - argc - 1;
+                for (int k = 0; k <= argc; k++) moved[k] = from[k];
+                vm->sp = from;
                 upvalue_close_all(&vm->open_upvalues, frame->base);
                 while (vm->sp > frame->base) value_decref(POP());
                 value_decref(frame->closure_val);
                 vm->frame_count--;
-                if (vm->frame_count == 0) { value_decref(result); return 0; }
                 frame = FRAME; VM_REFRESH_PROTO_LOCALS();
-                PUSH(result ? result : value_incref(XS_NULL_VAL));
-                break;
+                for (int k = 0; k <= argc; k++) PUSH(moved[k]);
             }
-            if (VAL_TAG(callee) != XS_CLOSURE) {
-                fprintf(stderr, "tail call on non-callable\n");
-                return 1;
-            }
-            Value *new_cv = callee;
-            value_incref(new_cv);
-            XSClosure *new_cl = new_cv->cl;
-            if (argc != new_cl->proto->arity) {
-                value_decref(new_cv);
-                fprintf(stderr, "tail call arity mismatch\n");
-                return 1;
-            }
-            Value *na_s[256], **new_args = argc <= 256 ? na_s : malloc(argc * sizeof(Value*));
-            for (int i = argc-1; i >= 0; i--) new_args[i] = POP();
-            value_decref(POP());
-            upvalue_close_all(&vm->open_upvalues, frame->base);
-            while (vm->sp > frame->base) value_decref(POP());
-            Value *old_cv      = frame->closure_val;
-            frame->closure_val = new_cv;
-            frame->ip          = new_cl->proto->chunk.code;
-            frame->base        = vm->sp;
-            value_decref(old_cv);
-            for (int i = 0; i < argc; i++) PUSH(new_args[i]);
-            if (new_args != na_s) free(new_args);
-            for (int i = argc; i < new_cl->proto->nlocals; i++) PUSH(xs_null());
-            break;
+            goto op_call;
         }
 
         case OP_RETURN: {
@@ -3381,6 +3394,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 frame->defer_return_ip = frame->ip - 1;
                 vm_enter_defer(vm, frame);
                 break;
+            }
+            /* a return from inside a try leaves its entries open; they
+               go with the frame (or every later error would think it's
+               about to be caught, and not report itself) */
+            if (frame->try_depth > 0) {
+                g_xs_in_try -= frame->try_depth;
+                if (g_xs_in_try < 0) g_xs_in_try = 0;
+                frame->try_depth = 0;
             }
             int returning_frame_owned_init_inst = frame->owns_init_inst;
             upvalue_close_all(&vm->open_upvalues, frame->base);
@@ -3579,6 +3600,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 for (int j = 0; j < mc_argc; j++) value_decref(POP());
                 value_decref(POP());
                 PUSH(r);
+                break;
+            }
+
+            /* Result / Option values (and null as None) */
+            if (xs_is_result_method(mc_name) &&
+                (xs_is_result(mc_obj) || VAL_TAG(mc_obj) == XS_NULL)) {
+                Value *r = xs_result_method(mc_obj, mc_name, mc_args, mc_argc,
+                                            vm_result_call, vm);
+                frame = FRAME; VM_REFRESH_PROTO_LOCALS();
+                for (int j = 0; j < mc_argc; j++) value_decref(POP());
+                value_decref(POP());
+                PUSH(r ? r : value_incref(XS_NULL_VAL));
                 break;
             }
 
@@ -5918,14 +5951,15 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 else if (strcmp(mc_name,"is_inf")==0)
                     mc_result=VAL_TAG(mc_obj)==XS_FLOAT?xs_bool(isinf(mc_obj->f)):value_incref(XS_FALSE_VAL);
                 else if (strcmp(mc_name,"abs")==0) {
-                    if(VAL_TAG(mc_obj)==XS_INT) mc_result=xs_int(VAL_INT(mc_obj)<0?-VAL_INT(mc_obj):VAL_INT(mc_obj));
+                    if(VAL_TAG(mc_obj)==XS_INT) mc_result=VAL_INT(mc_obj)<0?xs_safe_neg(VAL_INT(mc_obj)):xs_int(VAL_INT(mc_obj));
+                    else if(VAL_TAG(mc_obj)==XS_BIGINT) mc_result=xs_bigint_val(bigint_abs(mc_obj->bigint));
                     else mc_result=xs_float(fabs(mc_obj->f));
                 } else if (strcmp(mc_name,"floor")==0) {
                     if(VAL_TAG(mc_obj)==XS_INT) mc_result=xs_int(VAL_INT(mc_obj));
-                    else mc_result=xs_int((int64_t)floor(mc_obj->f));
+                    else mc_result=xs_int_from_double(floor(mc_obj->f));
                 } else if (strcmp(mc_name,"ceil")==0) {
                     if(VAL_TAG(mc_obj)==XS_INT) mc_result=xs_int(VAL_INT(mc_obj));
-                    else mc_result=xs_int((int64_t)ceil(mc_obj->f));
+                    else mc_result=xs_int_from_double(ceil(mc_obj->f));
                 } else if (strcmp(mc_name,"round")==0) {
                     int digits = (mc_argc > 0 && VAL_TAG(mc_args[0]) == XS_INT) ?
                                  (int)VAL_INT(mc_args[0]) : -1;
@@ -5933,12 +5967,12 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         double v = (VAL_TAG(mc_obj)==XS_INT) ? (double)VAL_INT(mc_obj) : mc_obj->f;
                         double scale = 1.0;
                         for (int k = 0; k < digits; k++) scale *= 10.0;
-                        mc_result = xs_float(round(v * scale) / scale);
+                        mc_result = xs_float(xs_round_away(v * scale) / scale);
                     } else if(VAL_TAG(mc_obj)==XS_INT) mc_result=xs_int(VAL_INT(mc_obj));
-                    else mc_result=xs_int((int64_t)round(mc_obj->f));
+                    else mc_result=xs_int_from_double(xs_round_away(mc_obj->f));
                 } else if (strcmp(mc_name,"trunc")==0) {
                     if(VAL_TAG(mc_obj)==XS_INT) mc_result=xs_int(VAL_INT(mc_obj));
-                    else mc_result=xs_int((int64_t)trunc(mc_obj->f));
+                    else mc_result=xs_int_from_double(trunc(mc_obj->f));
                 } else if (strcmp(mc_name,"sign")==0) {
                     if(VAL_TAG(mc_obj)==XS_INT) mc_result=xs_int(VAL_INT(mc_obj)>0?1:(VAL_INT(mc_obj)<0?-1:0));
                     else mc_result=xs_int(mc_obj->f>0.0?1:(mc_obj->f<0.0?-1:0));
@@ -7286,12 +7320,30 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
 
         case OP_FLOOR_DIV: {
+            /* same as the interpreter: ints (and bigints) floor to an
+               int, a float operand gives a float, int // 0 is an error */
             Value *b = POP(), *a = POP();
-            double av = VAL_TAG(a)==XS_INT ? (double)VAL_INT(a) : a->f;
-            double bv = VAL_TAG(b)==XS_INT ? (double)VAL_INT(b) : b->f;
             Value *r;
-            if (bv == 0.0) { r = value_incref(XS_NULL_VAL); }
-            else r = xs_int((int64_t)floor(av / bv));
+            int a_int = VAL_TAG(a) == XS_INT || VAL_TAG(a) == XS_BIGINT;
+            int b_int = VAL_TAG(b) == XS_INT || VAL_TAG(b) == XS_BIGINT;
+            if (a_int && b_int) {
+                if (VAL_TAG(b) == XS_INT && VAL_INT(b) == 0) {
+                    Span s = {0};
+                    xs_runtime_error(s, "division by zero", NULL, "cannot divide by zero");
+                    r = value_incref(XS_NULL_VAL);
+                } else {
+                    r = xs_numeric_floordiv(a, b);
+                }
+            } else if ((a_int || VAL_TAG(a) == XS_FLOAT) && (b_int || VAL_TAG(b) == XS_FLOAT)) {
+                double av = VAL_TAG(a)==XS_INT?(double)VAL_INT(a):(VAL_TAG(a)==XS_BIGINT?bigint_to_double(a->bigint):a->f);
+                double bv = VAL_TAG(b)==XS_INT?(double)VAL_INT(b):(VAL_TAG(b)==XS_BIGINT?bigint_to_double(b->bigint):b->f);
+                r = xs_float(floor(av / bv));
+            } else {
+                Span s = {0};
+                xs_runtime_error(s, "type mismatch", NULL,
+                                 "operator '//' is not defined for these operands");
+                r = value_incref(XS_NULL_VAL);
+            }
             value_decref(a); value_decref(b); PUSH(r);
             break;
         }
@@ -8054,6 +8106,7 @@ int vm_return_fast(VM *vm) {
     if (frame->defer_return_ip) return 1;
     if (frame->is_generator) return 1;
     if (frame->defer_depth > 0) return 1;
+    if (frame->try_depth > 0) return 1;       /* slow path closes the trys */
     if (vm->frame_count <= 1) return 1;       /* top frame: let slow path */
     if (vm->init_inst) return 1;
     if (vm->spawn_task) return 1;
@@ -8064,6 +8117,48 @@ int vm_return_fast(VM *vm) {
     vm->frame_count--;
     if (vm->sp - vm->stack >= vm->stack_cap) vm_grow_stack(vm);
     *vm->sp++ = result;
+    return 0;
+}
+
+/* JIT side of OP_TAIL_CALL. The compiled frame has handed its locals
+   back and pushed the callee and its args; when the callee is a plain
+   closure and nothing in this frame still needs it, drop the frame and
+   push the callee's in its place (returns 0), the way the VM's own
+   OP_TAIL_CALL does. Otherwise leave everything as it is (returns 1):
+   frame->ip is on the TAIL_CALL, so the VM runs it as a normal call. */
+int vm_tail_call_jit(VM *vm, int argc) {
+    if (vm->frame_count < 2 || argc > 16) return 1;
+    CallFrame *frame = &vm->frames[vm->frame_count - 1];
+    Value *callee = vm->sp[-argc - 1];
+    if (VAL_TAG(callee) != XS_CLOSURE) return 1;
+    XSProto *proto = callee->cl->proto;
+    if (proto->arity != argc || proto->is_variadic || proto->is_generator) return 1;
+    if (!frame->closure_val || frame->is_generator || frame->yield_arr ||
+        frame->owns_init_inst || vm->init_inst || frame->defer_depth ||
+        frame->try_depth || frame->defer_return_ip) return 1;
+    Value *moved[17];
+    Value **from = vm->sp - argc - 1;
+    for (int k = 0; k <= argc; k++) moved[k] = from[k];
+    vm->sp = from;
+    upvalue_close_all(&vm->open_upvalues, frame->base);
+    while (vm->sp > frame->base) value_decref(*--vm->sp);
+    value_decref(frame->closure_val);
+    for (int k = 1; k <= argc; k++) *vm->sp++ = moved[k];
+    frame->closure_val     = moved[0];
+    frame->ip              = proto->chunk.code;
+    frame->base            = vm->sp - argc;
+    frame->try_depth       = 0;
+    frame->defer_depth     = 0;
+    frame->defer_return_ip = NULL;
+    frame->is_generator    = 0;
+    frame->yield_arr       = NULL;
+    frame->yield_index     = 0;
+    frame->owns_init_inst  = 0;
+    for (int i = 0; i < proto->nlocals - argc; i++) {
+        if (vm->sp - vm->stack >= vm->stack_cap) vm_grow_stack(vm);
+        *vm->sp++ = value_incref(XS_NULL_VAL);
+    }
+    vm_stack_headroom(vm);
     return 0;
 }
 
@@ -8123,6 +8218,7 @@ int vm_call_closure_fast(VM *vm, int argc) {
         if (vm->sp - vm->stack >= vm->stack_cap) vm_grow_stack(vm);
         *vm->sp++ = value_incref(XS_NULL_VAL);
     }
+    vm_stack_headroom(vm);
     /* Advance the CALLER's ip past the OP_CALL: when this fast path
        returns to the JIT, the JIT's loop_top sees the new top frame
        and runs from its first instruction. The caller frame's ip is

@@ -60,4 +60,16 @@ Value *xs_numeric_floordiv(Value *a, Value *b);
 
 Value *xs_bigint_val(XSBigInt *b);   /* takes ownership */
 
+/* int() of a float or a string, the same on every backend. A float is
+   truncated exactly (a bigint past 64 bits; NaN and inf come back as
+   they are, for floor / ceil / round). A string takes what an int
+   literal takes: blanks around it, a sign, 0x / 0b / 0o. Returns 0 and
+   sets *out, or 1 (empty), 2 (no digits), 3 (trailing junk). */
+Value *xs_int_from_double(double f);
+/* round half away from zero, worked out on the exact value: some C
+   libraries (MinGW's) compute round(x) as floor(x + 0.5), which turns
+   0.49999999999999994 into 1 */
+double xs_round_away(double v);
+int    xs_parse_int(const char *s, Value **out);
+
 #endif /* XS_BIGINT_H */

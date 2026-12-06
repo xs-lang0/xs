@@ -148,6 +148,12 @@ typedef enum {
     /* return src1 */
     IR_RETURN,
 
+    /* `return f(...)`: src1 = callee, call_args = args (imm of them).
+     * Hands the locals back to the frame and lets the VM put the
+     * callee's frame in place of ours (vm_tail_call_jit); always the
+     * end of its block. */
+    IR_TAIL_CALL,
+
     /* misc */
     IR_DUP,          /* dst = src1 (incref) */
     IR_MOVE,         /* dst = src1 (no refcount change, ownership transfer);

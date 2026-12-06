@@ -968,9 +968,11 @@ static Node *parse_primary(Parser *p) {
                 for (int i = 0; i < nparts; i++) plen += (int)strlen(parts[i]) + 2;
                 char *path = xs_malloc(plen + 1);
                 path[0] = '\0';
+                /* `M::Point { ... }` is the same as `M.Point { ... }`: a
+                   type inside a module, so it takes the dotted path */
                 for (int i = 0; i < nparts; i++) {
                     strcat(path, parts[i]);
-                    if (i < nparts-1) strcat(path, "::");
+                    if (i < nparts-1) strcat(path, ".");
                 }
                 /* Free scope node, parse struct init instead */
                 node_free(n);
@@ -2692,6 +2694,20 @@ static Node *parse_pattern(Parser *p) {
             return n;
         }
 
+        /* `None` is the Option that isn't there, which is null: as a
+           pattern it matches null, or a user enum's unit variant called
+           None; it isn't a binding that matches anything */
+        if (!is_mut && name && strcmp(name, "None") == 0) {
+            Node *nl = node_new(NODE_PAT_LIT, span);
+            nl->pat_lit.tag = 4;
+            Node *ne = node_new(NODE_PAT_ENUM, span);
+            ne->pat_enum.path = xs_strdup("None");
+            ne->pat_enum.args = nodelist_new();
+            Node *nn = node_new(NODE_PAT_OR, span);
+            nn->pat_or.left = nl;
+            nn->pat_or.right = ne;
+            return nn;
+        }
         Node *n = node_new(NODE_PAT_IDENT, span);
         n->pat_ident.name    = name;
         n->pat_ident.mutable = is_mut;

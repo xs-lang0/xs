@@ -34,7 +34,7 @@ typedef struct {
 
 /* For each instruction, decide what vregs it reads and defines. */
 static int ra_op_uses_call_args(IROp op) {
-    return op == IR_CALL || op == IR_METHOD_CALL ||
+    return op == IR_CALL || op == IR_TAIL_CALL || op == IR_METHOD_CALL ||
            op == IR_INDEX_SET ||
            op == IR_MAKE_ARRAY || op == IR_MAKE_TUPLE || op == IR_MAKE_MAP ||
            op == IR_VM_STEP || op == IR_VM_STEP_CF || op == IR_VM_STEP_DRAIN;

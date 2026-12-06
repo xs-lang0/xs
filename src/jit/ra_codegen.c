@@ -454,6 +454,12 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
     emit_mov_rr(&em, R12, RDI);
     /* r13 = current frame pointer. */
     emit_refresh_r13(&em);
+    /* [rbp - 44] = frame_count on entry (the upper half of the RC stash
+     * slot; every RC_STASH_DISP access is 32-bit). The exits compare
+     * against it to tell whether our frame is still there. */
+    emit_byte(&em, 0x41); emit_byte(&em, 0x8B); emit_byte(&em, 0x44);
+    emit_byte(&em, 0x24); emit_byte(&em, (uint8_t)VM_OFF_FRAME_COUNT);
+    emit_byte(&em, 0x89); emit_byte(&em, 0x45); emit_byte(&em, (uint8_t)(int8_t)-44);
 
     /* Materialise each local into its long-lived vreg. For slots
      * that the function writes, both the slot and our vreg own the
@@ -817,12 +823,13 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
                     /* idiv r8  (quotient in rax, remainder in rdx) */
                     emit_byte(&em, 0x49); emit_byte(&em, 0xF7); emit_byte(&em, 0xF8);
                     if (in->op == IR_DIV) {
-                        /* SMI range covers [-2^62, 2^62-1], so |q| <= 2^62
-                         * and retag via lea cannot overflow on quotients
-                         * of SMI-range operands. */
-                        /* lea rcx, [rax + rax + 1] */
-                        emit_byte(&em, 0x48); emit_byte(&em, 0x8D); emit_byte(&em, 0x4C);
-                        emit_byte(&em, 0x00); emit_byte(&em, 0x01);
+                        /* -2^62 / -1 = 2^62 is the one quotient that
+                         * doesn't fit an SMI; the slow path promotes it. */
+                        /* mov rcx, rax ; add rcx, rcx ; jo slow ; or rcx, 1 */
+                        emit_byte(&em, 0x48); emit_byte(&em, 0x89); emit_byte(&em, 0xC1);
+                        emit_byte(&em, 0x48); emit_byte(&em, 0x01); emit_byte(&em, 0xC9);
+                        jo_slow_list[n_jo++] = (int)emit_jcc_rel32_ph(&em, CC_O);
+                        emit_byte(&em, 0x48); emit_byte(&em, 0x83); emit_byte(&em, 0xC9); emit_byte(&em, 0x01);
                     } else {
                         /* Truncated modulo (sign of dividend, matches C):
                          * idiv already put a % b in rdx; just retag. */
@@ -2019,6 +2026,45 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
                 break;
             }
 
+            case IR_TAIL_CALL: {
+                /* Locals back into the frame (as IR_RETURN), callee + args
+                 * onto vm->sp, frame->ip on the TAIL_CALL, then let
+                 * vm_tail_call_jit swap the callee's frame in for ours.
+                 * Either way we're done: our caller's loop runs whatever
+                 * frame is on top now (the callee, or ours at the
+                 * TAIL_CALL when it was left to the VM). */
+                for (int si = 0; si < f->n_locals; si++) {
+                    if (!(f->local_written && f->local_written[si]))
+                        continue;
+                    IRVReg lv = f->local_vregs[si];
+                    emit_mov_reg_mem_r13(&em, RSI, FRAME_OFF_BASE);
+                    emit_mov_reg_mem(&em, RAX, RSI, si * 8);
+                    emit_load_vreg(&em, lv, a, RCX);
+                    emit_mov_mem_reg(&em, RSI, si * 8, RCX);
+                    emit_test_rr(&em, RAX, RAX);
+                    size_t jz = emit_jcc_rel32_ph(&em, CC_Z);
+                    emit_mov_rr(&em, RDI, RAX);
+                    emit_call_abs(&em, (void *)(uintptr_t)value_decref);
+                    patch_rel32(&em, jz, em.pos);
+                }
+                emit_load_vreg(&em, in->src1, a, RAX);
+                emit_vmsp_push_rax(&em);
+                for (int k = 0; k < in->imm; k++) {
+                    emit_load_vreg(&em, in->call_args[k], a, RAX);
+                    emit_vmsp_push_rax(&em);
+                }
+                emit_mov_reg_imm64(&em, RAX, (uint64_t)(uintptr_t)(code_base + bc_off));
+                emit_mov_mem_r13_reg(&em, FRAME_OFF_IP, RAX);
+                emit_mov_rr(&em, RDI, R12);
+                emit_byte(&em, 0xBE); emit_u32(&em, (uint32_t)in->imm);
+                emit_call_abs(&em, (void *)(uintptr_t)vm_tail_call_jit);
+                /* xor eax, eax ; jmp ok_exit */
+                emit_byte(&em, 0x31); emit_byte(&em, 0xC0);
+                size_t p_ok = emit_jmp_rel32_ph(&em);
+                ADD_OK_EXIT(p_ok);
+                break;
+            }
+
             case IR_CALL: {
                 /* Flush callee + args to vm->sp in order. After that,
                  * vm_call_closure_fast picks them up with the standard
@@ -2138,35 +2184,22 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
      * these reads/writes are stable). eax is preserved across the
      * loop so the original step-jit return code propagates. ok_exit
      * skips the decref; both converge on the common restore+ret. */
+    /* err_exit and deopt_exit: the step we ran either left our frame
+     * in place (an error still pending, a catch or a defer in this
+     * frame, a control-flow op that moved frame->ip) or already unwound
+     * past it (an uncaught throw, a stack overflow). In place: hand the
+     * locals back to their slots, as IR_RETURN does, and return 0 so the
+     * VM carries on from frame->ip and unwinds whatever is pending. Gone:
+     * the unwind released the slots, so release our references and
+     * return 1, so no caller keeps running compiled code on a stack
+     * that's no longer there. */
     size_t err_exit_pos = em.pos;
-    /* Preserve eax across decref calls: stash in rbx? But rbx is a
-     * local_vreg home. Use a caller-saved reg: rsi survives our
-     * value_decref calls? No -- rsi is caller-saved and clobbered.
-     * Stash into a stack slot we already reserved. The first spill
-     * slot lives at [rbp - 48]; if n_spill_slots == 0 we still have
-     * the alignment pad there. */
-    /* mov [rbp - 48], eax  (store 32-bit rc) */
-    emit_byte(&em, 0x89); emit_byte(&em, 0x45); emit_byte(&em, (uint8_t)(int8_t)-48);
-    for (int si = 0; si < f->n_locals; si++) {
-        if (!(f->local_written && f->local_written[si]))
-            continue;  /* borrowed slot: no vreg ownership to release */
-        IRVReg lv = f->local_vregs[si];
-        emit_load_vreg(&em, lv, a, RDI);
-        emit_test_rr(&em, RDI, RDI);
-        size_t jz = emit_jcc_rel32_ph(&em, CC_Z);
-        emit_call_abs(&em, (void *)(uintptr_t)value_decref);
-        patch_rel32(&em, jz, em.pos);
-    }
-    /* eax = [rbp - 48] */
-    emit_byte(&em, 0x8B); emit_byte(&em, 0x45); emit_byte(&em, (uint8_t)(int8_t)-48);
-
-    /* deopt_exit: writeback locals (like IR_RETURN does) then emit a
-     * stand-alone epilogue that always returns 0. tier2_run_until
-     * resumes the interpreter from wherever the control-flow op
-     * parked frame->ip. Kept separate from ok_exit because ok_exit's
-     * return-code conversion reads the vm_step_jit rc held in eax,
-     * which our intervening value_decref calls would have clobbered. */
     size_t deopt_exit_pos = em.pos;
+    /* mov ecx, [r12 + VM_OFF_FRAME_COUNT] ; cmp ecx, [rbp - 44] ; jl gone */
+    emit_byte(&em, 0x41); emit_byte(&em, 0x8B); emit_byte(&em, 0x4C);
+    emit_byte(&em, 0x24); emit_byte(&em, (uint8_t)VM_OFF_FRAME_COUNT);
+    emit_byte(&em, 0x3B); emit_byte(&em, 0x4D); emit_byte(&em, (uint8_t)(int8_t)-44);
+    size_t j_gone = emit_jcc_rel32_ph(&em, CC_L);
     for (int si = 0; si < f->n_locals; si++) {
         if (!(f->local_written && f->local_written[si]))
             continue;
@@ -2183,6 +2216,28 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
     }
     /* xor eax, eax */
     emit_byte(&em, 0x31); emit_byte(&em, 0xC0);
+    emit_add_reg_imm32(&em, RSP, sub_amt);
+    emit_pop_reg(&em, R15);
+    emit_pop_reg(&em, R14);
+    emit_pop_reg(&em, R13);
+    emit_pop_reg(&em, R12);
+    emit_pop_reg(&em, RBX);
+    emit_pop_reg(&em, RBP);
+    emit_ret(&em);
+
+    patch_rel32(&em, j_gone, em.pos);
+    for (int si = 0; si < f->n_locals; si++) {
+        if (!(f->local_written && f->local_written[si]))
+            continue;  /* borrowed slot: no vreg ownership to release */
+        IRVReg lv = f->local_vregs[si];
+        emit_load_vreg(&em, lv, a, RDI);
+        emit_test_rr(&em, RDI, RDI);
+        size_t jz = emit_jcc_rel32_ph(&em, CC_Z);
+        emit_call_abs(&em, (void *)(uintptr_t)value_decref);
+        patch_rel32(&em, jz, em.pos);
+    }
+    /* mov eax, 1 */
+    emit_byte(&em, 0xB8); emit_u32(&em, 1);
     emit_add_reg_imm32(&em, RSP, sub_amt);
     emit_pop_reg(&em, R15);
     emit_pop_reg(&em, R14);

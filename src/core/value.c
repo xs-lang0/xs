@@ -331,7 +331,8 @@ static void free_value(Value *v) {
             if (v->cl) {
                 v->cl->refcount--;
                 if (v->cl->refcount <= 0) {
-                    proto_free((struct XSProto *)v->cl->proto);
+                    /* the upvalue count lives on the proto, so drop the
+                       proto after them: this may be its last reference */
                     for (int i = 0; i < v->cl->proto->n_upvalues; i++) {
                         Upvalue *uv = v->cl->upvalues[i];
                         uv->refcount--;
@@ -342,6 +343,7 @@ static void free_value(Value *v) {
                         }
                     }
                     free(v->cl->upvalues);
+                    proto_free((struct XSProto *)v->cl->proto);
                     free(v->cl);
                 }
             }

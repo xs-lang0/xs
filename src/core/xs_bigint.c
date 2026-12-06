@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <string.h>
 
 
 #define LIMB_BITS 32
@@ -936,7 +937,7 @@ Value *xs_numeric_div(Value *a, Value *b) {
 
 Value *xs_numeric_mod(Value *a, Value *b) {
     if (both_int(a, b)) {
-        if (VAL_INT(b) == 0) return xs_int(0);
+        if (VAL_INT(b) == 0 || VAL_INT(b) == -1) return xs_int(0);
         return xs_int(VAL_INT(a) % VAL_INT(b));
     }
     if (VAL_TAG(a) == XS_FLOAT || VAL_TAG(b) == XS_FLOAT) {
@@ -1033,4 +1034,71 @@ Value *xs_numeric_floordiv(Value *a, Value *b) {
     bigint_free(bb);
     bigint_free(r);
     return xs_bigint_val(q);
+}
+
+double xs_round_away(double v) {
+    if (isnan(v) || isinf(v)) return v;
+    double t = trunc(v);
+    double d = v - t;          /* exact: t and v share the exponent range */
+    if (d >= 0.5) return t + 1.0;
+    if (d <= -0.5) return t - 1.0;
+    return t;
+}
+
+Value *xs_int_from_double(double f) {
+    if (isnan(f) || isinf(f)) return xs_float(f);
+    double t = trunc(f);
+    if (t >= -9223372036854775808.0 && t < 9223372036854775808.0)
+        return xs_int((int64_t)t);
+    int e;
+    double m = frexp(t < 0 ? -t : t, &e);
+    XSBigInt *b = bigint_from_i64((int64_t)ldexp(m, 53));
+    XSBigInt *r = bigint_shl(b, e - 53);
+    bigint_free(b);
+    r->sign = t < 0;
+    return xs_bigint_val(r);
+}
+
+int xs_parse_int(const char *s, Value **out) {
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    if (!*s) return 1;
+    int neg = 0, base = 10;
+    if (*s == '-' || *s == '+') neg = *s++ == '-';
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+    else if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) { base = 2; s += 2; }
+    else if (s[0] == '0' && (s[1] == 'o' || s[1] == 'O')) { base = 8; s += 2; }
+    const char *d0 = s;
+    uint64_t acc = 0;
+    int big = 0;
+    for (;; s++) {
+        int d;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+        else break;
+        if (d >= base) break;
+        if (acc > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) big = 1;
+        else acc = acc * (uint64_t)base + (uint64_t)d;
+    }
+    if (s == d0) return 2;
+    const char *e = s;
+    while (*e == ' ' || *e == '\t' || *e == '\n' || *e == '\r') e++;
+    if (*e) return 3;
+    if (!big && acc <= (uint64_t)INT64_MAX) {
+        *out = xs_int(neg ? -(int64_t)acc : (int64_t)acc);
+        return 0;
+    }
+    if (!big && neg && acc == (uint64_t)INT64_MAX + 1) {
+        *out = xs_int(INT64_MIN);
+        return 0;
+    }
+    size_t n = (size_t)(s - d0);
+    char *buf = (char *)xs_malloc(n + 1);
+    memcpy(buf, d0, n);
+    buf[n] = 0;
+    XSBigInt *b = bigint_from_str(buf, base);
+    free(buf);
+    b->sign = neg && !bigint_is_zero(b);
+    *out = xs_bigint_val(b);
+    return 0;
 }

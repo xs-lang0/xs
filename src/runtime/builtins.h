@@ -71,4 +71,17 @@ Value *make_fs_module(void);
 Value *make_test_module(void);
 Value *make_tracing_module(void);
 
+/* Result / Option. Ok(v), Err(e) and Some(v) are enum values whose type
+   is their variant (so they print as Ok(42)); None is null. The methods
+   below are the same in the interpreter and the VM, which pass their own
+   way of calling a function value. */
+typedef Value *(*XSCallFn)(void *ctx, Value *fn, Value **args, int argc);
+Value *xs_make_result(const char *variant, Value *payload);
+int    xs_is_result(Value *v);
+int    xs_is_result_method(const char *name);
+Value *xs_result_method(Value *obj, const char *name, Value **args, int argc,
+                        XSCallFn call, void *ctx);
+int    xs_result_is_err(Value *v);
+Value *xs_result_unwrap_ok(Value *v);
+
 #endif

@@ -420,35 +420,24 @@ static Value *builtin_int(Interp *i, Value **args, int argc) {
                              "int(): can't convert non-finite float");
             return value_incref(XS_NULL_VAL);
         }
-        return xs_int((int64_t)v->f);
+        return xs_int_from_double(v->f);
     }
     if (VAL_TAG(v)==XS_STR) {
-        const char *s=v->s;
-        while (*s==' '||*s=='\t') s++;
-        if (!*s) {
-            xs_runtime_error(span_zero(), "ValueError", NULL,
-                             "int(): empty string");
-            return value_incref(XS_NULL_VAL);
-        }
-        char *end=NULL; errno=0;
-        long long iv=strtoll(s, &end, 0);
-        if (end==s) {
+        Value *r = NULL;
+        switch (xs_parse_int(v->s, &r)) {
+        case 0: return r;
+        case 1:
+            xs_runtime_error(span_zero(), "ValueError", NULL, "int(): empty string");
+            break;
+        case 2:
             xs_runtime_error(span_zero(), "ValueError", NULL,
                              "int(): invalid literal: '%s'", v->s);
-            return value_incref(XS_NULL_VAL);
-        }
-        while (end && (*end==' '||*end=='\t')) end++;
-        if (end && *end) {
+            break;
+        default:
             xs_runtime_error(span_zero(), "ValueError", NULL,
                              "int(): trailing characters in '%s'", v->s);
-            return value_incref(XS_NULL_VAL);
         }
-        if (errno==ERANGE) {
-            xs_runtime_error(span_zero(), "OverflowError", NULL,
-                             "int(): value out of range: '%s'", v->s);
-            return value_incref(XS_NULL_VAL);
-        }
-        return xs_int((int64_t)iv);
+        return value_incref(XS_NULL_VAL);
     }
     xs_runtime_error(span_zero(), "TypeError", NULL,
                      "int(): cannot convert from this type");
@@ -808,9 +797,36 @@ Value *builtin_pow(Interp *i, Value **args, int argc) {
         return xs_float(fn(v)); \
     }
 MATH1(sqrt,  sqrt)
-MATH1(floor, floor)
-MATH1(ceil,  ceil)
-MATH1(round, round)
+
+/* floor / ceil / round give an int, like the methods; round(x, n) keeps
+   n decimals and stays a float */
+static Value *to_whole(Value **args, int argc, double (*fn)(double), const char *name) {
+    if (argc < 1) return xs_int(0);
+    Value *v = args[0];
+    if (VAL_TAG(v) == XS_INT || VAL_TAG(v) == XS_BIGINT) return value_incref(v);
+    if (VAL_TAG(v) != XS_FLOAT) {
+        xs_runtime_error(span_zero(), "TypeError", NULL, "%s(): expected a number", name);
+        return value_incref(XS_NULL_VAL);
+    }
+    return xs_int_from_double(fn(v->f));
+}
+Value *builtin_floor(Interp *i, Value **args, int argc) {
+    (void)i; return to_whole(args, argc, floor, "floor");
+}
+Value *builtin_ceil(Interp *i, Value **args, int argc) {
+    (void)i; return to_whole(args, argc, ceil, "ceil");
+}
+Value *builtin_round(Interp *i, Value **args, int argc) {
+    (void)i;
+    if (argc > 1 && VAL_TAG(args[1]) == XS_INT && VAL_INT(args[1]) >= 0) {
+        Value *v = args[0];
+        double x = VAL_TAG(v) == XS_FLOAT ? v->f : VAL_TAG(v) == XS_INT ? (double)VAL_INT(v) : 0.0;
+        double scale = 1.0;
+        for (int64_t k = 0; k < VAL_INT(args[1]); k++) scale *= 10.0;
+        return xs_float(xs_round_away(x * scale) / scale);
+    }
+    return to_whole(args, argc, xs_round_away, "round");
+}
 
 Value *builtin_log(Interp *i, Value **args, int argc) {
     (void)i;
@@ -1564,6 +1580,129 @@ static Value *make_result_enum(const char *type_name, const char *variant, Value
     Value *ev = xs_calloc(1, sizeof(Value));
     ev->tag = XS_ENUM_VAL; ev->refcount = 1; ev->en = en;
     return ev;
+}
+
+Value *xs_make_result(const char *variant, Value *payload) {
+    Value *a[1] = { payload };
+    return make_result_enum(variant, variant, a, payload ? 1 : 0);
+}
+
+int xs_is_result(Value *v) {
+    if (!v || VAL_TAG(v) != XS_ENUM_VAL || !v->en || !v->en->variant ||
+        !v->en->type_name || strcmp(v->en->type_name, v->en->variant) != 0)
+        return 0;
+    const char *n = v->en->variant;
+    return !strcmp(n, "Ok") || !strcmp(n, "Err") || !strcmp(n, "Some");
+}
+
+static const char *const g_result_methods[] = {
+    "is_ok", "is_err", "is_some", "is_none", "unwrap", "expect",
+    "unwrap_or", "unwrap_or_else", "unwrap_err", "map", "map_err",
+    "and_then", "or_else", "ok", "err", NULL
+};
+
+int xs_is_result_method(const char *name) {
+    for (int k = 0; g_result_methods[k]; k++)
+        if (strcmp(g_result_methods[k], name) == 0) return 1;
+    return 0;
+}
+
+/* `expr?` and its handwritten-map cousin #{"_tag": "Err", ...} */
+int xs_result_is_err(Value *v) {
+    if (xs_is_result(v)) return strcmp(v->en->variant, "Err") == 0;
+    if (v && VAL_TAG(v) == XS_MAP) {
+        Value *t = map_get(v->map, "_tag");
+        return t && VAL_TAG(t) == XS_STR && strcmp(t->s, "Err") == 0;
+    }
+    return 0;
+}
+
+Value *xs_result_unwrap_ok(Value *v) {
+    if (xs_is_result(v) && strcmp(v->en->variant, "Ok") == 0)
+        return value_incref(v->en->arr_data && v->en->arr_data->len > 0
+                            ? v->en->arr_data->items[0] : XS_NULL_VAL);
+    if (v && VAL_TAG(v) == XS_MAP) {
+        Value *t = map_get(v->map, "_tag");
+        if (t && VAL_TAG(t) == XS_STR && strcmp(t->s, "Ok") == 0) {
+            Value *in = map_get(v->map, "_val");
+            return value_incref(in ? in : XS_NULL_VAL);
+        }
+    }
+    return value_incref(v);
+}
+
+Value *xs_result_method(Value *obj, const char *name, Value **args, int argc,
+                        XSCallFn call, void *ctx) {
+    if (!xs_is_result_method(name)) return NULL;
+    int is_res = xs_is_result(obj);
+    if (!is_res && VAL_TAG(obj) != XS_NULL) return NULL;
+    const char *var = is_res ? obj->en->variant : "None";
+    Value *inner = is_res && obj->en->arr_data && obj->en->arr_data->len > 0
+                   ? obj->en->arr_data->items[0] : XS_NULL_VAL;
+    int good = !strcmp(var, "Ok") || !strcmp(var, "Some");
+    Value *fn = argc > 0 ? args[0] : NULL;
+
+    if (!strcmp(name, "is_ok"))   return xs_bool(!strcmp(var, "Ok"));
+    if (!strcmp(name, "is_err"))  return xs_bool(!strcmp(var, "Err"));
+    if (!strcmp(name, "is_some")) return xs_bool(!strcmp(var, "Some"));
+    if (!strcmp(name, "is_none")) return xs_bool(!strcmp(var, "None"));
+    if (!strcmp(name, "unwrap") || !strcmp(name, "expect")) {
+        if (good) return value_incref(inner);
+        if (!strcmp(name, "expect") && argc > 0) {
+            char *m = value_str(args[0]);
+            xs_runtime_error(span_zero(), "ValueError", NULL, "%s", m);
+            free(m);
+        } else if (is_res) {
+            char *s = value_str(obj);
+            xs_runtime_error(span_zero(), "ValueError", NULL, "unwrap called on %s", s);
+            free(s);
+        } else {
+            xs_runtime_error(span_zero(), "ValueError", NULL, "unwrap called on None");
+        }
+        return value_incref(XS_NULL_VAL);
+    }
+    if (!strcmp(name, "unwrap_err")) {
+        if (!strcmp(var, "Err")) return value_incref(inner);
+        char *s = is_res ? value_str(obj) : xs_strdup("None");
+        xs_runtime_error(span_zero(), "ValueError", NULL, "unwrap_err called on %s", s);
+        free(s);
+        return value_incref(XS_NULL_VAL);
+    }
+    if (!strcmp(name, "unwrap_or"))
+        return value_incref(good ? inner : (argc > 0 ? args[0] : XS_NULL_VAL));
+    if (!strcmp(name, "unwrap_or_else")) {
+        if (good) return value_incref(inner);
+        if (!fn) return value_incref(XS_NULL_VAL);
+        return !strcmp(var, "Err") ? call(ctx, fn, &inner, 1) : call(ctx, fn, NULL, 0);
+    }
+    if (!strcmp(name, "map")) {
+        if (!good || !fn) return value_incref(obj);
+        Value *r = call(ctx, fn, &inner, 1);
+        Value *w = xs_make_result(var, r ? r : XS_NULL_VAL);
+        if (r) value_decref(r);
+        return w;
+    }
+    if (!strcmp(name, "map_err")) {
+        if (strcmp(var, "Err") || !fn) return value_incref(obj);
+        Value *r = call(ctx, fn, &inner, 1);
+        Value *w = xs_make_result("Err", r ? r : XS_NULL_VAL);
+        if (r) value_decref(r);
+        return w;
+    }
+    if (!strcmp(name, "and_then")) {
+        if (!good || !fn) return value_incref(obj);
+        return call(ctx, fn, &inner, 1);
+    }
+    if (!strcmp(name, "or_else")) {
+        if (good || !fn) return value_incref(obj);
+        return !strcmp(var, "Err") ? call(ctx, fn, &inner, 1) : call(ctx, fn, NULL, 0);
+    }
+    if (!strcmp(name, "ok"))
+        return !strcmp(var, "Ok") ? xs_make_result("Some", inner)
+                                  : value_incref(!strcmp(var, "Some") ? obj : XS_NULL_VAL);
+    if (!strcmp(name, "err"))
+        return !strcmp(var, "Err") ? xs_make_result("Some", inner) : value_incref(XS_NULL_VAL);
+    return NULL;
 }
 
 static Value *builtin_ok(Interp *interp, Value **args, int argc) {

@@ -20,6 +20,7 @@
 #include "core/value.h"
 #include "vm/vm.h"
 #include "vm/bytecode.h"
+#include "runtime/error.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,9 +146,25 @@ int tier2_run_until(VM *vm, int target_fc) {
             vm->single_step = 1;
             rc = vm_step_jit(vm);
         }
-        if (rc != 0) break;
+        if (rc != 0) {
+            /* An error raised inside a try that one of the frames we
+               drive is in: the step left it pending, so step once more
+               to let the VM unwind to the catch (running the defers on
+               the way). Any other error goes back to our caller. */
+            int catchable = 0;
+            if (g_xs_pending_throw)
+                for (int k = target_fc; k < vm->frame_count; k++)
+                    if (vm->frames[k].try_depth > 0) { catchable = 1; break; }
+            if (!catchable) break;
+            vm->single_step = 1;
+            rc = vm_step_jit(vm);
+            if (rc != 0) break;
+        }
     }
     vm->single_step = saved_ss;
+    /* an unwind that went past the compiled frame waiting on us took
+       that frame too: tell it, so it stops instead of carrying on */
+    if (rc == 0 && vm->frame_count < target_fc) rc = 1;
     return rc;
 }
 
@@ -373,6 +390,7 @@ static const char *jit_ir_op_name(IROp op) {
         case IR_NOP:          return "NOP";
         case IR_CALL:         return "CALL";
         case IR_RETURN:       return "RETURN";
+        case IR_TAIL_CALL:    return "TAIL_CALL";
         case IR_DUP:          return "DUP";
         case IR_MOVE:         return "MOVE";
         default:              return "?";

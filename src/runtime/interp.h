@@ -13,6 +13,10 @@
 typedef struct {
     const char *func_name;
     Span call_span;
+    /* try_depth and defers.len when the body started: a `return f()`
+       above either of them can't hand f to the trampoline, since the
+       call has to run inside that try, and before those defers */
+    int try_base, defer_base;
 } InterpFrame;
 
 /* control flow */

@@ -37,6 +37,11 @@ typedef struct CompilerScope {
     /* actor method state write-back */
     char                **actor_state_names;
     int                   actor_nstate;
+    /* `return f(...)` calls outside any try; they become TAIL_CALLs
+       once the body is done, if it turned out to have no defer */
+    int                   try_nest;
+    int                  *tail_pcs;
+    int                   n_tail, cap_tail;
 } CompilerScope;
 
 #define MAX_LOOP_DEPTH 64
@@ -608,6 +613,21 @@ static int compile_fn(Compiler *c, const char *name,
         INSTR_OPCODE(ch->code[ch->len - 1]) != OP_RETURN)
         emit(c, MAKE_A(OP_RETURN, 0, 0));
 
+    /* tail calls: none if anything has to run after the call returns */
+    if (fn_scope.n_tail > 0) {
+        int plain = 1;
+        for (int k = 0; k < ch->len && plain; k++) {
+            Opcode op = INSTR_OPCODE(ch->code[k]);
+            if (op == OP_DEFER_PUSH || op == OP_TRACE_RETURN) plain = 0;
+        }
+        for (int k = 0; plain && k < fn_scope.n_tail; k++) {
+            int pc = fn_scope.tail_pcs[k];
+            if (INSTR_OPCODE(ch->code[pc]) == OP_CALL)
+                ch->code[pc] = (ch->code[pc] & ~(Instruction)0xFF) | (Instruction)OP_TAIL_CALL;
+        }
+    }
+    free(fn_scope.tail_pcs);
+
     if (fn_scope.n_upvalues > 0) {
         inner->uv_descs = xs_malloc(
             (size_t)fn_scope.n_upvalues * sizeof(UVDesc));
@@ -900,6 +920,34 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             emit_const(c, xs_float(-n->unary.expr->lit_float.fval));
             break;
         }
+        if (strcmp(n->unary.op, "?") == 0) {
+            /* expr? : an Err leaves the function as its return value (so
+               defers and the rest of a return happen as usual), an Ok
+               gives its payload, anything else passes through */
+            compile_node(c, n->unary.expr, 1);
+            emit(c, MAKE_A(OP_DUP, 0, 0));
+            emit_a(c, OP_LOAD_GLOBAL, emit_global_name(c, "__xs_try_is_err"));
+            emit(c, MAKE_A(OP_SWAP, 0, 0));
+            emit(c, MAKE_B(OP_CALL, 0, 0, 1));
+            int ok_jump = emit_jump(c, OP_JUMP_IF_FALSE);
+            if (c->current->actor_state_names && c->current->actor_nstate > 0) {
+                for (int si = 0; si < c->current->actor_nstate; si++) {
+                    int slot = local_resolve(c->current, c->current->actor_state_names[si]);
+                    if (slot >= 0) {
+                        emit_a(c, OP_LOAD_LOCAL, 0);
+                        emit_a(c, OP_LOAD_LOCAL, slot);
+                        emit_a(c, OP_STORE_FIELD, emit_global_name(c, c->current->actor_state_names[si]));
+                    }
+                }
+            }
+            emit(c, MAKE_A(OP_RETURN, 0, 0));
+            patch_jump(c, ok_jump);
+            emit_a(c, OP_LOAD_GLOBAL, emit_global_name(c, "__xs_try_unwrap"));
+            emit(c, MAKE_A(OP_SWAP, 0, 0));
+            emit(c, MAKE_B(OP_CALL, 0, 0, 1));
+            if (!want_value) emit(c, MAKE_A(OP_POP, 0, 0));
+            return;
+        }
         compile_node(c, n->unary.expr, 1);
         if (strcmp(n->unary.op, "-") == 0)
             emit(c, MAKE_A(OP_NEG, 0, 0));
@@ -1171,6 +1219,19 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             compile_node(c, n->ret.value, 1);
         else
             emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+        {
+            CompilerScope *cs = c->current;
+            XSChunk *ch = &cs->proto->chunk;
+            if (n->ret.value && VAL_TAG(n->ret.value) == NODE_CALL &&
+                cs->try_nest == 0 && !cs->actor_state_names && ch->len > 0 &&
+                INSTR_OPCODE(ch->code[ch->len - 1]) == OP_CALL) {
+                if (cs->n_tail == cs->cap_tail) {
+                    cs->cap_tail = cs->cap_tail ? cs->cap_tail * 2 : 8;
+                    cs->tail_pcs = xs_realloc(cs->tail_pcs, (size_t)cs->cap_tail * sizeof(int));
+                }
+                cs->tail_pcs[cs->n_tail++] = ch->len - 1;
+            }
+        }
         /* actor method: write back state fields before returning */
         if (c->current->actor_state_names && c->current->actor_nstate > 0) {
             for (int si = 0; si < c->current->actor_nstate; si++) {
@@ -2582,6 +2643,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
            defer_finally; OP_DEFER_PUSH skips over it on the regular
            forward path. After the try body + catch, we explicitly
            OP_DEFER_RUN it so the finally fires on the success path too. */
+        c->current->try_nest++;
         int defer_jmp = -1;
         if (n->try_.finally_block) {
             defer_jmp = emit_jump(c, OP_DEFER_PUSH);
@@ -2626,6 +2688,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         if (n->try_.finally_block) {
             emit(c, MAKE_A(OP_DEFER_RUN, 0, 0));
         }
+        c->current->try_nest--;
         return;
     }
 

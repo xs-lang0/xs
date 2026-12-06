@@ -960,10 +960,25 @@ static void interp_push_frame(Interp *i, const char *func_name, Span span) {
     InterpFrame *f = &i->call_stack[i->call_stack_len++];
     f->func_name = func_name;
     f->call_span = span;
+    f->try_base = i->try_depth;
+    f->defer_base = i->defers.len;
 }
 
 static void interp_pop_frame(Interp *i) {
     if (i->call_stack_len > 0) i->call_stack_len--;
+}
+
+/* `return f()` may hand f to the caller's trampoline only when nothing
+   of this function is still open: no try around it (f's errors belong
+   to that catch) and no defers (they run after f returns) */
+static Value *interp_result_call(void *ctx, Value *fn, Value **args, int argc) {
+    return call_value((Interp *)ctx, fn, args, argc, "result");
+}
+
+static int interp_tail_ok(Interp *i) {
+    if (i->call_stack_len == 0) return 1;
+    InterpFrame *tf = &i->call_stack[i->call_stack_len - 1];
+    return i->try_depth == tf->try_base && i->defers.len == tf->defer_base;
 }
 
 Value *call_value(Interp *i, Value *callee, Value **args, int argc,
@@ -1255,6 +1270,8 @@ tail_call_entry: ;
         }
 
         int defer_base = i->defers.len;
+        if (i->call_stack_len > 0)
+            i->call_stack[i->call_stack_len - 1].defer_base = defer_base;
         Value *result = NULL;
         if (fn->body) {
             if (fn->is_generator) {
@@ -1810,6 +1827,13 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             if (sv) return value_incref(sv);
         }
         return value_incref(XS_NULL_VAL);
+    }
+
+    /* Result / Option values (and null as None): one implementation,
+       shared with the VM */
+    {
+        Value *rr = xs_result_method(obj, method, args, argc, interp_result_call, i);
+        if (rr) return rr;
     }
 
     /* Optional-style helpers usable on any value: null behaves as
@@ -4198,7 +4222,8 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         if (strcmp(method, "abs") == 0) {
             if (VAL_TAG(obj)==XS_FLOAT) return xs_float(fabs(obj->f));
             if (VAL_TAG(obj)==XS_BIGINT) return xs_bigint_val(bigint_abs(obj->bigint));
-            return xs_int(num_i<0?-num_i:num_i);
+            if (num_i < 0) return xs_safe_neg(num_i);
+            return xs_int(num_i);
         }
         if (strcmp(method, "pow") == 0) {
             double exp_v=(argc>0)?(VAL_TAG(args[0])==XS_INT?(double)VAL_INT(args[0]):args[0]->f):1.0;
@@ -4226,11 +4251,11 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         }
         if (strcmp(method, "floor") == 0) {
             if (VAL_TAG(obj)==XS_INT) return value_incref(obj);
-            return xs_int((int64_t)floor(obj->f));
+            return xs_int_from_double(floor(obj->f));
         }
         if (strcmp(method, "ceil") == 0) {
             if (VAL_TAG(obj)==XS_INT) return value_incref(obj);
-            return xs_int((int64_t)ceil(obj->f));
+            return xs_int_from_double(ceil(obj->f));
         }
         if (strcmp(method, "round") == 0) {
             /* Optional `digits` argument: x.round(2) keeps two decimal
@@ -4241,10 +4266,10 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 double v = (VAL_TAG(obj)==XS_INT) ? (double)VAL_INT(obj) : obj->f;
                 double scale = 1.0;
                 for (int k = 0; k < digits; k++) scale *= 10.0;
-                return xs_float(round(v * scale) / scale);
+                return xs_float(xs_round_away(v * scale) / scale);
             }
             if (VAL_TAG(obj)==XS_INT) return value_incref(obj);
-            return xs_int((int64_t)round(obj->f));
+            return xs_int_from_double(xs_round_away(obj->f));
         }
         if (strcmp(method, "to_int") == 0 || strcmp(method, "as_int") == 0) {
             return xs_int(num_i);
@@ -4793,12 +4818,14 @@ static Value *eval_binop(Interp *i, Node *n) {
         }
         if (op[0]=='/' && op[1]=='\0') {
             if (!b) { xs_runtime_error(n->span, "division by zero", NULL, "cannot divide by zero"); result=value_incref(XS_NULL_VAL); goto done; }
+            /* MIN / -1 is past 64 bits (and traps in C) */
+            if (b == -1) { result = xs_safe_neg(a); goto done; }
             result=xs_int(a/b); goto done;
         }
         if (op[0]=='%' && op[1]=='\0') {
             if (!b) { xs_runtime_error(n->span, "modulo by zero", NULL, "cannot take remainder with divisor zero"); result=value_incref(XS_NULL_VAL); goto done; }
             /* Truncated modulo (sign follows the dividend), matching C. */
-            result=xs_int(a % b); goto done;
+            result=xs_int(b == -1 ? 0 : a % b); goto done;
         }
         if (op[0]=='*' && op[1]=='*') {
             if (b < 0) { result=xs_float(pow((double)a,(double)b)); goto done; }
@@ -4806,6 +4833,7 @@ static Value *eval_binop(Interp *i, Node *n) {
         }
         if (op[0]=='/' && op[1]=='/') {
             if (!b) { xs_runtime_error(n->span, "division by zero", NULL, "cannot floor-divide by zero"); result=value_incref(XS_NULL_VAL); goto done; }
+            if (b == -1) { result = xs_safe_neg(a); goto done; }
             int64_t q = a / b;
             if ((a ^ b) < 0 && a % b != 0) q--; /* floor toward -inf */
             result=xs_int(q); goto done;
@@ -5696,6 +5724,9 @@ Value *interp_eval(Interp *i, Node *n) {
             if (i->cf.signal) return val;
         } else {
             val = EVAL(i, n->assign.value);
+            /* a throw (or return / break) out of the right-hand side
+               leaves the target as it was */
+            if (i->cf.signal) return val;
         }
         Value *result = val;
 
@@ -6551,7 +6582,7 @@ do_call: ;
     case NODE_RETURN: {
         /* Tail call optimization: if returning a plain call, signal CF_TAIL_CALL
            so call_value can loop instead of recursing */
-        if (n->ret.value && VAL_TAG(n->ret.value) == NODE_CALL) {
+        if (interp_tail_ok(i) && n->ret.value && VAL_TAG(n->ret.value) == NODE_CALL) {
             Node *cn = n->ret.value;
             Value *callee = EVAL(i, cn->call.callee);
             if (i->cf.signal) { value_decref(callee); return value_incref(XS_NULL_VAL); }
@@ -6867,6 +6898,12 @@ do_call: ;
             int fi=0;
             while (*c && *c!=':' && fi<127) first[fi++]=*c++;
             cls = env_get(i->env, first);
+            /* `M::Point { ... }` with M a module: the type is a member.
+               (An enum's members are variant constructors, not types.) */
+            if (cls && (VAL_TAG(cls) == XS_MAP || VAL_TAG(cls) == XS_MODULE)) {
+                Value *member = map_get(cls->map, type_name);
+                if (member && VAL_TAG(member) == XS_CLASS_VAL) cls = member;
+            }
         }
 
         if (cls && VAL_TAG(cls) == XS_CLASS_VAL) {
@@ -10580,7 +10617,7 @@ void interp_exec(Interp *i, Node *stmt) {
     }
 
     case NODE_RETURN: {
-        if (stmt->ret.value && VAL_TAG(stmt->ret.value) == NODE_CALL) {
+        if (interp_tail_ok(i) && stmt->ret.value && VAL_TAG(stmt->ret.value) == NODE_CALL) {
             Node *cn = stmt->ret.value;
             Value *callee = EVAL(i, cn->call.callee);
             if (i->cf.signal) { value_decref(callee); break; }
