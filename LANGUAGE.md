@@ -806,21 +806,29 @@ Guard the divisor or wrap the operation in `try`/`catch`.
 
 ### Float-to-Integer Conversion
 
-`int(x)` truncates toward zero (not rounding):
+`int(x)` truncates toward zero (not rounding). `floor`, `ceil` and `round` also give ints; `round` goes half away from zero. All four are exact past 64 bits, and NaN or infinity stays a float for the rounding functions (`int()` raises a `TypeError` on them).
 
 ```xs
 println(int(3.9))                -- 3
 println(int(-3.9))               -- -3
+println(round(2.5))              -- 3
+println(round(-2.5))             -- -3
+println(floor(-2.5))             -- -3
+println(int(1e20))               -- 100000000000000000000
+println(round(2.567, 2))         -- 2.57  (with a digit count it stays a float)
 ```
 
 ### Integer Overflow
 
-Automatically promotes to arbitrary-precision bigint:
+Ints are 64-bit, and a result that doesn't fit becomes an arbitrary-precision integer instead of wrapping. It is still an `int` (`type()` says so), every operator works on it, and it turns back into a plain int once it fits again. This holds on every backend, the transpilers included.
 
 ```xs
 let max = 9223372036854775807    -- 2^63 - 1
-println(max + 1)                 -- 9223372036854775808 (bigint)
+println(max + 1)                 -- 9223372036854775808
 println(2 ** 100)                -- 1267650600228229401496703205376
+println(-(-max - 1))             -- 9223372036854775808
+println((2 ** 100) // 3 % 7)     -- 4
+println(type(2 ** 100))          -- int
 ```
 
 ---
@@ -1280,6 +1288,10 @@ fn is_odd(n) {
 ```
 
 Variables aren't hoisted. A function can use a top-level variable declared anywhere in the file, but calling it before that declaration has run is an error ("name is not defined").
+
+### Tail Calls
+
+`return f(...)` reuses the current frame when nothing in the function is left to run after the call: it isn't inside a `try`, and the function has no `defer`. Recursion written that way runs in constant stack on the interpreter, the VM and the JIT, so `is_even(1000000)` above is fine. The `--emit c` / `js` / `wasm` output makes it an ordinary call, bounded by the target's stack.
 
 ### Function Overloading
 
@@ -2058,6 +2070,8 @@ example()
 -- finished: done
 ```
 
+A function's defers run after a `return f(...)` call has finished, and before an error (a `throw` or a runtime error such as dividing by zero) leaves the function, whether something further up catches it or not. A `try` only catches what happens inside it: `try { return f() } catch e { ... }` catches errors from `f`. If the right side of `x = f()` throws, `x` keeps its old value.
+
 ### When to Use What
 
 | Mechanism | Catchable? | Use case |
@@ -2543,7 +2557,7 @@ loop {
 
 | Function | Description |
 |----------|-------------|
-| `int(val)` / `i64(val)` | Convert to integer (truncates floats toward zero) |
+| `int(val)` / `i64(val)` | Convert to integer: floats truncate toward zero, `true`/`false` give 1/0, and strings take what an int literal takes (a sign, `0x` / `0b` / `0o`, blanks around it), growing past 64 bits as needed. Anything else is a `ValueError` (bad string) or `TypeError` |
 | `float(val)` / `f64(val)` | Convert to float |
 | `str(val)` | Convert to string |
 | `bool(val)` | Convert to boolean |
@@ -2553,6 +2567,8 @@ loop {
 ```xs
 println(int(3.9))                -- 3  (toward zero)
 println(int(-3.9))               -- -3
+println(int(" 0x1F "))           -- 31
+println(int("010"))              -- 10  (decimal; octal is 0o10)
 println(chr(65))                 -- A
 println(ord("A"))                -- 65
 println(str(42))                 -- "42"
@@ -2568,9 +2584,9 @@ println(float(10))               -- 10.0
 | `max(a, b)` | Maximum of two values |
 | `pow(base, exp)` | Power |
 | `sqrt(x)` | Square root |
-| `floor(x)` | Floor |
-| `ceil(x)` | Ceiling |
-| `round(x)` | Round to nearest |
+| `floor(x)` | Largest int not above `x` |
+| `ceil(x)` | Smallest int not below `x` |
+| `round(x)` / `round(x, n)` | Nearest int, halves away from zero; with `n`, a float rounded to `n` decimals |
 | `log(x)` | Natural logarithm |
 | `sin(x)` `cos(x)` `tan(x)` | Trig functions (radians) |
 
@@ -2634,16 +2650,54 @@ println(reduce([1, 2, 3], fn(a, b) { a + b }, 0))  -- 6
 |----------|-------------|
 | `copy(val)` / `clone(val)` | Shallow copy of a value |
 
-### Result / Option Constructors
+### Result / Option
+
+`Ok(v)` and `Err(e)` make results, `Some(v)` an option that holds a value; `None()` is `null`, and a `None` pattern matches `null`.
 
 ```xs
 println(Ok(42))                  -- Ok(42)
 println(Err("bad"))              -- Err(bad)
 println(Some(10))                -- Some(10)
 println(None())                  -- null
+println(type(Ok(1)))             -- Ok
+
+match find(users, id) {
+    Some(u) => println(u.name)
+    None    => println("no such user")
+}
 ```
 
-These are used for explicit result / option values you can `match` on.
+Methods (on `null` they treat it as `None`):
+
+| Method | Result |
+|--------|--------|
+| `is_ok()` `is_err()` `is_some()` `is_none()` | which kind it is |
+| `unwrap()` | the value inside `Ok` / `Some`; on `Err` / `None` a `ValueError` |
+| `expect(msg)` | like `unwrap`, with `msg` as the error message |
+| `unwrap_err()` | the error inside `Err` |
+| `unwrap_or(d)` / `unwrap_or_else(f)` | the value, or `d` / `f(err)` |
+| `map(f)` / `map_err(f)` | applies `f` to the value / the error, keeps the wrapper |
+| `and_then(f)` | `f(value)`, which returns a new result; errors pass through |
+| `or_else(f)` | `f(err)` for an `Err`, `f()` for `None`; values pass through |
+| `ok()` / `err()` | `Some(value)` / `Some(err)`, or `null` |
+
+The postfix `?` operator unwraps an `Ok`, and on an `Err` returns it from the enclosing function right away (defers still run). It works on any enum with `Ok` / `Err` variants.
+
+```xs
+fn parse_port(s) {
+    let n = int(s)
+    if n < 1 or n > 65535 { return Err("bad port {s}") }
+    return Ok(n)
+}
+
+fn address(host, port) {
+    let p = parse_port(port)?
+    return Ok("{host}:{p}")
+}
+
+println(address("localhost", "8080"))   -- Ok(localhost:8080)
+println(address("localhost", "99999"))  -- Err(bad port 99999)
+```
 
 ### String Formatting
 
@@ -3584,9 +3638,12 @@ The WASM binary is ~650KB and loads in under a second. It powers the playground 
 ```bash
 xs --emit js script.xs     # transpile to JavaScript
 xs --emit c script.xs      # transpile to C
+xs --emit wasm script.xs   # transpile to a standalone WebAssembly module
 ```
 
-The JS transpiler maps XS constructs to idiomatic JavaScript: classes become JS classes, pattern matching becomes if/else chains, channels become array-backed queues, and builtins like `str()`, `len()`, `type()` map to their JS equivalents. The output runs in any browser or Node.js.
+The JS transpiler maps XS constructs to idiomatic JavaScript: classes become JS classes, pattern matching becomes if/else chains, channels become array-backed queues, and builtins like `str()`, `len()`, `type()` map to their JS equivalents. The output runs in any browser or Node.js. The C output builds with gcc and clang (MinGW included), and the WebAssembly module runs under any WASI runtime.
+
+All three pass the conformance suite with the interpreter's output. The differences that remain: tail calls are ordinary calls there (see Tail Calls), and JavaScript has one number type, so an integral float prints like an int under `--emit js` (`7.0` as `7`).
 
 ---
 

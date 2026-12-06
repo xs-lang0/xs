@@ -44,6 +44,8 @@ AST-level runtime hooks. Pass `--interp` to force it.
 | Multi-shot effects (resume called more than once) | partial: VM and JIT replay correctly; the tree-walker still returns the resume's first value. Use `--vm` or `--jit` for cartesian-product effect arms. |
 | Concurrency (spawn, async/await, channels, actors, nurseries) | works |
 | Error handling (try/catch/finally, throw, defer) | works |
+| Result / Option (`Ok` / `Err` / `Some`, their methods, postfix `?`) | works |
+| Tail calls (`return f(...)` reuses the frame) | works |
 | Modules and imports | works |
 | List/map comprehensions | works |
 | Pipe operator | works |
@@ -83,6 +85,8 @@ Use `--vm` flag. Full feature parity with the interpreter (except reactive bindi
 | Concurrency (spawn, channels, actors, async/await, nursery) | works |
 | Algebraic effects (perform/handle/resume) | works |
 | Error handling (try/catch/finally, throw, defer) | works |
+| Result / Option (`Ok` / `Err` / `Some`, their methods, postfix `?`) | works |
+| Tail calls (`return f(...)` reuses the frame) | works |
 | Modules and imports | works |
 | List/map comprehensions | works |
 | Pipe operator | works |
@@ -118,14 +122,16 @@ Recursive calls stay in native code through a small dispatcher
 Supported opcodes (from `op_supported` in `src/jit/ra_lower.c`):
 the full bytecode set, modulo the `OP_STORE_GLOBAL` write of a local
 captured by an inner closure (shadow-model guard). Control-flow ops
-(`OP_YIELD`, `OP_THROW`, `OP_TAIL_CALL`, `OP_AWAIT`, `OP_SPAWN`, the
-`OP_EFFECT_*` family, the `OP_DEFER_*` family) and the actor /
-module / kwarg / import set lower through the `vm_step_jit` deopt
-trampoline rather than full native code, so calling code stays in
-tier-2 across `actor.method()`, `import math`, generators, etc. A
-function that uses `defer` itself runs on the VM: each defer pushes
-a closure, which the linear stack model doesn't follow. Its callers
-still compile. No template-JIT middle tier.
+(`OP_YIELD`, `OP_THROW`, `OP_AWAIT`, `OP_SPAWN`, the `OP_EFFECT_*`
+family, a `try`'s `finally`) and the actor / module / kwarg / import
+set lower through the `vm_step_jit` deopt trampoline rather than full
+native code, so calling code stays in tier-2 across `actor.method()`,
+`import math`, generators, etc. Functions with `defer` compile: the
+defer is registered by a VM step and the code jumps over the deferred
+block, which the VM runs when the function returns or unwinds. A tail
+call hands the locals back and lets the VM put the callee's frame in
+place of the caller's, so deep `return f(...)` recursion runs in
+constant stack here too. No template-JIT middle tier.
 
 | Feature | Status |
 |---------|--------|
@@ -137,7 +143,9 @@ still compile. No template-JIT middle tier.
 | Closure upvalue ops in native | works |
 | Recursive call re-entry via `jit_entry` | works |
 | Refcount-pair peephole | works |
-| Control-flow ops (THROW, TAIL_CALL, AWAIT, YIELD, SPAWN, EFFECT_*, DEFER_*) | deopt trampoline |
+| Functions with `defer` | works |
+| Tail calls (frame reuse) | works |
+| Control-flow ops (THROW, AWAIT, YIELD, SPAWN, EFFECT_*, a try's finally) | deopt trampoline |
 
 Observed numbers on a Linux x86-64 box:
 
@@ -172,7 +180,8 @@ diffs the three outputs.
 | Generators (`fn*`, `yield`, `g.next()`) | works (eager array fill) |
 | Async / await / spawn / nursery | works (sequential resolution) |
 | `try` / `catch` as expression, `defer` on throw + return | works |
-| Bigint with arbitrary precision | works (decimal-string add/mul, overflow promotion) |
+| Ints past 64 bits | works (every operator; results that fit become ints again) |
+| Result / Option (`Ok` / `Err` / `Some`, methods, postfix `?`) | works |
 | Cross-file `use "./mod.xs"` (alias + selective destructure) | works |
 | Stdlib `import` (math/json/fs/time) | works |
 | Algebraic effects (single-shot) | works (setjmp/longjmp; the arms compile to an ordinary closure) |
@@ -197,10 +206,13 @@ Conformance suite: **18 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT 
 | Algebraic effects (perform/handle, handlers that don't resume) | works |
 | Top-level `await` (assertion wrappers auto-async-wrap) | works |
 | Generators, including user-defined ones that shadow builtin `range` | works |
+| Ints past 2^53 (BigInt, back to a number when they fit) | works |
+| Result / Option (`Ok` / `Err` / `Some`, methods, postfix `?`) | works |
 | Concurrency | partial |
-| Postfix `?` try-operator | not yet -- use `--vm` |
 | Reactive `bind`, wrapping decorators | refused with a clear error |
-| Everything else | rough |
+| Floats with an integral value | print like ints (`7.0` as `7`): JS has one number type |
+
+Conformance suite: **18 / 18 PASS** under Node, and the regression corpus matches the interpreter.
 
 ## WebAssembly
 
@@ -229,19 +241,19 @@ methods, higher-order array methods (`.map` / `.filter` / `.reduce`
 / `.fold` / `.each` / `.some` / `.every` / `.find` / `.sort_with`
 / `.flat_map` / `.group_by` / `.partition` / `.sum` / `.product`
 / `.min_by` / `.max_by` / `.count`), string iteration (`.chars` /
-`.bytes` / `.lines` / `.graphemes`), 64-bit ints like the other backends,
-stdlib `import` (math / json / fs / time), cross-file `use "..."`
-with `as` rename and selective destructure, reactive `bind`
-(one-shot, no recompute).
-
-Past 64 bits a value becomes a decimal-string bigint, as on the C
-target, and those bigints only add, multiply, compare for equality
-and print.
+`.bytes` / `.lines` / `.graphemes`), 64-bit ints that grow past 64
+bits like on the other backends (every operator, exact float
+conversion and printing), Result / Option with `?`, stdlib `import`
+(math / json / fs / time), cross-file `use "..."` with `as` rename and
+selective destructure, reactive `bind` (one-shot, no recompute). A
+`throw` stops the code after it, unwinds to the nearest `catch` (running
+defers), and when nothing catches it the module prints `uncaught: ...`
+and exits with status 1.
 
 Conformance suite: **18 / 18 PASS** under `wasmtime`, matching
-interpreter / VM / JIT output byte-for-byte. The `make wasm` runtime
-build remains the production browser path; `--emit wasm` is a viable
-AOT path for programs that stay inside 64-bit ints.
+interpreter / VM / JIT output byte-for-byte, and the regression corpus
+does too. The `make wasm` runtime build remains the production browser
+path; `--emit wasm` is the AOT path.
 
 ## Tooling
 
@@ -294,7 +306,9 @@ regression layers under wasmtime.
 
 - Interpreter has a 500-frame call-depth cap (`XS_MAX_DEPTH` overrides).
   Hitting it throws `StackOverflow`; switch to the VM if you're
-  recursing deep.
+  recursing deep. Tail calls (`return f(...)` outside a `try`, in a
+  function without `defer`) don't count against it on the interpreter,
+  VM or JIT. The transpilers make them ordinary calls.
 - `{` inside `"..."` is interpolation. For literal braces use a
   backtick raw string: `` `{"a": 1}` ``. `{{` collapses to one `{`
   but the contents are still parsed as an expression.
@@ -305,9 +319,6 @@ regression layers under wasmtime.
 - `.upper()` / `.lower()` are ASCII-only. Strings are byte-indexed;
   multi-byte UTF-8 round-trips through everything that doesn't need
   case mapping.
-- `--emit wasm` only handles arithmetic and direct calls. Use
-  `--emit c` for AOT, or the runtime build (`xs-browser.wasm`) for
-  the browser.
 - Effects on the JS target lower through generator delegation
   (`yield*`); the handle body itself runs inside a `function*()` so
   bare `yield` no longer escapes the wrapper. `perform` outside a
@@ -315,11 +326,9 @@ regression layers under wasmtime.
 - Effects on the C target run single-shot via setjmp/longjmp, with the
   handler arms compiled as an ordinary closure so the output builds
   with gcc and clang alike. Multi-shot resume on `--emit c` still needs
-  full delimited continuations; tracked for v1.3.
-- Effects on the WASM transpiler (`--emit wasm`) trap with `wasm
-  'unreachable'` on `perform`. The runtime build (`make wasm` / `xs.wasm`)
-  is the path for browser execution; `--emit wasm` covers the AOT
-  arithmetic / direct-call subset only.
+  full delimited continuations.
+- Effects on the WASM transpiler (`--emit wasm`) lower through generator
+  dispatch, single-shot like the C target.
 - `XS_GC_CONCURRENT=1` moves GC sweep onto a worker thread; off by
   default.
 - JIT covers actor protos via the deopt trampoline (1.2.0+). x86-64

@@ -1,5 +1,81 @@
 # Changelog
 
+## 1.3.0
+
+The release where every backend agrees. The interpreter, VM, JIT and
+the C, JS and WASM transpilers now run the conformance suite and the
+whole regression corpus with the same output, on Linux, macOS (arm64)
+and Windows, with gcc and clang.
+
+### Added
+
+- `xs build --everywhere`: one file that is a Windows exe, a POSIX
+  shell script and an HTML page at once, carrying the program and an
+  xs runtime per platform. `xs game.exe` / `xs run game.exe` start such
+  programs (through wine on Linux / macOS for a Windows exe).
+- Result / Option: `Ok`, `Err` and `Some` print as `Ok(42)`, and their
+  methods (`unwrap`, `expect`, `unwrap_or`, `unwrap_or_else`,
+  `unwrap_err`, `map`, `map_err`, `and_then`, `or_else`, `ok`, `err`,
+  `is_ok` and friends) work on every backend; `None()` is null and a
+  `None` pattern matches null. The postfix `?` works everywhere too.
+- Tail calls: `return f(...)` reuses the frame on the VM and the JIT,
+  as it did in the interpreter, so deep tail recursion runs in
+  constant stack.
+- `floor`, `ceil` and `round` as plain functions on every backend;
+  `round(x, n)` keeps `n` decimals.
+- Release CI builds Linux aarch64, macOS arm64 and macOS x86-64.
+
+### Changed
+
+- Ints past 64 bits support every operator on every backend (the C
+  and WASM targets only had `+`, `*` and `==`), print the same, and
+  turn back into plain ints once they fit. `type()` says `int`.
+- `int()` follows one rule everywhere: floats truncate exactly (a
+  bigint past 64 bits), strings take what an int literal takes (sign,
+  `0x` / `0b` / `0o`, surrounding blanks) and grow past 64 bits, and
+  bad input raises `ValueError` / `TypeError`. `"010"` is 10, not 8.
+- `floor` / `ceil` / `round` give ints in every form (the method, the
+  function, `math.`); `round` goes half away from zero, exactly.
+- Functions that use `defer` compile on the JIT instead of running on
+  the VM.
+- A type prints as `<struct Point>` / `<class Pet>` / `<enum Color>`
+  and instances in declaration order on every backend; `module M {}`
+  and enums work under `--emit c` and `--emit wasm`; WASM ints are
+  64-bit.
+- The VM hoists top-level functions like the interpreter; bitwise
+  operators require ints; `x op= v` means `x = x op v` everywhere.
+- Functions from a `use`d file resolve names against that file;
+  `[v; n]` takes any expression for `n`; `input()` returns null at end
+  of input.
+- `lib.Type { ... }` and `M::Type { ... }` build a struct from another
+  file or module.
+
+### Fixed
+
+- WASM: a `throw` stopped nothing and the code after it ran; it now
+  unwinds to the catch (running defers) and an uncaught one exits 1.
+  Maps lost entries past 8, `int()` and `floor` of large floats
+  trapped, the minimum int printed as garbage, a float literal pattern
+  compared as an int, and `f()` called a top-level `f` instead of the
+  parameter `f`.
+- C: a call through a parameter named like a top-level function called
+  the function; `?` skipped the function's defers.
+- JS: `Ok` / `Err` / `Some` didn't exist, a bare variant pattern
+  (`Circle(r)`) never matched, `.abs()` failed on big ints.
+- Native: `MIN / -1` and `MIN % -1` crashed with SIGFPE; `abs(MIN)` and
+  `-MIN` overflowed; `floor` / `round` of a float past 2^63 gave MIN.
+- A runtime error caught one frame up skipped the callee's defers; a
+  `return` from inside a `try` left later uncaught errors unreported;
+  the interpreter let `try { return f() } catch` miss `f`'s errors,
+  ran defers before a returned call instead of after, and set `x` to
+  null when the right side of `x = f()` threw.
+- JIT: an error caught by a VM-run callee ended the program; the
+  error exit freed locals and then stored them back into the frame;
+  deep recursion wrote past the VM stack.
+- A closure's proto was read after being freed at exit.
+- The C output builds on Windows (MinGW) and macOS again, and with
+  clang; MinGW's `round()` rounded 0.49999999999999994 up.
+
 ## 1.2.32
 
 Transpilers gain a small post-pass that strips block / line comments
