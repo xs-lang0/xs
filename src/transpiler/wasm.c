@@ -400,8 +400,9 @@ static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
 #define RT_STRUCT_FNAME  (NUM_IMPORTS + 90)
 #define RT_OBJ_TO_STR    (NUM_IMPORTS + 91)
 #define RT_INT_OP        (NUM_IMPORTS + 92)
+#define RT_UNCAUGHT      (NUM_IMPORTS + 93)
 
-#define NUM_RT_FUNCS     93
+#define NUM_RT_FUNCS     94
 #define USER_FUNC_BASE   (NUM_IMPORTS + NUM_RT_FUNCS)
 
 /* ========================================================================
@@ -746,6 +747,7 @@ typedef struct {
     int              in_loop;       /* whether we are inside a loop */
     int              break_depth;   /* br depth for break (from body) */
     int              continue_depth; /* br depth for continue (from body) */
+    int              no_err_check;  /* >0 inside a try body kept in this fn */
     void            *fn_infos;      /* FuncInfo array for closure capture info */
     int              cur_fn_idx;    /* index of function being compiled (-1 for main) */
     TopBindings     *top_bindings;  /* top-level var/let/const -> global idx */
@@ -758,6 +760,7 @@ typedef struct {
 
 static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
 static void compile_stmt(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
+static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
 static int arity_to_type(int arity);
 static void compile_block(Node *block, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
 static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
@@ -1650,7 +1653,49 @@ static int wasm_method_takes_self(CompilerCtx *ctx, int fn_idx) {
     return p0 && strcmp(p0, "self") == 0;
 }
 
+/* Leave the function if an error is in flight (see compile_stmt). */
+static void emit_err_exit(WasmBuf *code, CompilerCtx *ctx) {
+    emit_global_get(code, GLOBAL_ERR_FLAG);
+    buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_VOID);
+    if (ctx->cur_fn_idx < 0) {
+        emit_i32(code, 0);
+        emit_call(code, RT_UNCAUGHT);
+        buf_byte(code, OP_DROP);
+        buf_byte(code, OP_RETURN);
+    } else {
+        emit_null(code);
+        buf_byte(code, OP_RETURN);
+    }
+    buf_byte(code, OP_END);
+}
+
+static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
+
+/* Calls and operators can raise; check right after them, so the rest
+   of the expression (`println(f())` printing f's null) doesn't run. */
 static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
+    compile_expr_raw(node, code, locals, ctx);
+    if (!node || ctx->no_err_check) return;
+    switch (VAL_TAG(node)) {
+    case NODE_CALL:
+        /* `(fn() { ... })()` is how try and defer bodies run; the code
+           around them looks at the error itself */
+        if (node->call.callee && VAL_TAG(node->call.callee) == NODE_LAMBDA) break;
+        emit_err_exit(code, ctx);
+        break;
+    case NODE_METHOD_CALL: case NODE_INDEX:
+        emit_err_exit(code, ctx);
+        break;
+    case NODE_BINOP:
+        if (strcmp(node->binop.op, "and") != 0 && strcmp(node->binop.op, "or") != 0 &&
+            strcmp(node->binop.op, "&&") != 0 && strcmp(node->binop.op, "||") != 0)
+            emit_err_exit(code, ctx);
+        break;
+    default: break;
+    }
+}
+
+static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!node) {
         emit_null(code);
         return;
@@ -2487,20 +2532,97 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 emit_call(code, RT_VAL_TO_STR);
                 break;
             }
-            if (strcmp(name, "int") == 0 && nargs >= 1) {
-                /* Convert to int: get the i32 payload */
+            if (strcmp(name, "int") == 0 && nargs >= 1 &&
+                funcs_find(ctx->funcs, "__xs_int") >= 0) {
+                /* ints as they are, floats truncated exactly (past 64
+                   bits too), digit strings parsed, bools as 0 / 1 */
                 compile_expr(node->call.args.items[0], code, locals, ctx);
-                emit_call(code, RT_VAL_I32);
+                emit_call(code, USER_FUNC_BASE + funcs_find(ctx->funcs, "__xs_int"));
+                break;
+            }
+            /* the defer wrapper (wasm_lower_defers): park an in-flight
+               error while the deferred closures run, then put it back */
+            if (strcmp(name, "__xs_f2i") == 0 && nargs == 1) {
+                /* truncate a float below 2^63 to an int cell */
+                int fv = locals_add(locals, "__f2i");
+                int cell = locals_add(locals, "__f2ic");
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_local_set(code, fv);
                 emit_i32(code, TAG_INT);
-                /* swap: we need (tag, payload) order for val_new */
-                /* Easier: just dup and call */
-                {
-                    int tmp = locals_add(locals, "__cvt");
-                    emit_local_set(code, tmp);
-                    emit_i32(code, TAG_INT);
-                    emit_local_get(code, tmp);
-                    emit_call(code, RT_VAL_NEW);
+                emit_local_get(code, fv);
+                emit_call(code, RT_VAL_F64);
+                buf_byte(code, 0xB0); /* i64.trunc_f64_s */
+                buf_byte(code, 0xA7); /* i32.wrap_i64 */
+                emit_call(code, RT_VAL_NEW);
+                emit_local_tee(code, cell);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                emit_local_get(code, fv);
+                emit_call(code, RT_VAL_F64);
+                buf_byte(code, 0xB0);
+                buf_byte(code, 0x37); buf_leb128_u(code, 3); buf_leb128_u(code, 0); /* i64.store */
+                emit_local_get(code, cell);
+                break;
+            }
+            if (strcmp(name, "__xs_bi_from_str") == 0 && nargs == 1) {
+                int sv = locals_add(locals, "__bis");
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_local_tee(code, sv);
+                emit_call(code, RT_VAL_I32);
+                emit_local_get(code, sv);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+                emit_call(code, RT_BIGINT_NEW);
+                break;
+            }
+            if (strcmp(name, "__xs_err_hold") == 0 && nargs == 0) {
+                emit_global_get(code, GLOBAL_ERR_FLAG);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+                emit_i32(code, 0);
+                emit_global_set(code, GLOBAL_ERR_FLAG);
+                emit_i32(code, TAG_INT);
+                emit_global_get(code, GLOBAL_ERR_VAL);
+                emit_call(code, RT_VAL_NEW);
+                buf_byte(code, OP_ELSE);
+                emit_null(code);
+                buf_byte(code, OP_END);
+                break;
+            }
+            if (strcmp(name, "__xs_err_rethrow") == 0 && nargs == 1) {
+                int hv = locals_add(locals, "__errh");
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_local_tee(code, hv);
+                emit_call(code, RT_VAL_TAG);
+                emit_i32(code, TAG_INT);
+                buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_VOID);
+                emit_local_get(code, hv);
+                emit_call(code, RT_VAL_I32);
+                emit_global_set(code, GLOBAL_ERR_VAL);
+                emit_i32(code, 1);
+                emit_global_set(code, GLOBAL_ERR_FLAG);
+                buf_byte(code, OP_END);
+                emit_null(code);
+                break;
+            }
+            if ((strcmp(name, "floor") == 0 || strcmp(name, "ceil") == 0) && nargs == 1) {
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_call(code, name[0] == 'f' ? RT_VAL_FLOOR : RT_VAL_CEIL);
+                break;
+            }
+            if (strcmp(name, "round") == 0 && (nargs == 1 || nargs == 2) &&
+                funcs_find(ctx->funcs, "__xs_round") >= 0) {
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                if (nargs == 2) {
+                    compile_expr(node->call.args.items[1], code, locals, ctx);
+                    emit_call(code, USER_FUNC_BASE + funcs_find(ctx->funcs, "__xs_round_to"));
+                } else {
+                    emit_call(code, USER_FUNC_BASE + funcs_find(ctx->funcs, "__xs_round"));
                 }
+                break;
+            }
+            if (strcmp(name, "abs") == 0 && nargs == 1) {
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_call(code, RT_VAL_ABS);
                 break;
             }
             if (strcmp(name, "float") == 0 && nargs >= 1) {
@@ -2515,6 +2637,11 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 emit_local_get(code, fv);
                 emit_call(code, RT_VAL_TAG);
                 emit_i32(code, TAG_BOOL);
+                buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_I32_OR);
+                emit_local_get(code, fv);
+                emit_call(code, RT_VAL_TAG);
+                emit_i32(code, TAG_BIGINT);
                 buf_byte(code, OP_I32_EQ);
                 buf_byte(code, OP_I32_OR);
                 buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
@@ -2774,6 +2901,8 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
                 lookup_name = ol_mangled;
             }
             int fidx = funcs_find(ctx->funcs, lookup_name);
+            /* a parameter or local of the same name shadows the fn */
+            if (fidx >= 0 && locals_find(locals, name) >= 0) fidx = -1;
             if (fidx >= 0 && !is_capture_call) {
                 int callee_has_captures = 0;
                 int callee_arity = -1;
@@ -3713,6 +3842,17 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
         if (strcmp(method, "floor") == 0 && nargs == 0) {
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_call(code, RT_VAL_FLOOR);
+            break;
+        }
+        if (strcmp(method, "round") == 0 && nargs <= 1 &&
+            funcs_find(ctx->funcs, "__xs_round") >= 0) {
+            compile_expr(node->method_call.obj, code, locals, ctx);
+            if (nargs == 1) {
+                compile_expr(node->method_call.args.items[0], code, locals, ctx);
+                emit_call(code, USER_FUNC_BASE + funcs_find(ctx->funcs, "__xs_round_to"));
+            } else {
+                emit_call(code, USER_FUNC_BASE + funcs_find(ctx->funcs, "__xs_round"));
+            }
             break;
         }
         if (strcmp(method, "ceil") == 0 && nargs == 0) {
@@ -5679,7 +5819,9 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
         /* Emit try body, check error flag, branch to catch */
         emit_i32(code, 0);
         emit_global_set(code, GLOBAL_ERR_FLAG);
+        ctx->no_err_check++;
         compile_block_expr(node->try_.body, code, locals, ctx);
+        ctx->no_err_check--;
         /* Check if error was thrown */
         int try_result = locals_add(locals, "__try_r");
         emit_local_set(code, try_result);
@@ -5904,7 +6046,8 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
             emit_call(code, RT_VAL_TRUTHY);
             break;
         case 1: /* float */
-            emit_int_val(code, (int32_t)pat->pat_lit.fval);
+            emit_f64_const(code, pat->pat_lit.fval);
+            emit_call(code, RT_VAL_NEW_F64);
             emit_call(code, RT_VAL_EQ);
             emit_call(code, RT_VAL_TRUTHY);
             break;
@@ -6075,19 +6218,67 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
             vtag = enum_variant_tag(ctx->enums, pat->pat_enum.path);
         }
         if (vtag >= 0) {
+            /* only an array has the slots to look at: anything else
+               (null, an int, ...) just doesn't match */
             emit_local_get(code, subject_local);
             emit_call(code, RT_VAL_TAG);
             emit_i32(code, TAG_ARRAY);
             buf_byte(code, OP_I32_EQ);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+            emit_local_get(code, subject_local);
+            emit_call(code, RT_ARR_LEN);
+            emit_i32(code, 2);
+            buf_byte(code, OP_I32_GE_S);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
             emit_local_get(code, subject_local);
             emit_int_val(code, 1);
             emit_call(code, RT_ARR_GET);
             emit_call(code, RT_VAL_I32);
             emit_i32(code, vtag);
             buf_byte(code, OP_I32_EQ);
-            buf_byte(code, OP_I32_AND);
+            const char *pv = pat->pat_enum.path;
+            if (!strcmp(pv, "Ok") || !strcmp(pv, "Err") || !strcmp(pv, "Some")) {
+                char mk[32];
+                snprintf(mk, sizeof mk, "\x1e\x01\x1e%s", pv);
+                int ml = 0;
+                int moff = strtab_add_with_len(ctx->strtab, mk, &ml);
+                emit_local_get(code, subject_local);
+                emit_int_val(code, 0);
+                emit_call(code, RT_ARR_GET);
+                emit_str_val(code, moff, ml);
+                emit_call(code, RT_VAL_EQ);
+                emit_call(code, RT_VAL_TRUTHY);
+                buf_byte(code, OP_I32_AND);
+            } else {
+                /* and a variant of some other enum isn't a Result value
+                   that happens to share its ordinal */
+                static const char *const rv[3] = { "Ok", "Err", "Some" };
+                for (int k = 0; k < 3; k++) {
+                    char mk[32];
+                    snprintf(mk, sizeof mk, "\x1e\x01\x1e%s", rv[k]);
+                    int ml = 0;
+                    int moff = strtab_add_with_len(ctx->strtab, mk, &ml);
+                    emit_local_get(code, subject_local);
+                    emit_int_val(code, 0);
+                    emit_call(code, RT_ARR_GET);
+                    emit_str_val(code, moff, ml);
+                    emit_call(code, RT_VAL_EQ);
+                    emit_call(code, RT_VAL_TRUTHY);
+                    buf_byte(code, OP_I32_EQZ);
+                    buf_byte(code, OP_I32_AND);
+                }
+            }
+            buf_byte(code, OP_ELSE);
+            emit_i32(code, 0);
+            buf_byte(code, OP_END);
+            buf_byte(code, OP_ELSE);
+            emit_i32(code, 0);
+            buf_byte(code, OP_END);
         } else {
-            emit_i32(code, 1);
+            /* a `None` no enum declares is the null half of the None
+               pattern (see the parser): nothing to match here */
+            int none_only = pat->pat_enum.path && !strcmp(pat->pat_enum.path, "None");
+            emit_i32(code, none_only ? 0 : 1);
         }
         break;
     }
@@ -6366,7 +6557,35 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
    compile_stmt - handle every statement node type
    ======================================================================== */
 
+/* A thrown error (or runtime error) only sets the error flag, so after
+   any statement that can raise one, leave the function: the caller then
+   does the same, up to the nearest try (whose body runs as a function
+   of its own, see wasm_lower_try_bodies) or the top level, which reports
+   it and exits 1. */
+static int wasm_stmt_can_raise(Node *n) {
+    switch (VAL_TAG(n)) {
+    case NODE_FN_DECL: case NODE_STRUCT_DECL: case NODE_ENUM_DECL:
+    case NODE_IMPL_DECL: case NODE_CLASS_DECL: case NODE_TRAIT_DECL:
+    case NODE_IMPORT: case NODE_USE: case NODE_EXPORT: case NODE_TYPE_ALIAS:
+    case NODE_BREAK: case NODE_CONTINUE: case NODE_RETURN:
+    case NODE_EFFECT_DECL: case NODE_TAG_DECL:
+        return 0;
+    case NODE_LET: case NODE_VAR:
+        /* the defer wrapper holds the body's error until its defers ran */
+        if (n->let.name && strcmp(n->let.name, "__xs_dres") == 0) return 0;
+        return n->let.value != NULL;
+    default:
+        return 1;
+    }
+}
+
 static void compile_stmt(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
+    compile_stmt_raw(node, code, locals, ctx);
+    if (!node || ctx->no_err_check || !wasm_stmt_can_raise(node)) return;
+    emit_err_exit(code, ctx);
+}
+
+static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!node) return;
 
     switch (VAL_TAG(node)) {
@@ -6767,7 +6986,9 @@ static void compile_stmt(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
     case NODE_TRY: {
         emit_i32(code, 0);
         emit_global_set(code, GLOBAL_ERR_FLAG);
+        ctx->no_err_check++;
         compile_block(node->try_.body, code, locals, ctx);
+        ctx->no_err_check--;
         if (node->try_.catch_arms.len > 0 || node->try_.finally_block) {
             emit_global_get(code, GLOBAL_ERR_FLAG);
             buf_byte(code, OP_IF);
@@ -7830,6 +8051,45 @@ static void emit_rt_print_val(WasmBuf *body) {
     /* void function - no return value */
 }
 
+/* $uncaught(_: i32) -> i32: an error reached the top level. Report it
+   on stderr and exit 1, like the native runtime. */
+static void emit_rt_uncaught(WasmBuf *body) {
+    int tmp = 1, str = 2, sptr = 3, slen = 4, iov = 5;
+    emit_inline_str(body, "uncaught: ", tmp);
+    emit_global_get(body, GLOBAL_ERR_VAL);
+    emit_call(body, RT_VAL_TO_STR);
+    emit_call(body, RT_STR_CAT);
+    emit_inline_str(body, "\n", tmp);
+    emit_call(body, RT_STR_CAT);
+    emit_local_set(body, str);
+    emit_local_get(body, str);
+    emit_call(body, RT_VAL_I32);
+    emit_local_set(body, sptr);
+    emit_local_get(body, str);
+    emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_set(body, slen);
+    emit_i32(body, 16);
+    emit_call(body, RT_ALLOC);
+    emit_local_tee(body, iov);
+    emit_local_get(body, sptr);
+    buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_get(body, iov);
+    emit_i32(body, 4); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, slen);
+    buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_i32(body, 2); /* stderr */
+    emit_local_get(body, iov);
+    emit_i32(body, 1);
+    emit_local_get(body, iov);
+    emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+    emit_call(body, IMPORT_FD_WRITE);
+    buf_byte(body, OP_DROP);
+    emit_i32(body, 1);
+    emit_call(body, IMPORT_PROC_EXIT);
+    emit_i32(body, 0);
+}
+
 /* $val_truthy(val: i32) -> i32 (raw 0 or 1) */
 static void emit_rt_val_truthy(WasmBuf *body) {
     /* null -> 0, bool -> bval, int -> val!=0, string -> len>0, array -> len>0 */
@@ -8232,6 +8492,30 @@ static void emit_rt_val_eq(WasmBuf *body) {
 #define WASM_IOP_LE  12
 #define WASM_IOP_GE  13
 #define WASM_IOP_FLOORDIV 14
+/* Ints past 64 bits: the arithmetic lives in xs (wasm_build_bigint_helpers)
+   and RT_INT_OP hands an operation to it when an operand is a bigint or
+   the 64-bit result would overflow. Set once the helpers are numbered. */
+static int g_wasm_bi_op_fn = -1;
+static int g_wasm_bi_tof_fn = -1;
+static int g_wasm_fmt_fn = -1;
+static int g_wasm_int_fn = -1;
+
+/* return __xs_bi_op(op, local 0, local 1); op < 0 takes the op from local 2 */
+static void emit_bi_forward(WasmBuf *body, int op) {
+    if (g_wasm_bi_op_fn < 0) {
+        emit_null(body);
+        buf_byte(body, OP_RETURN);
+        return;
+    }
+    emit_i32(body, TAG_INT);
+    if (op < 0) emit_local_get(body, 2); else emit_i32(body, op);
+    emit_call(body, RT_VAL_NEW);
+    emit_local_get(body, 0);
+    emit_local_get(body, 1);
+    emit_call(body, g_wasm_bi_op_fn);
+    buf_byte(body, OP_RETURN);
+}
+
 static void emit_i64_at8(WasmBuf *body, int l) {
     emit_local_get(body, l);
     emit_i32(body, 8);
@@ -8246,6 +8530,12 @@ static void emit_if_op(WasmBuf *body, int op) {
 }
 static void emit_rt_int_op(WasmBuf *body) {
     int ptr = 3, sc = 4, x = 5, y = 6, r = 7;
+    emit_local_get(body, 0); emit_call(body, RT_VAL_TAG); emit_i32(body, TAG_BIGINT); buf_byte(body, OP_I32_EQ);
+    emit_local_get(body, 1); emit_call(body, RT_VAL_TAG); emit_i32(body, TAG_BIGINT); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_bi_forward(body, -1);
+    buf_byte(body, OP_END);
     emit_i64_at8(body, 0); emit_local_set(body, x);
     emit_i64_at8(body, 1); emit_local_set(body, y);
 
@@ -8288,6 +8578,12 @@ static void emit_rt_int_op(WasmBuf *body) {
     buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
     emit_local_set(body, r);
     buf_byte(body, OP_ELSE);
+    emit_local_get(body, x);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s64(body, INT64_MIN);
+    buf_byte(body, 0x51); /* x == MIN: the quotient is past 64 bits */
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_bi_forward(body, -1);
+    buf_byte(body, OP_END);
     buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
     emit_local_get(body, x);
     buf_byte(body, 0x7D); /* i64.sub: -x wraps for MIN */
@@ -8308,15 +8604,21 @@ static void emit_rt_int_op(WasmBuf *body) {
     buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
     buf_byte(body, 0x53); /* < 0 */
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
-    emit_local_get(body, 0); emit_local_get(body, 1);
-    emit_call(body, RT_BIGINT_ADD);
-    buf_byte(body, OP_RETURN);
+    emit_bi_forward(body, WASM_IOP_ADD);
     buf_byte(body, OP_END);
     buf_byte(body, OP_END);
     /* - */
     emit_if_op(body, WASM_IOP_SUB);
     emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x7D);
     emit_local_set(body, r);
+    emit_local_get(body, x); emit_local_get(body, y); buf_byte(body, 0x85);
+    emit_local_get(body, x); emit_local_get(body, r); buf_byte(body, 0x85);
+    buf_byte(body, 0x83);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    buf_byte(body, 0x53); /* < 0 */
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_bi_forward(body, WASM_IOP_SUB);
+    buf_byte(body, OP_END);
     buf_byte(body, OP_END);
     /* * with overflow to bigint: r / x != y (x != 0), or -1 * MIN */
     emit_if_op(body, WASM_IOP_MUL);
@@ -8341,9 +8643,7 @@ static void emit_rt_int_op(WasmBuf *body) {
     buf_byte(body, OP_END);
     buf_byte(body, OP_END);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
-    emit_local_get(body, 0); emit_local_get(body, 1);
-    emit_call(body, RT_BIGINT_MUL);
-    buf_byte(body, OP_RETURN);
+    emit_bi_forward(body, WASM_IOP_MUL);
     buf_byte(body, OP_END);
     buf_byte(body, OP_END);
     /* / % */
@@ -8401,14 +8701,7 @@ static void emit_rt_int_op(WasmBuf *body) {
     buf_byte(body, 0x52); /* (r >> y) != x */
     buf_byte(body, OP_I32_AND);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
-    emit_local_get(body, 0);
-    emit_i32(body, TAG_INT);
-    emit_i32(body, 2);
-    emit_call(body, RT_VAL_NEW);
-    emit_local_get(body, 1);
-    emit_call(body, RT_VAL_POW);
-    emit_call(body, RT_BIGINT_MUL);
-    buf_byte(body, OP_RETURN);
+    emit_bi_forward(body, WASM_IOP_SHL);
     buf_byte(body, OP_END);
     buf_byte(body, OP_END);
     /* >> : 64 or more keeps only the sign */
@@ -8458,6 +8751,16 @@ static int wasm_iop_for(uint8_t op) {
     }
 }
 
+/* i32 on the stack: locals 0 and 1 are both ints (bigints included) */
+static void emit_both_intlike(WasmBuf *body) {
+    for (int l = 0; l < 2; l++) {
+        emit_local_get(body, l); emit_call(body, RT_VAL_TAG); emit_i32(body, TAG_INT); buf_byte(body, OP_I32_EQ);
+        emit_local_get(body, l); emit_call(body, RT_VAL_TAG); emit_i32(body, TAG_BIGINT); buf_byte(body, OP_I32_EQ);
+        buf_byte(body, OP_I32_OR);
+    }
+    buf_byte(body, OP_I32_AND);
+}
+
 /* Binary arithmetic runtime function template.
    For int operands, performs the operation on i32 payloads.
    For other types, converts to int and operates. */
@@ -8466,15 +8769,7 @@ static void emit_rt_val_arith(WasmBuf *body, uint8_t op) {
        keeps the old i32-payload behaviour. */
     int iop = wasm_iop_for(op);
     if (iop >= 0) {
-        emit_local_get(body, 0);
-        emit_call(body, RT_VAL_TAG);
-        emit_i32(body, TAG_INT);
-        buf_byte(body, OP_I32_EQ);
-        emit_local_get(body, 1);
-        emit_call(body, RT_VAL_TAG);
-        emit_i32(body, TAG_INT);
-        buf_byte(body, OP_I32_EQ);
-        buf_byte(body, OP_I32_AND);
+        emit_both_intlike(body);
         buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
         emit_local_get(body, 0);
         emit_local_get(body, 1);
@@ -8599,14 +8894,13 @@ static void emit_rt_val_add(WasmBuf *body) {
     emit_local_get(body, 1);
     emit_call(body, RT_STR_CAT);
     buf_byte(body, OP_ELSE);
-    emit_tag_check(body, 0, TAG_BIGINT);
-    emit_tag_check(body, 1, TAG_BIGINT);
-    buf_byte(body, OP_I32_OR);
+    emit_both_intlike(body);
     buf_byte(body, OP_IF);
     buf_byte(body, WASM_TYPE_I32);
     emit_local_get(body, 0);
     emit_local_get(body, 1);
-    emit_call(body, RT_BIGINT_ADD);
+    emit_i32(body, WASM_IOP_ADD);
+    emit_call(body, RT_INT_OP);
     buf_byte(body, OP_ELSE);
     /* Two TAG_INTs: detect overflow by comparing in i64. WASM has i64
        arithmetic; promote, add, and if result doesn't fit in i32 fall
@@ -8755,13 +9049,12 @@ static void emit_rt_val_mul(WasmBuf *body) {
     emit_local_get(body, 0);
     emit_call(body, RT_STR_REPEAT);
     buf_byte(body, OP_ELSE);
-    emit_tag_check(body, 0, TAG_BIGINT);
-    emit_tag_check(body, 1, TAG_BIGINT);
-    buf_byte(body, OP_I32_OR);
+    emit_both_intlike(body);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
     emit_local_get(body, 0);
     emit_local_get(body, 1);
-    emit_call(body, RT_BIGINT_MUL);
+    emit_i32(body, WASM_IOP_MUL);
+    emit_call(body, RT_INT_OP);
     buf_byte(body, OP_ELSE);
     /* Two TAG_INTs: 64-bit multiply, a bigint past that */
     emit_tag_check(body, 0, TAG_INT);
@@ -8851,9 +9144,7 @@ static void emit_rt_val_div(WasmBuf *body) {
     emit_call(body, RT_VAL_NEW_F64);
     buf_byte(body, OP_ELSE);
     /* two ints: 64-bit division */
-    emit_tag_check(body, 0, TAG_INT);
-    emit_tag_check(body, 1, TAG_INT);
-    buf_byte(body, OP_I32_AND);
+    emit_both_intlike(body);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
     emit_local_get(body, 0);
     emit_local_get(body, 1);
@@ -8891,15 +9182,7 @@ static void emit_rt_val_div(WasmBuf *body) {
 static void emit_rt_val_cmp(WasmBuf *body, uint8_t op) {
     int iop = wasm_iop_for(op);
     if (iop >= 0) {
-        emit_local_get(body, 0);
-        emit_call(body, RT_VAL_TAG);
-        emit_i32(body, TAG_INT);
-        buf_byte(body, OP_I32_EQ);
-        emit_local_get(body, 1);
-        emit_call(body, RT_VAL_TAG);
-        emit_i32(body, TAG_INT);
-        buf_byte(body, OP_I32_EQ);
-        buf_byte(body, OP_I32_AND);
+        emit_both_intlike(body);
         buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
         emit_local_get(body, 0);
         emit_local_get(body, 1);
@@ -8950,9 +9233,7 @@ static void emit_rt_val_cmp_floataware(WasmBuf *body, uint8_t f64_op,
    raw quotient when the remainder is nonzero and the signs disagree. */
 static void emit_rt_val_floordiv(WasmBuf *body) {
     /* two ints: 64-bit */
-    emit_tag_check(body, 0, TAG_INT);
-    emit_tag_check(body, 1, TAG_INT);
-    buf_byte(body, OP_I32_AND);
+    emit_both_intlike(body);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
     emit_local_get(body, 0);
     emit_local_get(body, 1);
@@ -9008,9 +9289,7 @@ static void emit_rt_val_floordiv(WasmBuf *body) {
    C's % operator. -7 % 2 = -1. i32.rem_s already does this. */
 static void emit_rt_val_truncmod(WasmBuf *body) {
     /* two ints: 64-bit */
-    emit_tag_check(body, 0, TAG_INT);
-    emit_tag_check(body, 1, TAG_INT);
-    buf_byte(body, OP_I32_AND);
+    emit_both_intlike(body);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
     emit_local_get(body, 0);
     emit_local_get(body, 1);
@@ -9440,12 +9719,12 @@ static void emit_rt_dur_ns_val(WasmBuf *body) {
     /* digit = (i32)(v % 10); v /= 10; */
     emit_local_get(body, i64_local);
     buf_byte(body, OP_I64_CONST); buf_leb128_s64(body, 10);
-    buf_byte(body, 0x81); /* i64.rem_s */
+    buf_byte(body, 0x82); /* i64.rem_u: -MIN wraps to MIN, which is 2^63 unsigned */
     buf_byte(body, 0xA7); /* i64.wrap_i32 */
     emit_local_set(body, digit);
     emit_local_get(body, i64_local);
     buf_byte(body, OP_I64_CONST); buf_leb128_s64(body, 10);
-    buf_byte(body, 0x7F); /* i64.div_s */
+    buf_byte(body, 0x80); /* i64.div_u */
     emit_local_set(body, i64_local);
     /* buf[pos] = '0' + digit */
     emit_local_get(body, buf);
@@ -10410,7 +10689,7 @@ static void emit_rt_type_name(WasmBuf *body) {
     /* everything else by tag */
     static const char *names[] = {
         "null", "bool", "int", "float", "str", "array", "map", "fn",
-        "struct", "class", "tuple", "range", "bigint", "duration"
+        "struct", "class", "tuple", "range", "int", "duration"
     };
     for (int t = 0; t < (int)(sizeof names / sizeof names[0]); t++) {
         emit_local_get(body, tag);
@@ -11578,6 +11857,71 @@ static void emit_rt_map_set(WasmBuf *body) {
     buf_byte(body, OP_BR); buf_leb128_u(body, 0);  /* continue loop */
     buf_byte(body, OP_END); /* loop */
     buf_byte(body, OP_END); /* outer block */
+    /* Full (len == cap): move the pairs to a buffer twice the size and
+       point the map at it. Appending past the end used to overwrite
+       whatever was allocated next. */
+    {
+        int cap = 7, nd = 8, j = 9;
+        emit_local_get(body, dp);
+        buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+        emit_local_tee(body, cap);
+        emit_local_get(body, len);
+        buf_byte(body, OP_I32_LE_S);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_local_get(body, cap);
+        emit_i32(body, 2);
+        buf_byte(body, OP_I32_MUL);
+        emit_local_set(body, cap);
+        emit_i32(body, 8);
+        emit_local_get(body, cap);
+        emit_i32(body, 8);
+        buf_byte(body, OP_I32_MUL);
+        buf_byte(body, OP_I32_ADD);
+        emit_call(body, RT_ALLOC);
+        emit_local_tee(body, nd);
+        emit_local_get(body, cap);
+        buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+        emit_local_get(body, nd);
+        emit_i32(body, 4); buf_byte(body, OP_I32_ADD);
+        emit_local_get(body, len);
+        buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+        emit_i32(body, 0);
+        emit_local_set(body, j);
+        buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+        buf_byte(body, OP_LOOP); buf_byte(body, WASM_TYPE_VOID);
+        emit_local_get(body, j);
+        emit_local_get(body, len);
+        emit_i32(body, 2);
+        buf_byte(body, OP_I32_MUL);
+        buf_byte(body, OP_I32_GE_S);
+        buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+        emit_local_get(body, nd);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        emit_local_get(body, j);
+        emit_i32(body, 4); buf_byte(body, OP_I32_MUL);
+        buf_byte(body, OP_I32_ADD);
+        emit_local_get(body, dp);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        emit_local_get(body, j);
+        emit_i32(body, 4); buf_byte(body, OP_I32_MUL);
+        buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+        buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+        emit_local_get(body, j);
+        emit_i32(body, 1); buf_byte(body, OP_I32_ADD);
+        emit_local_set(body, j);
+        buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+        buf_byte(body, OP_END);
+        buf_byte(body, OP_END);
+        /* the map value's payload (offset 4) is the pair buffer */
+        emit_local_get(body, 0);
+        emit_i32(body, 4); buf_byte(body, OP_I32_ADD);
+        emit_local_get(body, nd);
+        buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+        emit_local_get(body, nd);
+        emit_local_set(body, dp);
+        buf_byte(body, OP_END);
+    }
     /* Append at end: store key at dp + 8 + len * 8 */
     emit_local_get(body, dp);
     emit_i32(body, 8);
@@ -12668,6 +13012,18 @@ static void emit_rt_val_f64(WasmBuf *body) {
     buf_byte(body, OP_F64_LOAD);
     buf_leb128_u(body, 3); buf_leb128_u(body, 0);
     buf_byte(body, OP_ELSE);
+    /* a bigint through the xs helper */
+    emit_tag_check(body, 0, TAG_BIGINT);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_F64);
+    if (g_wasm_bi_tof_fn >= 0) {
+        emit_local_get(body, 0);
+        emit_call(body, g_wasm_bi_tof_fn);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_F64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+    } else {
+        emit_f64_const(body, 0.0);
+    }
+    buf_byte(body, OP_ELSE);
     /* ints from their 64-bit value, anything else from the payload */
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_TAG);
@@ -12686,6 +13042,7 @@ static void emit_rt_val_f64(WasmBuf *body) {
     buf_byte(body, OP_END);
     buf_byte(body, OP_END);
     buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
 }
 
 /* $f64_to_str(v: f64) -> i32 (string value)
@@ -12693,7 +13050,19 @@ static void emit_rt_val_f64(WasmBuf *body) {
    trimming trailing zeros after the decimal point. Special-cases NaN /
    Inf are NOT handled here (treated as 0); typical XS programs don't
    produce them via the operators we implement. */
+static void emit_rt_f64_to_str_digits(WasmBuf *body);
 static void emit_rt_f64_to_str(WasmBuf *body) {
+    /* the xs helper prints a float the way the native runtime does */
+    if (g_wasm_fmt_fn >= 0) {
+        emit_local_get(body, 0);
+        emit_call(body, RT_VAL_NEW_F64);
+        emit_call(body, g_wasm_fmt_fn);
+        return;
+    }
+    emit_rt_f64_to_str_digits(body);
+}
+
+static void emit_rt_f64_to_str_digits(WasmBuf *body) {
     /* Locals:
        0 = v       (f64, param)
        1 = neg     (i32)
@@ -14048,6 +14417,9 @@ static void emit_rt_map_has(WasmBuf *body) {
 
 /* $val_abs(v) -> absolute value (int / float) */
 static void emit_rt_val_abs(WasmBuf *body) {
+    /* floats by their f64; ints (64-bit and bigints) as 0 - x when
+       negative, through the same subtraction as `-`, so MIN and
+       bigints come out right */
     emit_tag_check(body, 0, TAG_FLOAT);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
     emit_local_get(body, 0);
@@ -14056,40 +14428,68 @@ static void emit_rt_val_abs(WasmBuf *body) {
     emit_call(body, RT_VAL_NEW_F64);
     buf_byte(body, OP_ELSE);
     emit_local_get(body, 0);
-    emit_call(body, RT_VAL_I32);
-    {
-        int v = 1;
-        emit_local_set(body, v);
-        emit_local_get(body, v);
-        emit_i32(body, 0);
-        buf_byte(body, OP_I32_LT_S);
-        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
-        emit_i32(body, 0);
-        emit_local_get(body, v);
-        buf_byte(body, OP_I32_SUB);
-        buf_byte(body, OP_ELSE);
-        emit_local_get(body, v);
-        buf_byte(body, OP_END);
-    }
-    emit_local_set(body, 1);
-    emit_i32(body, TAG_INT);
-    emit_local_get(body, 1);
-    emit_call(body, RT_VAL_NEW);
+    emit_val_new(body, TAG_INT, 0);
+    emit_call(body, RT_VAL_LT);
+    emit_call(body, RT_VAL_TRUTHY);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_val_new(body, TAG_INT, 0);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_SUB);
+    buf_byte(body, OP_ELSE);
+    emit_local_get(body, 0);
+    buf_byte(body, OP_END);
     buf_byte(body, OP_END);
 }
 
 /* $val_floor(v) -> int */
+/* whole-number f64 on the stack -> int value. Small ones directly;
+   anything past 32 bits through __xs_int, which is exact all the way
+   up (bigints included); NaN and inf stay floats. Uses local 1. */
+static void emit_whole_f64_to_int(WasmBuf *body) {
+    emit_call(body, RT_VAL_NEW_F64);
+    emit_local_set(body, 1);
+    emit_local_get(body, 1);
+    emit_call(body, RT_VAL_F64);
+    buf_byte(body, OP_F64_ABS);
+    emit_f64_const(body, 2147483647.0);
+    buf_byte(body, OP_F64_LE);
+    if (g_wasm_int_fn >= 0) {
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    } else {
+        buf_byte(body, OP_DROP);
+    }
+    emit_i32(body, TAG_INT);
+    emit_local_get(body, 1);
+    emit_call(body, RT_VAL_F64);
+    buf_byte(body, OP_I32_TRUNC_F64_S);
+    emit_call(body, RT_VAL_NEW);
+    if (g_wasm_int_fn >= 0) {
+        buf_byte(body, OP_ELSE);
+        /* NaN and inf come back as they are */
+        emit_local_get(body, 1);
+        emit_call(body, RT_VAL_F64);
+        emit_local_get(body, 1);
+        emit_call(body, RT_VAL_F64);
+        buf_byte(body, OP_F64_SUB);
+        emit_f64_const(body, 0.0);
+        buf_byte(body, OP_F64_EQ);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+        emit_local_get(body, 1);
+        emit_call(body, g_wasm_int_fn);
+        buf_byte(body, OP_ELSE);
+        emit_local_get(body, 1);
+        buf_byte(body, OP_END);
+        buf_byte(body, OP_END);
+    }
+}
+
 static void emit_rt_val_floor(WasmBuf *body) {
     emit_tag_check(body, 0, TAG_FLOAT);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_F64);
     buf_byte(body, OP_F64_FLOOR);
-    buf_byte(body, OP_I32_TRUNC_F64_S);
-    emit_local_set(body, 1);
-    emit_i32(body, TAG_INT);
-    emit_local_get(body, 1);
-    emit_call(body, RT_VAL_NEW);
+    emit_whole_f64_to_int(body);
     buf_byte(body, OP_ELSE);
     emit_local_get(body, 0);
     buf_byte(body, OP_END);
@@ -14106,11 +14506,7 @@ static void emit_rt_val_ceil(WasmBuf *body) {
     buf_byte(body, OP_F64_NEG);
     buf_byte(body, OP_F64_FLOOR);
     buf_byte(body, OP_F64_NEG);
-    buf_byte(body, OP_I32_TRUNC_F64_S);
-    emit_local_set(body, 1);
-    emit_i32(body, TAG_INT);
-    emit_local_get(body, 1);
-    emit_call(body, RT_VAL_NEW);
+    emit_whole_f64_to_int(body);
     buf_byte(body, OP_ELSE);
     emit_local_get(body, 0);
     buf_byte(body, OP_END);
@@ -14962,6 +15358,14 @@ static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
     }
 }
 
+typedef void (*WvFn)(Node **slot, void *ud);
+static void wv_children(Node *n, WvFn f, void *ud);
+typedef struct { FuncInfo *out; int max; FuncMap *funcs; int count; } CollectNestedCtx;
+static void collect_nested_cb(Node **slot, void *ud) {
+    CollectNestedCtx *c = ud;
+    c->count = collect_nested(*slot, c->out, c->max, c->funcs, c->count);
+}
+
 static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, int count) {
     if (!node || count >= max) return count;
 
@@ -15121,8 +15525,14 @@ static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, in
         }
         break;
     }
-    default:
+    default: {
+        /* everything else (try, loop, throw, string interpolation, struct
+           literals, ...): look through all children */
+        CollectNestedCtx cn = { out, max, funcs, count };
+        wv_children(node, collect_nested_cb, &cn);
+        count = cn.count;
         break;
+    }
     }
     return count;
 }
@@ -15983,6 +16393,8 @@ static Node *wasm_build_stdlib_module(const char *name) {
             mk_method_call(mk_ident("x"), "ceil", NULL, 0));
         Node *sqrt_lambda = mk_lambda(1, one,
             mk_method_call(mk_ident("x"), "sqrt", NULL, 0));
+        Node *round_lambda = mk_lambda(1, one,
+            mk_method_call(mk_ident("x"), "round", NULL, 0));
 
         /* max(a, b) = if a > b { a } else { b } */
         Node *max_if = node_new(NODE_IF, span_zero());
@@ -16025,6 +16437,7 @@ static Node *wasm_build_stdlib_module(const char *name) {
             {"abs",   abs_lambda},
             {"floor", floor_lambda},
             {"ceil",  ceil_lambda},
+            {"round", round_lambda},
             {"sqrt",  sqrt_lambda},
             {"max",   max_lambda},
             {"min",   min_lambda},
@@ -16411,6 +16824,558 @@ static Node *wasm_build_repeat_helper(void) {
     Lexer lex; lexer_init(&lex, src, "<wasm-repeat-helper>");
     TokenArray ta = lexer_tokenize(&lex);
     Parser p; parser_init(&p, &ta, "<wasm-repeat-helper>");
+    Node *prog = parser_parse(&p);
+    token_array_free(&ta);
+    comment_list_free(&lex.comments);
+    if (!prog || p.had_error) {
+        if (prog) node_free(prog);
+        return NULL;
+    }
+    return prog;
+}
+
+/* Ints past 64 bits. A bigint is its decimal string, with a '-' when
+   negative; RT_INT_OP hands __xs_bi_op every operation with a bigint
+   operand and every one whose 64-bit result would overflow, and the
+   result comes back an int again when it fits. Written in xs, on digit
+   arrays (least significant first), since it's long-hand arithmetic.
+   The same arithmetic gives exact int() of a float (__xs_int) and the
+   float printing the native runtime does (__xs_fmt_float): the shortest
+   digits that read back as the same double, worked out on the double's
+   exact value. */
+static Node *wasm_build_bigint_helpers(void) {
+    static const char *src =
+        "let __xs_bi_digit = #{\"0\": 0, \"1\": 1, \"2\": 2, \"3\": 3, \"4\": 4, \"5\": 5, \"6\": 6, \"7\": 7, \"8\": 8, \"9\": 9}\n"
+        "\n"
+        "fn __xs_bi_trim(d) {\n"
+        "    var n = d.len()\n"
+        "    while n > 1 and d[n - 1] == 0 {\n"
+        "        d.pop()\n"
+        "        n = n - 1\n"
+        "    }\n"
+        "    return d\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_mag(s) {\n"
+        "    let cs = s.chars()\n"
+        "    var stop = 0\n"
+        "    if cs[0] == \"-\" { stop = 1 }\n"
+        "    var out = []\n"
+        "    var i = cs.len() - 1\n"
+        "    while i >= stop {\n"
+        "        out.push(__xs_bi_digit[cs[i]])\n"
+        "        i = i - 1\n"
+        "    }\n"
+        "    return __xs_bi_trim(out)\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_is_zero(x) {\n"
+        "    return x.len() == 1 and x[0] == 0\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_cmp(x, y) {\n"
+        "    if x.len() != y.len() {\n"
+        "        if x.len() < y.len() { return -1 }\n"
+        "        return 1\n"
+        "    }\n"
+        "    var i = x.len() - 1\n"
+        "    while i >= 0 {\n"
+        "        if x[i] != y[i] {\n"
+        "            if x[i] < y[i] { return -1 }\n"
+        "            return 1\n"
+        "        }\n"
+        "        i = i - 1\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_add(x, y) {\n"
+        "    var out = []\n"
+        "    var carry = 0\n"
+        "    var n = x.len()\n"
+        "    if y.len() > n { n = y.len() }\n"
+        "    var i = 0\n"
+        "    while i < n {\n"
+        "        var t = carry\n"
+        "        if i < x.len() { t = t + x[i] }\n"
+        "        if i < y.len() { t = t + y[i] }\n"
+        "        out.push(t % 10)\n"
+        "        carry = t / 10\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    if carry > 0 { out.push(carry) }\n"
+        "    return out\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_sub(x, y) {\n"
+        "    var out = []\n"
+        "    var borrow = 0\n"
+        "    var i = 0\n"
+        "    while i < x.len() {\n"
+        "        var d = x[i] - borrow\n"
+        "        if i < y.len() { d = d - y[i] }\n"
+        "        borrow = 0\n"
+        "        if d < 0 {\n"
+        "            d = d + 10\n"
+        "            borrow = 1\n"
+        "        }\n"
+        "        out.push(d)\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return __xs_bi_trim(out)\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_mul(x, y) {\n"
+        "    var out = []\n"
+        "    var k = 0\n"
+        "    while k < x.len() + y.len() {\n"
+        "        out.push(0)\n"
+        "        k = k + 1\n"
+        "    }\n"
+        "    var i = 0\n"
+        "    while i < x.len() {\n"
+        "        var j = 0\n"
+        "        while j < y.len() {\n"
+        "            out[i + j] = out[i + j] + x[i] * y[j]\n"
+        "            j = j + 1\n"
+        "        }\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    var c = 0\n"
+        "    k = 0\n"
+        "    while k < out.len() {\n"
+        "        let t = out[k] + c\n"
+        "        out[k] = t % 10\n"
+        "        c = t / 10\n"
+        "        k = k + 1\n"
+        "    }\n"
+        "    return __xs_bi_trim(out)\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_divmod(x, y) {\n"
+        "    var q = []\n"
+        "    var r = [0]\n"
+        "    var i = x.len() - 1\n"
+        "    while i >= 0 {\n"
+        "        var nr = [x[i]]\n"
+        "        var j = 0\n"
+        "        while j < r.len() {\n"
+        "            nr.push(r[j])\n"
+        "            j = j + 1\n"
+        "        }\n"
+        "        r = __xs_bi_trim(nr)\n"
+        "        var digit = 0\n"
+        "        while __xs_bi_cmp(r, y) >= 0 {\n"
+        "            r = __xs_bi_sub(r, y)\n"
+        "            digit = digit + 1\n"
+        "        }\n"
+        "        q.push(digit)\n"
+        "        i = i - 1\n"
+        "    }\n"
+        "    var qq = []\n"
+        "    var k = q.len() - 1\n"
+        "    while k >= 0 {\n"
+        "        qq.push(q[k])\n"
+        "        k = k - 1\n"
+        "    }\n"
+        "    return [__xs_bi_trim(qq), r]\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_make(neg, m) {\n"
+        "    var fits = m.len() < 19\n"
+        "    if m.len() == 19 {\n"
+        "        let c = __xs_bi_cmp(m, __xs_bi_mag(\"9223372036854775807\"))\n"
+        "        if c <= 0 { fits = true }\n"
+        "        if neg and c == 1 and __xs_bi_cmp(m, __xs_bi_mag(\"9223372036854775808\")) == 0 {\n"
+        "            return -9223372036854775807 - 1\n"
+        "        }\n"
+        "    }\n"
+        "    if fits {\n"
+        "        var v = 0\n"
+        "        var i = m.len() - 1\n"
+        "        while i >= 0 {\n"
+        "            v = v * 10 + m[i]\n"
+        "            i = i - 1\n"
+        "        }\n"
+        "        if neg { return 0 - v }\n"
+        "        return v\n"
+        "    }\n"
+        "    var s = \"\"\n"
+        "    if neg { s = \"-\" }\n"
+        "    var i = m.len() - 1\n"
+        "    while i >= 0 {\n"
+        "        s = s + str(m[i])\n"
+        "        i = i - 1\n"
+        "    }\n"
+        "    return __xs_bi_from_str(s)\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_pow2(n) {\n"
+        "    var r = 1\n"
+        "    var i = 0\n"
+        "    while i < n {\n"
+        "        r = r * 2\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return r\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_op(op, a, b) {\n"
+        "    if op == 5 or op == 6 or op == 7 {\n"
+        "        throw #{\"kind\": \"type mismatch\", \"message\": \"bitwise operators past 64 bits are not supported by --emit wasm\"}\n"
+        "    }\n"
+        "    if op == 8 { return __xs_bi_op(2, a, __xs_bi_pow2(b)) }\n"
+        "    if op == 9 { return __xs_bi_op(14, a, __xs_bi_pow2(b)) }\n"
+        "    let sa = str(a)\n"
+        "    let sb = str(b)\n"
+        "    let an = sa.chars()[0] == \"-\"\n"
+        "    let bn = sb.chars()[0] == \"-\"\n"
+        "    let x = __xs_bi_mag(sa)\n"
+        "    let y = __xs_bi_mag(sb)\n"
+        "    if op >= 10 and op <= 13 {\n"
+        "        var c = 0\n"
+        "        if an != bn {\n"
+        "            c = 1\n"
+        "            if an { c = -1 }\n"
+        "        } else {\n"
+        "            c = __xs_bi_cmp(x, y)\n"
+        "            if an { c = 0 - c }\n"
+        "        }\n"
+        "        if op == 10 { return c < 0 }\n"
+        "        if op == 11 { return c > 0 }\n"
+        "        if op == 12 { return c <= 0 }\n"
+        "        return c >= 0\n"
+        "    }\n"
+        "    if op == 0 or op == 1 {\n"
+        "        var yn = bn\n"
+        "        if op == 1 { yn = bn == false }\n"
+        "        if an == yn { return __xs_bi_make(an, __xs_bi_add(x, y)) }\n"
+        "        let c = __xs_bi_cmp(x, y)\n"
+        "        if c == 0 { return 0 }\n"
+        "        if c > 0 { return __xs_bi_make(an, __xs_bi_sub(x, y)) }\n"
+        "        return __xs_bi_make(yn, __xs_bi_sub(y, x))\n"
+        "    }\n"
+        "    if op == 2 { return __xs_bi_make(an != bn, __xs_bi_mul(x, y)) }\n"
+        "    if __xs_bi_is_zero(y) {\n"
+        "        throw #{\"kind\": \"division by zero\", \"message\": \"division by zero\"}\n"
+        "    }\n"
+        "    let qr = __xs_bi_divmod(x, y)\n"
+        "    if op == 4 { return __xs_bi_make(an, qr[1]) }\n"
+        "    var q = qr[0]\n"
+        "    if op == 14 and an != bn and __xs_bi_is_zero(qr[1]) == false {\n"
+        "        q = __xs_bi_add(q, [1])\n"
+        "    }\n"
+        "    return __xs_bi_make(an != bn, q)\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_float(a) {\n"
+        "    let s = str(a)\n"
+        "    let m = __xs_bi_mag(s)\n"
+        "    var top = 0\n"
+        "    var i = m.len() - 1\n"
+        "    var used = 0\n"
+        "    while i >= 0 and used < 17 {\n"
+        "        top = top * 10 + m[i]\n"
+        "        i = i - 1\n"
+        "        used = used + 1\n"
+        "    }\n"
+        "    var scale = 1.0\n"
+        "    while i >= 0 {\n"
+        "        scale = scale * 10.0\n"
+        "        i = i - 1\n"
+        "    }\n"
+        "    let f = float(top) * scale\n"
+        "    if s.chars()[0] == \"-\" { return 0.0 - f }\n"
+        "    return f\n"
+        "}\n"
+        "let __xs_blank = #{\" \": 1, \"\\t\": 1, \"\\n\": 1, \"\\r\": 1}\n"
+        "let __xs_hex_digit = #{\"0\": 0, \"1\": 1, \"2\": 2, \"3\": 3, \"4\": 4, \"5\": 5, \"6\": 6, \"7\": 7, \"8\": 8, \"9\": 9, \"a\": 10, \"b\": 11, \"c\": 12, \"d\": 13, \"e\": 14, \"f\": 15, \"A\": 10, \"B\": 11, \"C\": 12, \"D\": 13, \"E\": 14, \"F\": 15}\n"
+        "\n"
+        "fn __xs_bi_pow_mag(base, n) {\n"
+        "    var r = [1]\n"
+        "    var b = __xs_bi_mag(str(base))\n"
+        "    var e = n\n"
+        "    while e > 0 {\n"
+        "        if e % 2 == 1 { r = __xs_bi_mul(r, b) }\n"
+        "        e = e / 2\n"
+        "        if e > 0 { b = __xs_bi_mul(b, b) }\n"
+        "    }\n"
+        "    return r\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_from_float(f) {\n"
+        "    var neg = f < 0.0\n"
+        "    var a = f\n"
+        "    if neg { a = 0.0 - f }\n"
+        "    if a < 1.0 { return 0 }\n"
+        "    var m = a\n"
+        "    var k = 0\n"
+        "    while m >= 9007199254740992.0 {\n"
+        "        m = m / 2.0\n"
+        "        k = k + 1\n"
+        "    }\n"
+        "    let whole = __xs_f2i(m)\n"
+        "    var mag = __xs_bi_mag(str(whole))\n"
+        "    if k > 0 { mag = __xs_bi_mul(mag, __xs_bi_pow_mag(2, k)) }\n"
+        "    return __xs_bi_make(neg, mag)\n"
+        "}\n"
+        "\n"
+        "fn __xs_int(v) {\n"
+        "    let t = type(v)\n"
+        "    if t == \"int\" { return v }\n"
+        "    if t == \"bool\" {\n"
+        "        if v { return 1 }\n"
+        "        return 0\n"
+        "    }\n"
+        "    if t == \"float\" {\n"
+        "        if v != v or v > 1.7976931348623157e308 or v < -1.7976931348623157e308 {\n"
+        "            throw #{\"kind\": \"TypeError\", \"message\": \"int(): can't convert non-finite float\"}\n"
+        "        }\n"
+        "        return __xs_bi_from_float(v)\n"
+        "    }\n"
+        "    if t == \"str\" {\n"
+        "        let cs = v.chars()\n"
+        "        var lo = 0\n"
+        "        var hi = cs.len()\n"
+        "        while lo < hi and __xs_blank[cs[lo]] != null { lo = lo + 1 }\n"
+        "        while hi > lo and __xs_blank[cs[hi - 1]] != null { hi = hi - 1 }\n"
+        "        if lo == hi {\n"
+        "            throw #{\"kind\": \"ValueError\", \"message\": \"int(): empty string\"}\n"
+        "        }\n"
+        "        var i = lo\n"
+        "        var neg = false\n"
+        "        if cs[i] == \"-\" or cs[i] == \"+\" {\n"
+        "            neg = cs[i] == \"-\"\n"
+        "            i = i + 1\n"
+        "        }\n"
+        "        var base = 10\n"
+        "        if i + 1 < hi and cs[i] == \"0\" {\n"
+        "            let p = cs[i + 1]\n"
+        "            if p == \"x\" or p == \"X\" { base = 16 }\n"
+        "            if p == \"b\" or p == \"B\" { base = 2 }\n"
+        "            if p == \"o\" or p == \"O\" { base = 8 }\n"
+        "            if base != 10 { i = i + 2 }\n"
+        "        }\n"
+        "        let d0 = i\n"
+        "        var acc = 0\n"
+        "        var going = true\n"
+        "        while going and i < hi {\n"
+        "            let d = __xs_hex_digit[cs[i]]\n"
+        "            if d == null or d >= base {\n"
+        "                going = false\n"
+        "            } else {\n"
+        "                acc = acc * base + d\n"
+        "                i = i + 1\n"
+        "            }\n"
+        "        }\n"
+        "        if i == d0 {\n"
+        "            throw #{\"kind\": \"ValueError\", \"message\": \"int(): invalid literal: '\" + v + \"'\"}\n"
+        "        }\n"
+        "        if i < hi {\n"
+        "            throw #{\"kind\": \"ValueError\", \"message\": \"int(): trailing characters in '\" + v + \"'\"}\n"
+        "        }\n"
+        "        if neg { return 0 - acc }\n"
+        "        return acc\n"
+        "    }\n"
+        "    throw #{\"kind\": \"TypeError\", \"message\": \"int(): cannot convert from this type\"}\n"
+        "}\n"
+        "\n"
+        "fn __xs_bi_digits_str(m) {\n"
+        "    var s = \"\"\n"
+        "    var i = m.len() - 1\n"
+        "    while i >= 0 {\n"
+        "        s = s + str(m[i])\n"
+        "        i = i - 1\n"
+        "    }\n"
+        "    return s\n"
+        "}\n"
+        "\n"
+        "fn __xs_fmt_float(f) {\n"
+        "    if f != f { return \"NaN\" }\n"
+        "    if f > 1.7976931348623157e308 { return \"Infinity\" }\n"
+        "    if f < -1.7976931348623157e308 { return \"-Infinity\" }\n"
+        "    if f == 0.0 {\n"
+        "        if 1.0 / f < 0.0 { return \"-0.0\" }\n"
+        "        return \"0.0\"\n"
+        "    }\n"
+        "    let neg = f < 0.0\n"
+        "    var a = f\n"
+        "    if neg { a = 0.0 - f }\n"
+        "    var sign = \"\"\n"
+        "    if neg { sign = \"-\" }\n"
+        "    let fixed = a >= 0.0001 and a < 1.0e21\n"
+        "\n"
+        "    var m = a\n"
+        "    var k = 0\n"
+        "    while m >= 9007199254740992.0 {\n"
+        "        m = m / 2.0\n"
+        "        k = k + 1\n"
+        "    }\n"
+        "    while m < 4503599627370496.0 and k > -1074 {\n"
+        "        m = m * 2.0\n"
+        "        k = k - 1\n"
+        "    }\n"
+        "    let M = __xs_f2i(m)\n"
+        "    var mm = __xs_bi_mag(str(M))\n"
+        "\n"
+        "    if fixed and a >= 9007199254740992.0 {\n"
+        "        let whole = __xs_bi_mul(mm, __xs_bi_pow_mag(2, k))\n"
+        "        return sign + __xs_bi_digits_str(whole) + \".0\"\n"
+        "    }\n"
+        "\n"
+        "    var vn = __xs_bi_mag(str(4 * M))\n"
+        "    var hn = __xs_bi_mag(str(4 * M + 2))\n"
+        "    var ln = __xs_bi_mag(str(4 * M - 2))\n"
+        "    if M == 4503599627370496 and k > -1074 { ln = __xs_bi_mag(str(4 * M - 1)) }\n"
+        "    var den = [4]\n"
+        "    if k >= 0 {\n"
+        "        let p2 = __xs_bi_pow_mag(2, k)\n"
+        "        vn = __xs_bi_mul(vn, p2)\n"
+        "        hn = __xs_bi_mul(hn, p2)\n"
+        "        ln = __xs_bi_mul(ln, p2)\n"
+        "    } else {\n"
+        "        den = __xs_bi_mul(den, __xs_bi_pow_mag(2, 0 - k))\n"
+        "    }\n"
+        "    let incl = M % 2 == 0\n"
+        "\n"
+        "    var e10 = 0\n"
+        "    let ip = __xs_bi_divmod(vn, den)[0]\n"
+        "    if __xs_bi_is_zero(ip) == false {\n"
+        "        e10 = ip.len() - 1\n"
+        "    } else {\n"
+        "        var t = vn\n"
+        "        e10 = 0\n"
+        "        while __xs_bi_cmp(t, den) < 0 {\n"
+        "            t = __xs_bi_mul(t, [0, 1])\n"
+        "            e10 = e10 - 1\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    var p = 1\n"
+        "    var digits = []\n"
+        "    var sc = 0\n"
+        "    while p <= 17 {\n"
+        "        let s = e10 - p + 1\n"
+        "        var num = vn\n"
+        "        var dd = den\n"
+        "        if s >= 0 { dd = __xs_bi_mul(den, __xs_bi_pow_mag(10, s)) }\n"
+        "        else { num = __xs_bi_mul(vn, __xs_bi_pow_mag(10, 0 - s)) }\n"
+        "        let qr = __xs_bi_divmod(num, dd)\n"
+        "        var c = qr[0]\n"
+        "        let twice = __xs_bi_mul(qr[1], [2])\n"
+        "        let rc = __xs_bi_cmp(twice, dd)\n"
+        "        if rc > 0 or (rc == 0 and c[0] % 2 == 1) { c = __xs_bi_add(c, [1]) }\n"
+        "        var cl = []\n"
+        "        var ch = []\n"
+        "        if s >= 0 {\n"
+        "            let cv = __xs_bi_mul(__xs_bi_mul(c, __xs_bi_pow_mag(10, s)), den)\n"
+        "            cl = __xs_bi_cmp(cv, ln)\n"
+        "            ch = __xs_bi_cmp(cv, hn)\n"
+        "        } else {\n"
+        "            let pw = __xs_bi_pow_mag(10, 0 - s)\n"
+        "            let cv = __xs_bi_mul(c, den)\n"
+        "            cl = __xs_bi_cmp(cv, __xs_bi_mul(ln, pw))\n"
+        "            ch = __xs_bi_cmp(cv, __xs_bi_mul(hn, pw))\n"
+        "        }\n"
+        "        var ok = cl > 0 and ch < 0\n"
+        "        if incl { ok = cl >= 0 and ch <= 0 }\n"
+        "        if ok {\n"
+        "            digits = c\n"
+        "            sc = s\n"
+        "            p = 99\n"
+        "        }\n"
+        "        p = p + 1\n"
+        "    }\n"
+        "    while digits.len() > 1 and digits[0] == 0 {\n"
+        "        var nd = []\n"
+        "        var j = 1\n"
+        "        while j < digits.len() {\n"
+        "            nd.push(digits[j])\n"
+        "            j = j + 1\n"
+        "        }\n"
+        "        digits = nd\n"
+        "        sc = sc + 1\n"
+        "    }\n"
+        "    let ds = __xs_bi_digits_str(digits)\n"
+        "    let n = ds.len()\n"
+        "    let cs = ds.chars()\n"
+        "    if fixed {\n"
+        "        if sc >= 0 {\n"
+        "            var z = \"\"\n"
+        "            var q = 0\n"
+        "            while q < sc {\n"
+        "                z = z + \"0\"\n"
+        "                q = q + 1\n"
+        "            }\n"
+        "            return sign + ds + z + \".0\"\n"
+        "        }\n"
+        "        let pos = n + sc\n"
+        "        if pos <= 0 {\n"
+        "            var z = \"\"\n"
+        "            var q = 0\n"
+        "            while q < 0 - pos {\n"
+        "                z = z + \"0\"\n"
+        "                q = q + 1\n"
+        "            }\n"
+        "            return sign + \"0.\" + z + ds\n"
+        "        }\n"
+        "        var ip2 = \"\"\n"
+        "        var fp = \"\"\n"
+        "        var q = 0\n"
+        "        while q < n {\n"
+        "            if q < pos { ip2 = ip2 + cs[q] } else { fp = fp + cs[q] }\n"
+        "            q = q + 1\n"
+        "        }\n"
+        "        return sign + ip2 + \".\" + fp\n"
+        "    }\n"
+        "    let ex = sc + n - 1\n"
+        "    var mant = cs[0]\n"
+        "    if n > 1 {\n"
+        "        mant = mant + \".\"\n"
+        "        var q = 1\n"
+        "        while q < n {\n"
+        "            mant = mant + cs[q]\n"
+        "            q = q + 1\n"
+        "        }\n"
+        "    }\n"
+        "    var es = \"+\"\n"
+        "    var ea = ex\n"
+        "    if ex < 0 {\n"
+        "        es = \"-\"\n"
+        "        ea = 0 - ex\n"
+        "    }\n"
+        "    var ed = str(ea)\n"
+        "    if ea < 10 { ed = \"0\" + ed }\n"
+        "    return sign + mant + \"e\" + es + ed\n"
+        "}\n"
+        "\n"
+        "fn __xs_round(x) {\n"
+        "    if type(x) != \"float\" { return x }\n"
+        "    if x != x or x >= 4503599627370496.0 or x <= -4503599627370496.0 { return x.floor() }\n"
+        "    if x >= 0.0 {\n"
+        "        let f = x.floor()\n"
+        "        if x - f >= 0.5 { return f + 1 }\n"
+        "        return f\n"
+        "    }\n"
+        "    let c = x.ceil()\n"
+        "    if c - x >= 0.5 { return c - 1 }\n"
+        "    return c\n"
+        "}\n"
+        "\n"
+        "fn __xs_round_to(x, d) {\n"
+        "    var s = 1.0\n"
+        "    var k = 0\n"
+        "    while k < d {\n"
+        "        s = s * 10.0\n"
+        "        k = k + 1\n"
+        "    }\n"
+        "    let y = float(x) * s\n"
+        "    if y != y or y >= 4503599627370496.0 or y <= -4503599627370496.0 { return y / s }\n"
+        "    return float(__xs_round(y)) / s\n"
+        "}\n";
+    Lexer lex; lexer_init(&lex, src, "<wasm-bigint-helpers>");
+    TokenArray ta = lexer_tokenize(&lex);
+    Parser p; parser_init(&p, &ta, "<wasm-bigint-helpers>");
     Node *prog = parser_parse(&p);
     token_array_free(&ta);
     comment_list_free(&lex.comments);
@@ -19610,6 +20575,245 @@ static void wasm_resolve_type_aliases(Node *program) {
     g_wasm_n_renames = saved;
 }
 
+/* Result / Option. Ok / Err / Some are the variants of one enum, built
+   with a bare path so they print as Ok(42) and type() says "Ok"; None is
+   null. Their methods live in xs (below); wasm_lower_results routes the
+   calls there when the receiver is one of them, and spells out `?`. */
+static Node *wasm_build_result_helpers(void) {
+    static const char *src =
+        "enum __XsResult { Ok(v), Err(e), Some(v) }\n"
+        "\n"
+        "fn __xs_res_tag(o) {\n"
+        "    if o == null { return \"None\" }\n"
+        "    let t = type(o)\n"
+        "    if t == \"Ok\" or t == \"Err\" or t == \"Some\" { return t }\n"
+        "    return \"\"\n"
+        "}\n"
+        "\n"
+        "fn __xs_res_inner(o) {\n"
+        "    match o {\n"
+        "        Ok(v) => v,\n"
+        "        Err(e) => e,\n"
+        "        Some(v) => v,\n"
+        "        _ => null,\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fn __xs_is_res(o) { return __xs_res_tag(o) != \"\" }\n"
+        "\n"
+        "fn __xs_variant_of(o) {\n"
+        "    let t = __xs_res_tag(o)\n"
+        "    if t != \"\" { return t }\n"
+        "    let k = type(o)\n"
+        "    if k == \"int\" or k == \"float\" or k == \"str\" or k == \"bool\" or k == \"array\" or k == \"map\" or k == \"fn\" or k == \"tuple\" or k == \"range\" { return \"\" }\n"
+        "    let s = str(o)\n"
+        "    let parts = s.split(\"::\")\n"
+        "    if parts.len() < 2 { return \"\" }\n"
+        "    return parts[1].split(\"(\")[0]\n"
+        "}\n"
+        "\n"
+        "fn __xs_try_is_err(o) { return __xs_variant_of(o) == \"Err\" }\n"
+        "\n"
+        "fn __xs_try_unwrap(o) {\n"
+        "    if __xs_variant_of(o) != \"Ok\" { return o }\n"
+        "    if __xs_res_tag(o) == \"Ok\" { return __xs_res_inner(o) }\n"
+        "    return o[2]\n"
+        "}\n"
+        "\n"
+        "fn __xs_res_wrap(t, v) {\n"
+        "    if t == \"Ok\" { return Ok(v) }\n"
+        "    if t == \"Err\" { return Err(v) }\n"
+        "    return Some(v)\n"
+        "}\n"
+        "\n"
+        "fn __xs_res_method(o, m, a) {\n"
+        "    let t = __xs_res_tag(o)\n"
+        "    let inner = __xs_res_inner(o)\n"
+        "    let good = t == \"Ok\" or t == \"Some\"\n"
+        "    var f = null\n"
+        "    if a.len() > 0 { f = a[0] }\n"
+        "    if m == \"is_ok\" { return t == \"Ok\" }\n"
+        "    if m == \"is_err\" { return t == \"Err\" }\n"
+        "    if m == \"is_some\" { return t == \"Some\" }\n"
+        "    if m == \"is_none\" { return t == \"None\" }\n"
+        "    if m == \"unwrap\" or m == \"expect\" or m == \"unwrap_err\" {\n"
+        "        if m == \"unwrap_err\" {\n"
+        "            if t == \"Err\" { return inner }\n"
+        "        } else {\n"
+        "            if good { return inner }\n"
+        "        }\n"
+        "        if m == \"expect\" and a.len() > 0 {\n"
+        "            throw #{\"kind\": \"ValueError\", \"message\": str(a[0])}\n"
+        "        }\n"
+        "        var d = \"None\"\n"
+        "        if o != null { d = str(o) }\n"
+        "        throw #{\"kind\": \"ValueError\", \"message\": m + \" called on \" + d}\n"
+        "    }\n"
+        "    if m == \"unwrap_or\" {\n"
+        "        if good { return inner }\n"
+        "        if a.len() > 0 { return a[0] }\n"
+        "        return null\n"
+        "    }\n"
+        "    if m == \"unwrap_or_else\" {\n"
+        "        if good { return inner }\n"
+        "        if f == null { return null }\n"
+        "        if t == \"Err\" { return f(inner) }\n"
+        "        return f()\n"
+        "    }\n"
+        "    if m == \"map\" {\n"
+        "        if good and f != null { return __xs_res_wrap(t, f(inner)) }\n"
+        "        return o\n"
+        "    }\n"
+        "    if m == \"map_err\" {\n"
+        "        if t == \"Err\" and f != null { return Err(f(inner)) }\n"
+        "        return o\n"
+        "    }\n"
+        "    if m == \"and_then\" {\n"
+        "        if good and f != null { return f(inner) }\n"
+        "        return o\n"
+        "    }\n"
+        "    if m == \"or_else\" {\n"
+        "        if good or f == null { return o }\n"
+        "        if t == \"Err\" { return f(inner) }\n"
+        "        return f()\n"
+        "    }\n"
+        "    if m == \"ok\" {\n"
+        "        if t == \"Ok\" { return Some(inner) }\n"
+        "        if t == \"Some\" { return o }\n"
+        "        return null\n"
+        "    }\n"
+        "    if m == \"err\" {\n"
+        "        if t == \"Err\" { return Some(inner) }\n"
+        "        return null\n"
+        "    }\n"
+        "    return o\n"
+        "}\n";
+    Lexer lex; lexer_init(&lex, src, "<wasm-result-helpers>");
+    TokenArray ta = lexer_tokenize(&lex);
+    Parser p; parser_init(&p, &ta, "<wasm-result-helpers>");
+    Node *prog = parser_parse(&p);
+    token_array_free(&ta);
+    comment_list_free(&lex.comments);
+    if (!prog || p.had_error) {
+        if (prog) node_free(prog);
+        return NULL;
+    }
+    return prog;
+}
+
+static int g_wasm_res_ctr = 0;
+
+static int wr_is_method(const char *m) {
+    static const char *const names[] = {
+        "is_ok", "is_err", "is_some", "is_none", "unwrap", "expect",
+        "unwrap_or", "unwrap_or_else", "unwrap_err", "map", "map_err",
+        "and_then", "or_else", "ok", "err", NULL
+    };
+    for (int k = 0; names[k]; k++) if (strcmp(names[k], m) == 0) return 1;
+    return 0;
+}
+
+static Node *wr_if_expr(Node *cond, Node *then_e, Node *else_e) {
+    Node *n = node_new(NODE_IF, span_zero());
+    n->if_expr.cond = cond;
+    n->if_expr.then = mk_block(nodelist_new(), then_e);
+    n->if_expr.else_branch = else_e ? mk_block(nodelist_new(), else_e) : NULL;
+    n->if_expr.elif_conds = nodelist_new();
+    n->if_expr.elif_thens = nodelist_new();
+    return n;
+}
+
+static void wr_walk(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (!n) return;
+    wv_children(n, wr_walk, ud);
+    switch (VAL_TAG(n)) {
+    case NODE_CALL: {
+        Node *c = n->call.callee;
+        if (!c || VAL_TAG(c) != NODE_IDENT || !c->ident.name) break;
+        const char *nm = c->ident.name;
+        if (strcmp(nm, "None") == 0 && n->call.args.len == 0) {
+            *slot = mk_null_lit();
+            break;
+        }
+        if ((!strcmp(nm, "Ok") || !strcmp(nm, "Err") || !strcmp(nm, "Some")) &&
+            n->call.args.len <= 1) {
+            Node *sc = node_new(NODE_SCOPE, span_zero());
+            sc->scope.nparts = 1;
+            sc->scope.parts = xs_malloc(sizeof(char *));
+            sc->scope.parts[0] = xs_strdup(nm);
+            n->call.callee = sc;
+            if (n->call.args.len == 0) nodelist_push(&n->call.args, mk_null_lit());
+        }
+        break;
+    }
+    case NODE_UNARY: {
+        if (n->unary.op[0] != '?' || n->unary.op[1] || n->unary.prefix) break;
+        /* { let t = e; if __xs_try_is_err(t) { return t }; __xs_try_unwrap(t) } */
+        char t[32];
+        snprintf(t, sizeof t, "__xsq%d", g_wasm_res_ctr++);
+        NodeList st = nodelist_new();
+        nodelist_push(&st, mk_let(t, n->unary.expr, 0));
+        Node *ret = node_new(NODE_RETURN, span_zero());
+        ret->ret.value = mk_ident(t);
+        NodeList rs = nodelist_new();
+        nodelist_push(&rs, ret);
+        Node *iff = node_new(NODE_IF, span_zero());
+        Node *ca[1] = { mk_ident(t) };
+        iff->if_expr.cond = mk_call_named("__xs_try_is_err", ca, 1);
+        iff->if_expr.then = mk_block(rs, NULL);
+        iff->if_expr.else_branch = NULL;
+        iff->if_expr.elif_conds = nodelist_new();
+        iff->if_expr.elif_thens = nodelist_new();
+        nodelist_push(&st, iff);
+        Node *ua[1] = { mk_ident(t) };
+        *slot = mk_block(st, mk_call_named("__xs_try_unwrap", ua, 1));
+        break;
+    }
+    case NODE_METHOD_CALL: {
+        const char *m = n->method_call.method;
+        Node *obj = n->method_call.obj;
+        if (!m || !wr_is_method(m) || !obj) break;
+        if (VAL_TAG(obj) == NODE_IDENT && obj->ident.name &&
+            strncmp(obj->ident.name, "__xsrm", 6) == 0) break;
+        /* { let o = obj; let a0 = ..; if __xs_is_res(o) { __xs_res_method(o, "m", [a0..]) }
+             else { o.m(a0..) } } */
+        int id = g_wasm_res_ctr++;
+        char o[32];
+        snprintf(o, sizeof o, "__xsrm%d", id);
+        NodeList st = nodelist_new();
+        nodelist_push(&st, mk_let(o, obj, 0));
+        int an = n->method_call.args.len;
+        Node **plain = an ? xs_malloc((size_t)an * sizeof(Node *)) : NULL;
+        Node *arr = node_new(NODE_LIT_ARRAY, span_zero());
+        arr->lit_array.elems = nodelist_new();
+        arr->lit_array.repeat_val = NULL;
+        arr->lit_array.repeat_cnt = NULL;
+        for (int k = 0; k < an; k++) {
+            char a[40];
+            snprintf(a, sizeof a, "__xsra%d_%d", id, k);
+            nodelist_push(&st, mk_let(a, n->method_call.args.items[k], 0));
+            plain[k] = mk_ident(a);
+            nodelist_push(&arr->lit_array.elems, mk_ident(a));
+        }
+        Node *ia[1] = { mk_ident(o) };
+        Node *ra[3] = { mk_ident(o), mk_str_lit(m), arr };
+        Node *ife = wr_if_expr(mk_call_named("__xs_is_res", ia, 1),
+                               mk_call_named("__xs_res_method", ra, 3),
+                               mk_method_call(mk_ident(o), m, plain, an));
+        free(plain);
+        *slot = mk_block(st, ife);
+        break;
+    }
+    default: break;
+    }
+}
+
+static void wasm_lower_results(Node *program) {
+    for (int i = 0; i < program->program.stmts.len; i++)
+        wr_walk(&program->program.stmts.items[i], NULL);
+}
+
 static void wasm_lower_program(Node *program, const char *src_filename) {
     if (!program || VAL_TAG(program) != NODE_PROGRAM) return;
 
@@ -19851,6 +21055,41 @@ static void wasm_lower_program(Node *program, const char *src_filename) {
        eagerly fills an items array and returns a generator value, inject
        the helpers, wrap every for-in iter in __gen_iter so we drive
        generators transparently as if they were arrays. */
+    {
+        /* the Result / Option helpers go first too */
+        Node *rhelpers = wasm_build_result_helpers();
+        if (rhelpers && VAL_TAG(rhelpers) == NODE_PROGRAM) {
+            NodeList combined = nodelist_new();
+            for (int i = 0; i < rhelpers->program.stmts.len; i++)
+                nodelist_push(&combined, lower_node(rhelpers->program.stmts.items[i]));
+            for (int i = 0; i < program->program.stmts.len; i++)
+                nodelist_push(&combined, program->program.stmts.items[i]);
+            free(rhelpers->program.stmts.items);
+            rhelpers->program.stmts.items = NULL;
+            rhelpers->program.stmts.len = 0;
+            rhelpers->program.stmts.cap = 0;
+            node_free(rhelpers);
+            free(program->program.stmts.items);
+            program->program.stmts = combined;
+        }
+        wasm_lower_results(program);
+        /* the bigint helpers go first, like the repeat helper below */
+        Node *helpers = wasm_build_bigint_helpers();
+        if (helpers && VAL_TAG(helpers) == NODE_PROGRAM) {
+            NodeList combined = nodelist_new();
+            for (int i = 0; i < helpers->program.stmts.len; i++)
+                nodelist_push(&combined, lower_node(helpers->program.stmts.items[i]));
+            for (int i = 0; i < program->program.stmts.len; i++)
+                nodelist_push(&combined, program->program.stmts.items[i]);
+            free(helpers->program.stmts.items);
+            helpers->program.stmts.items = NULL;
+            helpers->program.stmts.len = 0;
+            helpers->program.stmts.cap = 0;
+            node_free(helpers);
+            free(program->program.stmts.items);
+            program->program.stmts = combined;
+        }
+    }
     if (g_wasm_repeat_used) {
         /* lowering met a [value; count]: its helper goes first */
         Node *helpers = wasm_build_repeat_helper();
@@ -20013,7 +21252,6 @@ static const char *find_unsupported_for_wasm(Node *n) {
 /* ---- generic child walk ----
    Calls f on the slot of every child node, so a pass can read or
    replace it. Field-for-field the same set node_free releases. */
-typedef void (*WvFn)(Node **slot, void *ud);
 
 static void wv_list(NodeList *l, WvFn f, void *ud) {
     for (int i = 0; i < l->len; i++) if (l->items[i]) f(&l->items[i], ud);
@@ -20164,6 +21402,93 @@ static ParamList *wv_fn_params(Node *n) {
     }
 }
 
+/* growable name set for the passes below (NameSet stops at 32) */
+typedef struct { char **names; int n, cap; } WSet;
+
+static void ws_init(WSet *s) { s->names = NULL; s->n = s->cap = 0; }
+static int ws_has(WSet *s, const char *name) {
+    for (int i = 0; i < s->n; i++) if (strcmp(s->names[i], name) == 0) return 1;
+    return 0;
+}
+static void ws_add(WSet *s, const char *name) {
+    if (!name || ws_has(s, name)) return;
+    if (s->n == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 16;
+        s->names = xs_realloc(s->names, (size_t)s->cap * sizeof(char *));
+    }
+    s->names[s->n++] = xs_strdup(name);
+}
+static void ws_free(WSet *s) {
+    for (int i = 0; i < s->n; i++) free(s->names[i]);
+    free(s->names);
+    ws_init(s);
+}
+
+/* ---- try ----
+   An error leaves the function it was raised in (see compile_stmt), so
+   a try body runs as a lambda called in place: the error ends the
+   lambda and lands on the try's flag check, which runs the catch.
+   Bodies that `return`, `break`, `continue`, `yield`, `await` or use `?`
+   have to act on the enclosing function, so they stay inline; there an
+   error only reaches the catch at the end of the body. */
+static void wt_flow(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (wv_is_fn(n)) return;
+    switch (VAL_TAG(n)) {
+    case NODE_RETURN: case NODE_BREAK: case NODE_CONTINUE:
+    case NODE_YIELD: case NODE_AWAIT:
+        *(int *)ud = 1;
+        return;
+    case NODE_UNARY:
+        if (n->unary.op[0] == '?') { *(int *)ud = 1; return; }
+        break;
+    default: break;
+    }
+    wv_children(n, wt_flow, ud);
+}
+
+/* names some `del` removes: a try body reading one stays inline, since
+   a closure would capture the deleted slot instead of raising on it */
+static void wt_dels(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (VAL_TAG(n) == NODE_DEL && n->del_.name) ws_add(ud, n->del_.name);
+    wv_children(n, wt_dels, ud);
+}
+
+typedef struct { WSet *dels; int hit; } WtUse;
+static void wt_uses(Node **slot, void *ud) {
+    WtUse *u = ud;
+    Node *n = *slot;
+    if (VAL_TAG(n) == NODE_IDENT && n->ident.name && ws_has(u->dels, n->ident.name)) u->hit = 1;
+    wv_children(n, wt_uses, ud);
+}
+
+static void wt_walk(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (VAL_TAG(n) == NODE_TRY && n->try_.body) {
+        int flow = 0;
+        wt_flow(&n->try_.body, &flow);
+        WtUse use = { ud, 0 };
+        if (!flow && ((WSet *)ud)->n > 0) wt_uses(&n->try_.body, &use);
+        if (!flow && !use.hit) {
+            Node *call = node_new(NODE_CALL, span_zero());
+            call->call.callee = mk_lambda(0, NULL, n->try_.body);
+            call->call.args = nodelist_new();
+            call->call.kwargs = nodepairlist_new();
+            n->try_.body = mk_block(nodelist_new(), call);
+        }
+    }
+    wv_children(n, wt_walk, ud);
+}
+
+static void wasm_lower_try_bodies(Node *program) {
+    WSet dels;
+    ws_init(&dels);
+    wv_children(program, wt_dels, &dels);
+    wv_children(program, wt_walk, &dels);
+    ws_free(&dels);
+}
+
 /* ---- defer ----
    The body of a function that runs a `defer` moves into a lambda it
    calls right away, so a `return` anywhere in it lands back in the
@@ -20171,7 +21496,9 @@ static ParamList *wv_fn_params(Node *n) {
 
      let __xs_defers = []
      let __xs_dres = (fn() { body })()
+     let __xs_derr = __xs_err_hold()      -- an error from the body waits
      while __xs_defers.len() > 0 { let __xs_df = __xs_defers.pop(); __xs_df() }
+     __xs_err_rethrow(__xs_derr)
      __xs_dres
 
    and each `defer b` becomes `__xs_defers.push(fn() { b })`, a closure
@@ -20222,6 +21549,8 @@ static void wd_lower_fn(Node *fn) {
     call->call.args = nodelist_new();
     call->call.kwargs = nodepairlist_new();
     nodelist_push(&stmts, mk_let("__xs_dres", call, 0));
+    /* an error from the body waits while the defers run */
+    nodelist_push(&stmts, mk_let("__xs_derr", mk_call_named("__xs_err_hold", NULL, 0), 0));
 
     Node *len = mk_method_call(mk_ident("__xs_defers"), "len", NULL, 0);
     Node *cond = node_new(NODE_BINOP, span_zero());
@@ -20237,6 +21566,10 @@ static void wd_lower_fn(Node *fn) {
     wh->while_loop.body = mk_block(ws, NULL);
     wh->while_loop.label = NULL;
     nodelist_push(&stmts, wh);
+    {
+        Node *arg = mk_ident("__xs_derr");
+        nodelist_push(&stmts, mk_expr_stmt(mk_call_named("__xs_err_rethrow", &arg, 1)));
+    }
 
     *bslot = mk_block(stmts, mk_ident("__xs_dres"));
 }
@@ -20249,28 +21582,6 @@ static void wd_walk(Node **slot, void *ud) {
 
 static void wasm_lower_defers(Node *program) {
     wv_children(program, wd_walk, NULL);
-}
-
-/* growable name set for the passes below (NameSet stops at 32) */
-typedef struct { char **names; int n, cap; } WSet;
-
-static void ws_init(WSet *s) { s->names = NULL; s->n = s->cap = 0; }
-static int ws_has(WSet *s, const char *name) {
-    for (int i = 0; i < s->n; i++) if (strcmp(s->names[i], name) == 0) return 1;
-    return 0;
-}
-static void ws_add(WSet *s, const char *name) {
-    if (!name || ws_has(s, name)) return;
-    if (s->n == s->cap) {
-        s->cap = s->cap ? s->cap * 2 : 16;
-        s->names = xs_realloc(s->names, (size_t)s->cap * sizeof(char *));
-    }
-    s->names[s->n++] = xs_strdup(name);
-}
-static void ws_free(WSet *s) {
-    for (int i = 0; i < s->n; i++) free(s->names[i]);
-    free(s->names);
-    ws_init(s);
 }
 
 /* names a fn body binds itself, not counting nested fns */
@@ -20590,8 +21901,9 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
        is free to ignore the param. */
     wasm_normalize_tag_block_lambdas(program);
 
-    /* `defer` bodies become closures run on the way out, and locals a
-       closure shares with its function get a cell (see each pass). */
+    /* try bodies and `defer` bodies become closures, and locals a closure
+       shares with its function get a cell (see each pass). */
+    wasm_lower_try_bodies(program);
     wasm_lower_defers(program);
     wasm_box_shared_captures(program);
 
@@ -20658,6 +21970,16 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
     /* Collect user function declarations */
     FuncInfo fn_infos[MAX_FUNCS] = {0};
     int n_funcs = collect_functions(program, fn_infos, MAX_FUNCS, &funcs, &methods);
+    {
+        int f = funcs_find(&funcs, "__xs_bi_op");
+        g_wasm_bi_op_fn = f >= 0 ? USER_FUNC_BASE + f : -1;
+        f = funcs_find(&funcs, "__xs_bi_float");
+        g_wasm_bi_tof_fn = f >= 0 ? USER_FUNC_BASE + f : -1;
+        f = funcs_find(&funcs, "__xs_fmt_float");
+        g_wasm_fmt_fn = f >= 0 ? USER_FUNC_BASE + f : -1;
+        f = funcs_find(&funcs, "__xs_int");
+        g_wasm_int_fn = f >= 0 ? USER_FUNC_BASE + f : -1;
+    }
 
     int has_main = (funcs_find(&funcs, "main") >= 0);
     int main_func_idx = -1;
@@ -20693,6 +22015,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         ctx.in_loop = 0;
         ctx.break_depth = 1;
         ctx.continue_depth = 0;
+        ctx.no_err_check = 0;
         ctx.fn_infos = fn_infos;
         ctx.cur_fn_idx = i;
         ctx.top_bindings = &top_bindings;
@@ -20778,6 +22101,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         ctx.in_loop = 0;
         ctx.break_depth = 1;
         ctx.continue_depth = 0;
+        ctx.no_err_check = 0;
         ctx.fn_infos = fn_infos;
         ctx.cur_fn_idx = -1;
         ctx.top_bindings = &top_bindings;
@@ -21129,6 +22453,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         buf_leb128_u(&sec, 2);
         /* RT_INT_OP: (i32, i32, i32) -> i32 = type 5 */
         buf_leb128_u(&sec, 5);
+        /* RT_UNCAUGHT: (i32) -> i32 = type 2 */
+        buf_leb128_u(&sec, 2);
 
         /* User function type indices - use arity-based types.
            collect_nested already folds the implicit __env parameter into
@@ -21320,7 +22646,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         /* 26: $map_new */
         build_rt_func(&sec, 0, 1, emit_rt_map_new);
         /* 27: $map_set (3 params, 2 extra) */
-        build_rt_func(&sec, 3, 4, emit_rt_map_set);
+        build_rt_func(&sec, 3, 7, emit_rt_map_set);
         /* 28: $map_get (2 params, 4 extra: dp, len, i, kptr) */
         build_rt_func(&sec, 2, 4, emit_rt_map_get);
         /* 29: $val_index */
@@ -21527,6 +22853,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
             buf_append(&sec, &func);
             buf_free(&func); buf_free(&body);
         }
+        /* 93: RT_UNCAUGHT (1 param, 5 extras) */
+        build_rt_func(&sec, 1, 5, emit_rt_uncaught);
 
         /* User function bodies */
         for (int i = 0; i < total_user_funcs; i++) {

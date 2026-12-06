@@ -693,10 +693,9 @@ static void emit_expr(SB *s, Node *n, int depth) {
             emit_expr(s, n->binop.right, depth);
             sb_addc(s, ')');
         } else if (strcmp(op, "//") == 0) {
-            /* integer division */
-            sb_add(s, "Math.floor(");
+            sb_add(s, "__xs_floordiv(");
             emit_expr(s, n->binop.left, depth);
-            sb_add(s, " / ");
+            sb_add(s, ", ");
             emit_expr(s, n->binop.right, depth);
             sb_addc(s, ')');
         } else if (strcmp(op, "and") == 0) {
@@ -941,6 +940,12 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 n->call.callee->ident.name && n->call.callee->ident.name[0] >= 'A' &&
                 n->call.callee->ident.name[0] <= 'Z') {
                 is_ctor = 1;
+                /* the Result / Option builtins are plain functions, and
+                   `new` would turn None()'s null into {} */
+                const char *cn = n->call.callee->ident.name;
+                if (!strcmp(cn, "Ok") || !strcmp(cn, "Err") ||
+                    !strcmp(cn, "Some") || !strcmp(cn, "None"))
+                    is_ctor = 0;
             }
             if (is_ctor) sb_add(s, "new ");
             emit_expr(s, n->call.callee, depth);
@@ -1081,25 +1086,25 @@ static void emit_expr(SB *s, Node *n, int depth) {
             break;
         }
         if (m && strcmp(m, "abs") == 0 && nargs == 0) {
-            sb_add(s, "Math.abs(");
+            sb_add(s, "__xs_abs(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
             break;
         }
         if (m && strcmp(m, "floor") == 0 && nargs == 0) {
-            sb_add(s, "Math.floor(");
+            sb_add(s, "__xs_floor(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
             break;
         }
         if (m && strcmp(m, "ceil") == 0 && nargs == 0) {
-            sb_add(s, "Math.ceil(");
+            sb_add(s, "__xs_ceil(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
             break;
         }
         if (m && strcmp(m, "round") == 0 && nargs == 0) {
-            sb_add(s, "Math.round(");
+            sb_add(s, "__xs_round(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
             break;
@@ -1811,7 +1816,14 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, "(new (");
             emit_expr(s, n->spawn_.expr, depth);
             sb_add(s, ")())");
-        } else if (n->spawn_.expr && VAL_TAG(n->spawn_.expr) == NODE_CALL) {
+        } else if (n->spawn_.expr && VAL_TAG(n->spawn_.expr) == NODE_CALL &&
+                   n->spawn_.expr->call.callee &&
+                   VAL_TAG(n->spawn_.expr->call.callee) == NODE_IDENT &&
+                   n->spawn_.expr->call.callee->ident.name &&
+                   n->spawn_.expr->call.callee->ident.name[0] >= 'A' &&
+                   n->spawn_.expr->call.callee->ident.name[0] <= 'Z') {
+            /* `spawn Counter(0)`: an actor / class with arguments. A call
+               of a plain function (`spawn work(1)`) runs as a task below. */
             sb_add(s, "(new (");
             emit_expr(s, n->spawn_.expr->call.callee, depth);
             sb_add(s, ")(");
@@ -2066,6 +2078,8 @@ static void emit_expr(SB *s, Node *n, int depth) {
         sb_addc(s, '}');
         if (n->try_.catch_arms.len > 0) {
             sb_add(s, " catch (__e) {\n");
+            sb_indent(s, depth + 1);
+            sb_add(s, "if (__e instanceof __XsTryErr) throw __e;\n");
             for (int i = 0; i < n->try_.catch_arms.len; i++) {
                 MatchArm *arm = &n->try_.catch_arms.items[i];
                 emit_pattern_bindings(s, arm->pattern, "__e", depth + 1);
@@ -2436,7 +2450,11 @@ static void emit_pattern_cond(SB *s, Node *pat, const char *subject, int depth) 
         break;
     }
     case NODE_PAT_ENUM: {
-        if (pat->pat_enum.path) {
+        if (pat->pat_enum.path && !strchr(pat->pat_enum.path, ':') &&
+            !strchr(pat->pat_enum.path, '.')) {
+            sb_printf(s, "(%s != null && typeof %s.tag === \"string\" && (%s.tag === \"%s\" || %s.tag.endsWith(\"::%s\"))",
+                      subject, subject, subject, pat->pat_enum.path, subject, pat->pat_enum.path);
+        } else if (pat->pat_enum.path) {
             sb_printf(s, "(%s != null && %s.tag === \"%s\"", subject, subject, pat->pat_enum.path);
         } else {
             sb_printf(s, "(%s != null", subject);
@@ -2608,7 +2626,7 @@ static int node_has_perform(Node *n) {
     case NODE_BLOCK:
         for (int i = 0; i < n->block.stmts.len; i++)
             if (node_has_perform(n->block.stmts.items[i])) return 1;
-        return 0;
+        return node_has_perform(n->block.expr);
     case NODE_EXPR_STMT:  return node_has_perform(n->expr_stmt.expr);
     case NODE_RETURN:     return node_has_perform(n->ret.value);
     case NODE_LET: case NODE_VAR: return node_has_perform(n->let.value);
@@ -3211,6 +3229,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_addc(s, '}');
         if (n->try_.catch_arms.len > 0) {
             sb_add(s, " catch (__e) {\n");
+            sb_indent(s, depth + 1);
+            sb_add(s, "if (__e instanceof __XsTryErr) throw __e;\n");
             for (int i = 0; i < n->try_.catch_arms.len; i++) {
                 MatchArm *arm = &n->try_.catch_arms.items[i];
                 /* emit pattern bindings for catch */
@@ -4113,6 +4133,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    if (typeof v === \"number\" || typeof v === \"bigint\" || typeof v === \"boolean\") return String(v);\n");
     sb_add(&s, "    if (v && v._xs_kind === 'duration') return __xs_dur_repr(v);\n");
     sb_add(&s, "    if (typeof v === 'function' && v.__xs_kind) return '<' + v.__xs_kind + ' ' + v.name + '>';\n");
+    sb_add(&s, "    if (typeof v === 'function' && v.__xs_native) return '<native fn>';\n");
     sb_add(&s, "    if (v && typeof v === 'object' && v.__xs_enum) return '<enum ' + v.__xs_enum + '>';\n");
     sb_add(&s, "    if (Array.isArray(v)) {\n");
     sb_add(&s, "        const open = v.__xs_is_tuple ? \"(\" : \"[\";\n");
@@ -4255,10 +4276,47 @@ char *transpile_js(Node *program, const char *filename) {
        Result::Err via a sentinel exception caught by the enclosing
        fn so the early-return semantics match the interp. */
     sb_add(&s, "class __XsTryErr { constructor(v) { this.value = v; } }\n");
+    sb_add(&s, "const __xs_result = (tag, v) => Object.freeze({tag: tag, data: [v === undefined ? null : v]});\n");
+    sb_add(&s, "globalThis.Ok ?\?= function (v) { return __xs_result('Ok', v); };\n");
+    sb_add(&s, "globalThis.Err ?\?= function (v) { return __xs_result('Err', v); };\n");
+    sb_add(&s, "globalThis.Some ?\?= function (v) { return __xs_result('Some', v); };\n");
+    sb_add(&s, "globalThis.None ?\?= function () { return null; };\n");
+    sb_add(&s, "for (const __f of [Ok, Err, Some, None]) __f.__xs_native = true;\n");
+    sb_add(&s, "const __xs_result_names = new Set(['is_ok', 'is_err', 'is_some', 'is_none', 'unwrap', 'expect', 'unwrap_or', 'unwrap_or_else', 'unwrap_err', 'map', 'map_err', 'and_then', 'or_else', 'ok', 'err']);\n");
+    sb_add(&s, "const __xs_is_result = (v) => v != null && typeof v === 'object' && (v.tag === 'Ok' || v.tag === 'Err' || v.tag === 'Some') && Array.isArray(v.data);\n");
+    sb_add(&s, "const __xs_result_method = (o, m, args) => {\n");
+    sb_add(&s, "    const v = o == null ? 'None' : o.tag;\n");
+    sb_add(&s, "    const inner = o == null || o.data.length === 0 ? null : o.data[0];\n");
+    sb_add(&s, "    const good = v === 'Ok' || v === 'Some';\n");
+    sb_add(&s, "    const f = args[0];\n");
+    sb_add(&s, "    const desc = () => o == null ? 'None' : __xs_repr(o);\n");
+    sb_add(&s, "    switch (m) {\n");
+    sb_add(&s, "        case 'is_ok': return v === 'Ok';\n");
+    sb_add(&s, "        case 'is_err': return v === 'Err';\n");
+    sb_add(&s, "        case 'is_some': return v === 'Some';\n");
+    sb_add(&s, "        case 'is_none': return v === 'None';\n");
+    sb_add(&s, "        case 'unwrap': case 'expect':\n");
+    sb_add(&s, "            if (good) return inner;\n");
+    sb_add(&s, "            if (m === 'expect' && args.length > 0) throw __xs_err('ValueError', __xs_repr(args[0]));\n");
+    sb_add(&s, "            throw __xs_err('ValueError', 'unwrap called on ' + desc());\n");
+    sb_add(&s, "        case 'unwrap_err':\n");
+    sb_add(&s, "            if (v === 'Err') return inner;\n");
+    sb_add(&s, "            throw __xs_err('ValueError', 'unwrap_err called on ' + desc());\n");
+    sb_add(&s, "        case 'unwrap_or': return good ? inner : (args.length > 0 ? args[0] : null);\n");
+    sb_add(&s, "        case 'unwrap_or_else': return good ? inner : (f ? (v === 'Err' ? f(inner) : f()) : null);\n");
+    sb_add(&s, "        case 'map': return good && f ? __xs_result(v, f(inner)) : o;\n");
+    sb_add(&s, "        case 'map_err': return v === 'Err' && f ? __xs_result('Err', f(inner)) : o;\n");
+    sb_add(&s, "        case 'and_then': return good && f ? f(inner) : o;\n");
+    sb_add(&s, "        case 'or_else': return !good && f ? (v === 'Err' ? f(inner) : f()) : o;\n");
+    sb_add(&s, "        case 'ok': return v === 'Ok' ? __xs_result('Some', inner) : (v === 'Some' ? o : null);\n");
+    sb_add(&s, "        case 'err': return v === 'Err' ? __xs_result('Some', inner) : null;\n");
+    sb_add(&s, "    }\n");
+    sb_add(&s, "    return o;\n");
+    sb_add(&s, "};\n");
     sb_add(&s, "const __xs_try = (v) => {\n");
     sb_add(&s, "    if (v && typeof v === 'object' && typeof v.tag === 'string') {\n");
-    sb_add(&s, "        if (v.tag.endsWith('::Err')) throw new __XsTryErr(v);\n");
-    sb_add(&s, "        if (v.tag.endsWith('::Ok')) return v.data && v.data.length > 0 ? v.data[0] : null;\n");
+    sb_add(&s, "        if (v.tag === 'Err' || v.tag.endsWith('::Err')) throw new __XsTryErr(v);\n");
+    sb_add(&s, "        if (v.tag === 'Ok' || v.tag.endsWith('::Ok')) return v.data && v.data.length > 0 ? v.data[0] : null;\n");
     sb_add(&s, "    }\n");
     sb_add(&s, "    return v;\n");
     sb_add(&s, "};\n");
@@ -4338,6 +4396,18 @@ char *transpile_js(Node *program, const char *filename) {
        negative count throws, a left shift grows into a bigint. */
     sb_add(&s, "const __xs_isint = (v) => (typeof v === 'number' && Number.isInteger(v)) || typeof v === 'bigint';\n");
     sb_add(&s, "const __xs_small = (r) => (r >= -9007199254740991n && r <= 9007199254740991n) ? Number(r) : r;\n");
+    /* `//` floors; on ints (and bigints) it stays exact and int // 0
+       throws like the other backends, instead of giving Infinity. */
+    sb_add(&s, "const __xs_floordiv = (a, b) => {\n");
+    sb_add(&s, "    if (__xs_isint(a) && __xs_isint(b)) {\n");
+    sb_add(&s, "        const x = BigInt(a), y = BigInt(b);\n");
+    sb_add(&s, "        if (y === 0n) throw __xs_err('division by zero', 'cannot divide by zero');\n");
+    sb_add(&s, "        let q = x / y;\n");
+    sb_add(&s, "        if (x % y !== 0n && ((x < 0n) !== (y < 0n))) q -= 1n;\n");
+    sb_add(&s, "        return __xs_small(q);\n");
+    sb_add(&s, "    }\n");
+    sb_add(&s, "    return Math.floor(Number(a) / Number(b));\n");
+    sb_add(&s, "};\n");
     sb_add(&s, "const __xs_bit = (op, a, b) => {\n");
     sb_add(&s, "    if (!__xs_isint(a) || !__xs_isint(b))\n");
     sb_add(&s, "        throw __xs_err('type mismatch', \"operator '\" + op + \"' is not defined for \" + __xs_type(a) + ' and ' + __xs_type(b));\n");
@@ -4371,10 +4441,11 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "        if (bb === 0n) throw __xs_err('division by zero', 'division by zero');\n");
     sb_add(&s, "        return __xs_dur(a.ns / bb);\n");
     sb_add(&s, "    }\n");
-    sb_add(&s, "    if (typeof b === 'bigint') {\n");
-    sb_add(&s, "        if (b === 0n) throw __xs_err('division by zero', 'division by zero');\n");
-    sb_add(&s, "        const ba = typeof a === 'bigint' ? a : BigInt(Math.trunc(a));\n");
-    sb_add(&s, "        return ba / b;\n");
+    sb_add(&s, "    if (typeof a === 'bigint' || typeof b === 'bigint') {\n");
+    sb_add(&s, "        if (!__xs_isint(a) || !__xs_isint(b)) return Number(a) / Number(b);\n");
+    sb_add(&s, "        const y = BigInt(b);\n");
+    sb_add(&s, "        if (y === 0n) throw __xs_err('division by zero', 'division by zero');\n");
+    sb_add(&s, "        return __xs_small(BigInt(a) / y);\n");
     sb_add(&s, "    }\n");
     sb_add(&s, "    if (b === 0) {\n");
     sb_add(&s, "        if (Number.isInteger(a) && Number.isInteger(b)) throw __xs_err('division by zero', 'division by zero');\n");
@@ -4622,7 +4693,9 @@ char *transpile_js(Node *program, const char *filename) {
        resolve to undefined under .method(). The helper picks the right
        lookup site for each shape. */
     sb_add(&s, "const __xs_call_method = (o, m, ...args) => {\n");
+    sb_add(&s, "    if (__xs_result_names.has(m) && (o == null || __xs_is_result(o))) return __xs_result_method(o, m, args);\n");
     sb_add(&s, "    if (o == null) throw new TypeError(\"method '\" + m + \"' on null\");\n");
+    sb_add(&s, "    if ((typeof o === 'number' || typeof o === 'bigint') && m === 'round') return __xs_round(o, args[0]);\n");
     sb_add(&s, "    if (o instanceof Map) {\n");
     sb_add(&s, "        if (o.has(m)) { const f = o.get(m); if (typeof f === 'function') return f(...args); }\n");
     /* XS map methods that JS Map doesn't expose by the same name, plus
@@ -4884,15 +4957,25 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    if (typeof v === 'bigint') return v;\n");
     sb_add(&s, "    if (typeof v === 'number') {\n");
     sb_add(&s, "        if (Number.isNaN(v) || !Number.isFinite(v)) throw __xs_err('TypeError', \"int(): can't convert non-finite float\");\n");
-    sb_add(&s, "        return Math.trunc(v);\n");
+    sb_add(&s, "        const t = Math.trunc(v);\n");
+    sb_add(&s, "        return Number.isSafeInteger(t) ? t : __xs_small(BigInt(t));\n");
     sb_add(&s, "    }\n");
     sb_add(&s, "    if (typeof v === 'boolean') return v ? 1 : 0;\n");
     sb_add(&s, "    if (typeof v === 'string') {\n");
-    sb_add(&s, "        const trimmed = v.trim();\n");
-    sb_add(&s, "        if (trimmed.length === 0) throw __xs_err('ValueError', \"int(): empty string\");\n");
-    sb_add(&s, "        const n = Number(trimmed);\n");
-    sb_add(&s, "        if (Number.isNaN(n)) throw __xs_err('ValueError', \"int(): invalid literal: '\" + v + \"'\");\n");
-    sb_add(&s, "        return Math.trunc(n);\n");
+    sb_add(&s, "        const t = v.replace(/^[ \\t\\n\\r]+|[ \\t\\n\\r]+$/g, '');\n");
+    sb_add(&s, "        if (t.length === 0) throw __xs_err('ValueError', \"int(): empty string\");\n");
+    sb_add(&s, "        let i = 0, neg = false, pre = '';\n");
+    sb_add(&s, "        if (t[0] === '-' || t[0] === '+') { neg = t[0] === '-'; i = 1; }\n");
+    sb_add(&s, "        const p2 = t.slice(i, i + 2).toLowerCase();\n");
+    sb_add(&s, "        let dig = /^[0-9]+/;\n");
+    sb_add(&s, "        if (p2 === '0x') { pre = p2; dig = /^[0-9a-fA-F]+/; i += 2; }\n");
+    sb_add(&s, "        else if (p2 === '0b') { pre = p2; dig = /^[01]+/; i += 2; }\n");
+    sb_add(&s, "        else if (p2 === '0o') { pre = p2; dig = /^[0-7]+/; i += 2; }\n");
+    sb_add(&s, "        const m = dig.exec(t.slice(i));\n");
+    sb_add(&s, "        if (!m) throw __xs_err('ValueError', \"int(): invalid literal: '\" + v + \"'\");\n");
+    sb_add(&s, "        if (i + m[0].length !== t.length) throw __xs_err('ValueError', \"int(): trailing characters in '\" + v + \"'\");\n");
+    sb_add(&s, "        const n = BigInt(pre + m[0]);\n");
+    sb_add(&s, "        return __xs_small(neg ? -n : n);\n");
     sb_add(&s, "    }\n");
     sb_add(&s, "    throw __xs_err('TypeError', 'int(): cannot convert from this type');\n");
     sb_add(&s, "};\n");
@@ -4950,7 +5033,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "const math = {\n");
     sb_add(&s, "    pi: Math.PI, e: Math.E, tau: Math.PI * 2, inf: Infinity, nan: NaN,\n");
     sb_add(&s, "    abs: Math.abs, sqrt: Math.sqrt, pow: Math.pow,\n");
-    sb_add(&s, "    floor: Math.floor, ceil: Math.ceil, round: Math.round, trunc: Math.trunc,\n");
+    sb_add(&s, "    floor: (x) => __xs_floor(x), ceil: (x) => __xs_ceil(x), round: (x, d) => __xs_round(x, d), trunc: Math.trunc,\n");
     sb_add(&s, "    sin: Math.sin, cos: Math.cos, tan: Math.tan,\n");
     sb_add(&s, "    asin: Math.asin, acos: Math.acos, atan: Math.atan, atan2: Math.atan2,\n");
     sb_add(&s, "    sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh,\n");
@@ -5353,7 +5436,19 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "globalThis.reversed ?\?= (arr) => [...arr].reverse();\n");
     sb_add(&s, "globalThis.enumerate ?\?= (arr) => arr.map((v, i) => __xs_tuple([i, v]));\n");
     sb_add(&s, "globalThis.zip ?\?= (...arrs) => { const n = Math.min(...arrs.map(a => a.length)); const r = []; for (let i = 0; i < n; i++) r.push(__xs_tuple(arrs.map(a => a[i]))); return r; };\n");
-    sb_add(&s, "globalThis.abs ?\?= (x) => typeof x === 'bigint' ? (x < 0n ? -x : x) : Math.abs(x);\n");
+    sb_add(&s, "const __xs_abs = (x) => typeof x === 'bigint' ? __xs_small(x < 0n ? -x : x) : Math.abs(x);\n");
+    sb_add(&s, "globalThis.abs ?\?= __xs_abs;\n");
+    sb_add(&s, "const __xs_whole = (t) => Number.isFinite(t) && !Number.isSafeInteger(t) ? __xs_small(BigInt(t)) : t;\n");
+    sb_add(&s, "const __xs_floor = (x) => typeof x === 'number' ? __xs_whole(Math.floor(x)) : x;\n");
+    sb_add(&s, "const __xs_ceil = (x) => typeof x === 'number' ? __xs_whole(Math.ceil(x)) : x;\n");
+    sb_add(&s, "const __xs_round_away = (x) => x < 0 ? -Math.round(-x) : Math.round(x);\n");
+    sb_add(&s, "const __xs_round = (x, d) => {\n");
+    sb_add(&s, "    if (d !== undefined && d !== null) { const s = 10 ** Number(d); return __xs_round_away(Number(x) * s) / s; }\n");
+    sb_add(&s, "    return typeof x === 'number' ? __xs_whole(__xs_round_away(x)) : x;\n");
+    sb_add(&s, "};\n");
+    sb_add(&s, "globalThis.floor ?\?= __xs_floor;\n");
+    sb_add(&s, "globalThis.ceil ?\?= __xs_ceil;\n");
+    sb_add(&s, "globalThis.round ?\?= __xs_round;\n");
     /* Tuples are arrays with a marker so __xs_repr can render them with
        parens like the VM does. Defining as a property on the array is
        cheap; subclassing Array breaks too many JS interop paths. */

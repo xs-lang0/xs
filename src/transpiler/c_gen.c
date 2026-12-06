@@ -503,7 +503,14 @@ static void register_fn_sig_pure(const char *name, int n_params, int is_pure) {
         n_fn_sigs++;
     }
 }
+/* parameters of the fn whose body is being emitted: one of them named
+   like a top-level fn is that value, not the fn */
+static ParamList *g_cur_params = NULL;
 static int lookup_fn_param_count(const char *name) {
+    if (g_cur_params)
+        for (int p = 0; p < g_cur_params->len; p++)
+            if (g_cur_params->items[p].name &&
+                strcmp(g_cur_params->items[p].name, name) == 0) return -1;
     /* preserve "first wins" lookup semantics that callers depend on for
      * "is this a known function" checks. */
     for (int i = 0; i < n_fn_sigs; i++)
@@ -1090,6 +1097,16 @@ static const char *c_type_kind(const char *name) {
 
 /* `Color.Red` / `Shape.Circle(r)`: an enum name followed by one of its
    variants, which is the same as `Color::Red` / `Shape::Circle(r)` */
+static int c_is_result_method(const char *m) {
+    static const char *const names[] = {
+        "is_ok", "is_err", "is_some", "is_none", "unwrap", "expect",
+        "unwrap_or", "unwrap_or_else", "unwrap_err", "map", "map_err",
+        "and_then", "or_else", "ok", "err", NULL
+    };
+    for (int k = 0; names[k]; k++) if (strcmp(names[k], m) == 0) return 1;
+    return 0;
+}
+
 static int c_enum_variant(Node *obj, const char *variant) {
     if (!obj || VAL_TAG(obj) != NODE_IDENT || !variant) return 0;
     const char *k = c_type_kind(obj->ident.name);
@@ -1901,7 +1918,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_indent(s, depth + 2);
             sb_printf(s, "xs_val __tv_%d = xs_index(__try_%d, XS_STR(\"_variant\"));\n", tid, tid);
             sb_indent(s, depth + 2);
-            sb_printf(s, "if (__tv_%d.tag == 2 && __tv_%d.s && strcmp(__tv_%d.s, \"Err\") == 0) return __try_%d;\n",
+            sb_printf(s, "if (__tv_%d.tag == 2 && __tv_%d.s && strcmp(__tv_%d.s, \"Err\") == 0) { xs_run_defers(__saved_defer_top); xs_pop_frame(); return __try_%d; }\n",
                       tid, tid, tid, tid);
             sb_indent(s, depth + 2);
             sb_printf(s, "if (__tv_%d.tag == 2 && __tv_%d.s && strcmp(__tv_%d.s, \"Ok\") == 0) __try_v_%d = xs_index(__try_%d, XS_STR(\"0\"));\n",
@@ -1976,16 +1993,40 @@ static void emit_expr(SB *s, Node *n, int depth) {
             if (n->call.args.len > 0) emit_expr(s, n->call.args.items[0], depth);
             else sb_add(s, "XS_INT(0)");
             sb_add(s, ")))");
+        } else if ((is_callee_name(n->call.callee, "floor") ||
+                    is_callee_name(n->call.callee, "ceil") ||
+                    is_callee_name(n->call.callee, "round")) && n->call.args.len >= 1) {
+            const char *cn = n->call.callee->ident.name;
+            if (strcmp(cn, "round") == 0 && n->call.args.len >= 2) {
+                sb_add(s, "xs_num_round_to(");
+                emit_expr(s, n->call.args.items[0], depth);
+                sb_add(s, ", ");
+                emit_expr(s, n->call.args.items[1], depth);
+                sb_add(s, ")");
+            } else {
+                sb_printf(s, "xs_num_%s(", cn);
+                emit_expr(s, n->call.args.items[0], depth);
+                sb_add(s, ")");
+            }
+        } else if ((is_callee_name(n->call.callee, "Ok") ||
+                    is_callee_name(n->call.callee, "Err") ||
+                    is_callee_name(n->call.callee, "Some")) && n->call.args.len <= 1) {
+            sb_printf(s, "xs_mk_result(\"%s\", ", n->call.callee->ident.name);
+            if (n->call.args.len == 1) emit_expr(s, n->call.args.items[0], depth);
+            else sb_add(s, "XS_NULL");
+            sb_add(s, ")");
+        } else if (is_callee_name(n->call.callee, "None") && n->call.args.len == 0) {
+            sb_add(s, "XS_NULL");
         } else if (is_callee_name(n->call.callee, "abs")) {
-            sb_add(s, "XS_FLOAT(fabs(xs_to_f64(");
+            sb_add(s, "xs_num_abs(");
             if (n->call.args.len > 0) emit_expr(s, n->call.args.items[0], depth);
             else sb_add(s, "XS_INT(0)");
-            sb_add(s, ")))");
+            sb_add(s, ")");
         } else if (is_callee_name(n->call.callee, "int")) {
-            sb_add(s, "XS_INT((int64_t)xs_to_f64(");
+            sb_add(s, "xs_int_of(");
             if (n->call.args.len > 0) emit_expr(s, n->call.args.items[0], depth);
             else sb_add(s, "XS_INT(0)");
-            sb_add(s, "))");
+            sb_add(s, ")");
         } else if (is_callee_name(n->call.callee, "float")) {
             sb_add(s, "XS_FLOAT(xs_to_f64(");
             if (n->call.args.len > 0) emit_expr(s, n->call.args.items[0], depth);
@@ -2232,6 +2273,41 @@ static void emit_expr(SB *s, Node *n, int depth) {
     }
     case NODE_METHOD_CALL: {
         const char *meth = n->method_call.method;
+        if (meth && c_is_result_method(meth) &&
+            !(n->method_call.obj && VAL_TAG(n->method_call.obj) == NODE_IDENT &&
+              n->method_call.obj->ident.name &&
+              strncmp(n->method_call.obj->ident.name, "__rmo_", 6) == 0)) {
+            int rid = defer_label_counter++;
+            int an = n->method_call.args.len;
+            char tmp[32];
+            snprintf(tmp, sizeof tmp, "__rmo_%d", rid);
+            sb_printf(s, "({ xs_val %s = ", tmp);
+            emit_expr(s, n->method_call.obj, depth);
+            sb_printf(s, "; xs_val __rma_%d[%d];\n", rid, an > 0 ? an : 1);
+            for (int i = 0; i < an; i++) {
+                sb_indent(s, depth + 1);
+                sb_printf(s, "__rma_%d[%d] = ", rid, i);
+                emit_expr(s, n->method_call.args.items[i], depth);
+                sb_add(s, ";\n");
+            }
+            sb_indent(s, depth + 1);
+            sb_printf(s, "(xs_is_result(%s) || %s.tag == 4) ? xs_result_method(%s, \"%s\", __rma_%d, %d) : ",
+                      tmp, tmp, tmp, meth, rid, an);
+            /* the usual code for this method, on the value we already have */
+            Node *again = node_new(NODE_METHOD_CALL, n->span);
+            again->method_call = n->method_call;
+            again->method_call.obj = mkc_ident(tmp);
+            NodeList ta = nodelist_new();
+            for (int i = 0; i < an; i++) {
+                char an_name[32];
+                snprintf(an_name, sizeof an_name, "__rma_%d[%d]", rid, i);
+                nodelist_push(&ta, mkc_ident(an_name));
+            }
+            again->method_call.args = ta;
+            emit_expr(s, again, depth + 1);
+            sb_add(s, "; })");
+            break;
+        }
         if (c_enum_variant(n->method_call.obj, meth)) {
             Node *call = node_new(NODE_CALL, n->span);
             call->call.callee = c_enum_scope(n->method_call.obj->ident.name, meth);
@@ -3113,8 +3189,12 @@ static void emit_expr(SB *s, Node *n, int depth) {
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
         } else if (strcmp(meth, "round") == 0) {
-            sb_add(s, "xs_num_round(");
+            sb_add(s, n->method_call.args.len > 0 ? "xs_num_round_to(" : "xs_num_round(");
             emit_expr(s, n->method_call.obj, depth);
+            if (n->method_call.args.len > 0) {
+                sb_add(s, ", ");
+                emit_expr(s, n->method_call.args.items[0], depth);
+            }
             sb_addc(s, ')');
         } else if (strcmp(meth, "start") == 0) {
             sb_add(s, "xs_range_start(");
@@ -4351,8 +4431,8 @@ static void emit_pattern_cond(SB *s, Node *pat, const char *subject, int depth) 
                 const char *sep = strstr(vname, "::");
                 if (sep) vname = sep + 2;
             }
-            sb_printf(s, "(xs_eq(xs_index(%s, XS_STR(\"_variant\")), XS_STR(\"%s\"))",
-                      subject, vname ? vname : "?");
+            sb_printf(s, "((%s).tag == 6 && xs_eq(xs_index(%s, XS_STR(\"_variant\")), XS_STR(\"%s\"))",
+                      subject, subject, vname ? vname : "?");
         } else {
             sb_add(s, "(1");
         }
@@ -4723,6 +4803,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         if (is_main_fn(n)) {
             seen_main = 1;
             sb_indent(s, depth);
+            g_cur_params = NULL;
             sb_add(s, "int main(int argc, char **argv) {\n");
             c_decls_reset();
             sb_indent(s, depth + 1);
@@ -4793,6 +4874,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                     sb_add(s, ";\n");
                 }
             }
+            g_cur_params = &n->fn_decl.params;
             /* params share the body's C scope */
             c_decls_reset();
             for (int p = 0; p < n->fn_decl.params.len; p++)
@@ -8009,16 +8091,19 @@ char *transpile_c(Node *program, const char *filename) {
         "    }\n"
         "}\n\n"
         "static int xs_bi_cmp_str(const char *a, const char *b) {\n"
-        "    /* Compare two non-negative decimal magnitudes. Strip leading\n"
-        "       zeros so \"010\" and \"10\" rank equal; then length wins,\n"
-        "       falling back to strcmp at equal length. */\n"
-        "    if (!a) a = \"0\"; if (!b) b = \"0\";\n"
-        "    while (*a == '0' && *(a+1)) a++;\n"
-        "    while (*b == '0' && *(b+1)) b++;\n"
+        "    /* signed decimal strings: sign first, then length, then digits */\n"
+        "    if (!a) a = \"0\";\n"
+        "    if (!b) b = \"0\";\n"
+        "    int an = (*a == '-'), bn = (*b == '-');\n"
+        "    if (an) a++;\n"
+        "    if (bn) b++;\n"
+        "    while (*a == '0' && a[1]) a++;\n"
+        "    while (*b == '0' && b[1]) b++;\n"
+        "    if (an != bn) return an ? -1 : 1;\n"
         "    size_t la = strlen(a), lb = strlen(b);\n"
-        "    if (la != lb) return la < lb ? -1 : 1;\n"
-        "    int c = strcmp(a, b);\n"
-        "    return (c > 0) - (c < 0);\n"
+        "    int c = la != lb ? (la < lb ? -1 : 1) : strcmp(a, b);\n"
+        "    c = (c > 0) - (c < 0);\n"
+        "    return an ? -c : c;\n"
         "}\n"
         "static int xs_cmp(xs_val a, xs_val b) {\n"
         "    if (a.tag == XS_DUR_TAG && b.tag == XS_DUR_TAG)\n"
@@ -8054,17 +8139,13 @@ char *transpile_c(Node *program, const char *filename) {
         "    return 0;\n"
         "}\n\n"
         "/* ---- bigint runtime --------------------------------------------\n"
-        " * Decimal-string payload (sign-free; magnitude only since the\n"
-        " * conformance suite never asks for negatives). Add and multiply\n"
-        " * via the schoolbook algorithm; cheap and good enough for the\n"
-        " * overflow / 10**30 cases. */\n"
+        " * A bigint is its decimal string, with a leading '-' when negative.\n"
+        " * Every result goes through xs_bi_val, which hands back a plain int\n"
+        " * whenever the value fits in 64 bits, so a bigint is always one that\n"
+        " * doesn't. Magnitudes are worked on as digit strings: schoolbook add,\n"
+        " * subtract and multiply, and long division. */\n"
         "#define XS_BIGINT_TAG 9\n"
         "#define XS_BIGINT(v)  ((xs_val){.tag=XS_BIGINT_TAG, .s=(char*)(v)})\n"
-        "static int xs_bi_strip(const char *s, const char **out, size_t *out_len) {\n"
-        "    if (!s) { *out = \"0\"; *out_len = 1; return 0; }\n"
-        "    size_t i = 0; while (s[i] == '0' && s[i+1]) i++;\n"
-        "    *out = s + i; *out_len = strlen(s + i); return 0;\n"
-        "}\n"
         "static char *xs_bi_from_i64(int64_t v) {\n"
         "    char buf[32];\n"
         "    snprintf(buf, sizeof buf, \"%lld\", (long long)v);\n"
@@ -8073,54 +8154,175 @@ char *transpile_c(Node *program, const char *filename) {
         "static const char *xs_bi_str(xs_val v) {\n"
         "    if (v.tag == XS_BIGINT_TAG) return v.s ? v.s : \"0\";\n"
         "    if (v.tag == 0) {\n"
-        "        static char buf[32]; snprintf(buf, sizeof buf, \"%lld\", (long long)v.i);\n"
+        "        /* a few buffers, so two ints can be formatted for one call */\n"
+        "        static char bufs[4][32]; static int k = 0;\n"
+        "        char *buf = bufs[k++ & 3];\n"
+        "        snprintf(buf, 32, \"%lld\", (long long)v.i);\n"
         "        return buf;\n"
         "    }\n"
         "    return \"0\";\n"
         "}\n"
-        "static char *xs_bi_add_str(const char *a, const char *b) {\n"
-        "    const char *as; const char *bs; size_t la, lb;\n"
-        "    xs_bi_strip(a, &as, &la); xs_bi_strip(b, &bs, &lb);\n"
+        "/* sign and magnitude, with leading zeros gone */\n"
+        "static void xs_bi_split(const char *s, int *neg, const char **m, size_t *len) {\n"
+        "    if (!s) s = \"0\";\n"
+        "    *neg = (*s == '-');\n"
+        "    if (*s == '-' || *s == '+') s++;\n"
+        "    while (*s == '0' && s[1]) s++;\n"
+        "    *m = s; *len = strlen(s);\n"
+        "    if (*len == 1 && *s == '0') *neg = 0;\n"
+        "}\n"
+        "static int xs_bi_mag_cmp(const char *a, size_t la, const char *b, size_t lb) {\n"
+        "    if (la != lb) return la < lb ? -1 : 1;\n"
+        "    int c = memcmp(a, b, la);\n"
+        "    return (c > 0) - (c < 0);\n"
+        "}\n"
+        "/* digits written backwards into out[0..n) become a trimmed string */\n"
+        "static char *xs_bi_finish(char *out, size_t n) {\n"
+        "    while (n > 1 && out[n - 1] == '0') n--;\n"
+        "    out[n] = 0;\n"
+        "    for (size_t i = 0, j = n - 1; i < j; i++, j--) { char t = out[i]; out[i] = out[j]; out[j] = t; }\n"
+        "    return out;\n"
+        "}\n"
+        "static char *xs_bi_mag_add(const char *a, size_t la, const char *b, size_t lb) {\n"
         "    size_t lmax = la > lb ? la : lb;\n"
         "    char *out = (char*)malloc(lmax + 2);\n"
         "    int carry = 0; size_t k = 0;\n"
         "    for (size_t i = 0; i < lmax; i++) {\n"
-        "        int da = i < la ? as[la - 1 - i] - '0' : 0;\n"
-        "        int db = i < lb ? bs[lb - 1 - i] - '0' : 0;\n"
-        "        int sum = da + db + carry;\n"
-        "        out[k++] = (char)('0' + (sum % 10));\n"
-        "        carry = sum / 10;\n"
+        "        int s = (i < la ? a[la - 1 - i] - '0' : 0) + (i < lb ? b[lb - 1 - i] - '0' : 0) + carry;\n"
+        "        out[k++] = (char)('0' + s % 10);\n"
+        "        carry = s / 10;\n"
         "    }\n"
         "    if (carry) out[k++] = (char)('0' + carry);\n"
-        "    out[k] = 0;\n"
-        "    /* reverse */\n"
-        "    for (size_t i = 0, j = k - 1; i < j; i++, j--) { char t = out[i]; out[i] = out[j]; out[j] = t; }\n"
+        "    return xs_bi_finish(out, k);\n"
+        "}\n"
+        "/* a - b with a >= b */\n"
+        "static char *xs_bi_mag_sub(const char *a, size_t la, const char *b, size_t lb) {\n"
+        "    char *out = (char*)malloc(la + 1);\n"
+        "    int borrow = 0;\n"
+        "    for (size_t i = 0; i < la; i++) {\n"
+        "        int d = (a[la - 1 - i] - '0') - (i < lb ? b[lb - 1 - i] - '0' : 0) - borrow;\n"
+        "        borrow = d < 0;\n"
+        "        if (d < 0) d += 10;\n"
+        "        out[i] = (char)('0' + d);\n"
+        "    }\n"
+        "    return xs_bi_finish(out, la);\n"
+        "}\n"
+        "static char *xs_bi_mag_mul(const char *a, size_t la, const char *b, size_t lb) {\n"
+        "    size_t n = la + lb;\n"
+        "    int *d = (int*)calloc(n + 1, sizeof(int));\n"
+        "    for (size_t i = 0; i < la; i++)\n"
+        "        for (size_t j = 0; j < lb; j++)\n"
+        "            d[i + j] += (a[la - 1 - i] - '0') * (b[lb - 1 - j] - '0');\n"
+        "    for (size_t i = 0; i < n; i++) { d[i + 1] += d[i] / 10; d[i] %= 10; }\n"
+        "    char *out = (char*)malloc(n + 2);\n"
+        "    for (size_t i = 0; i < n; i++) out[i] = (char)('0' + d[i]);\n"
+        "    free(d);\n"
+        "    return xs_bi_finish(out, n);\n"
+        "}\n"
+        "/* long division of magnitudes; b is not zero */\n"
+        "static void xs_bi_mag_divmod(const char *a, size_t la, const char *b, size_t lb,\n"
+        "                             char **q_out, char **r_out) {\n"
+        "    char *q = (char*)malloc(la + 2);\n"
+        "    char *r = (char*)malloc(la + lb + 2);\n"
+        "    size_t rl = 0;\n"
+        "    r[0] = '0';\n"
+        "    for (size_t i = 0; i < la; i++) {\n"
+        "        /* r = r * 10 + next digit */\n"
+        "        if (rl == 1 && r[0] == '0') rl = 0;\n"
+        "        r[rl++] = a[i];\n"
+        "        int digit = 0;\n"
+        "        while (xs_bi_mag_cmp(r, rl, b, lb) >= 0) {\n"
+        "            char *t = xs_bi_mag_sub(r, rl, b, lb);\n"
+        "            rl = strlen(t);\n"
+        "            memcpy(r, t, rl);\n"
+        "            free(t);\n"
+        "            if (rl == 1 && r[0] == '0') rl = 1;\n"
+        "            digit++;\n"
+        "        }\n"
+        "        q[i] = (char)('0' + digit);\n"
+        "        if (rl == 0) { r[0] = '0'; rl = 1; }\n"
+        "    }\n"
+        "    q[la] = 0;\n"
+        "    r[rl] = 0;\n"
+        "    const char *qs; size_t ql; int qn;\n"
+        "    xs_bi_split(q, &qn, &qs, &ql);\n"
+        "    char *qq = strdup(qs);\n"
+        "    free(q);\n"
+        "    *q_out = qq;\n"
+        "    *r_out = r;\n"
+        "}\n"
+        "static char *xs_bi_join(int neg, char *mag) {\n"
+        "    if (!neg || (mag[0] == '0' && !mag[1])) return mag;\n"
+        "    size_t l = strlen(mag);\n"
+        "    char *out = (char*)malloc(l + 2);\n"
+        "    out[0] = '-';\n"
+        "    memcpy(out + 1, mag, l + 1);\n"
+        "    free(mag);\n"
         "    return out;\n"
         "}\n"
-        "static char *xs_bi_mul_str(const char *a, const char *b) {\n"
-        "    const char *as; const char *bs; size_t la, lb;\n"
-        "    xs_bi_strip(a, &as, &la); xs_bi_strip(b, &bs, &lb);\n"
-        "    size_t out_len = la + lb + 1;\n"
-        "    int *digits = (int*)calloc(out_len, sizeof(int));\n"
-        "    for (size_t i = 0; i < la; i++) {\n"
-        "        int da = as[la - 1 - i] - '0';\n"
-        "        for (size_t j = 0; j < lb; j++) {\n"
-        "            int db = bs[lb - 1 - j] - '0';\n"
-        "            digits[i + j] += da * db;\n"
-        "        }\n"
+        "static char *xs_bi_add_signed(const char *a, const char *b, int negate_b) {\n"
+        "    int an, bn; const char *am, *bm; size_t la, lb;\n"
+        "    xs_bi_split(a, &an, &am, &la);\n"
+        "    xs_bi_split(b, &bn, &bm, &lb);\n"
+        "    if (negate_b && !(lb == 1 && bm[0] == '0')) bn = !bn;\n"
+        "    if (an == bn) return xs_bi_join(an, xs_bi_mag_add(am, la, bm, lb));\n"
+        "    int c = xs_bi_mag_cmp(am, la, bm, lb);\n"
+        "    if (c == 0) return strdup(\"0\");\n"
+        "    if (c > 0) return xs_bi_join(an, xs_bi_mag_sub(am, la, bm, lb));\n"
+        "    return xs_bi_join(bn, xs_bi_mag_sub(bm, lb, am, la));\n"
+        "}\n"
+        "static char *xs_bi_mul_signed(const char *a, const char *b) {\n"
+        "    int an, bn; const char *am, *bm; size_t la, lb;\n"
+        "    xs_bi_split(a, &an, &am, &la);\n"
+        "    xs_bi_split(b, &bn, &bm, &lb);\n"
+        "    return xs_bi_join(an != bn, xs_bi_mag_mul(am, la, bm, lb));\n"
+        "}\n"
+        "/* mode 0: a / b truncated, 1: a // b floored, 2: a % b (sign of a) */\n"
+        "static char *xs_bi_div_signed(const char *a, const char *b, int mode) {\n"
+        "    int an, bn; const char *am, *bm; size_t la, lb;\n"
+        "    xs_bi_split(a, &an, &am, &la);\n"
+        "    xs_bi_split(b, &bn, &bm, &lb);\n"
+        "    char *q, *r;\n"
+        "    xs_bi_mag_divmod(am, la, bm, lb, &q, &r);\n"
+        "    int r_zero = (r[0] == '0' && !r[1]);\n"
+        "    if (mode == 2) { free(q); return xs_bi_join(an, r); }\n"
+        "    free(r);\n"
+        "    if (mode == 1 && an != bn && !r_zero) {\n"
+        "        char *t = xs_bi_mag_add(q, strlen(q), \"1\", 1);\n"
+        "        free(q); q = t;\n"
         "    }\n"
-        "    /* carry propagation */\n"
-        "    for (size_t i = 0; i < out_len - 1; i++) {\n"
-        "        digits[i + 1] += digits[i] / 10;\n"
-        "        digits[i] %= 10;\n"
+        "    return xs_bi_join(an != bn, q);\n"
+        "}\n"
+        "static int xs_bi_cmp_signed(const char *a, const char *b) {\n"
+        "    int an, bn; const char *am, *bm; size_t la, lb;\n"
+        "    xs_bi_split(a, &an, &am, &la);\n"
+        "    xs_bi_split(b, &bn, &bm, &lb);\n"
+        "    if (an != bn) return an ? -1 : 1;\n"
+        "    int c = xs_bi_mag_cmp(am, la, bm, lb);\n"
+        "    return an ? -c : c;\n"
+        "}\n"
+        "/* back to a plain int when it fits */\n"
+        "static xs_val xs_bi_val(char *s) {\n"
+        "    int neg; const char *m; size_t l;\n"
+        "    xs_bi_split(s, &neg, &m, &l);\n"
+        "    if (l < 19 || (l == 19 && memcmp(m, neg ? \"9223372036854775808\" : \"9223372036854775807\", 19) <= 0)) {\n"
+        "        long long v = strtoll(s, NULL, 10);\n"
+        "        if (neg && l == 19 && memcmp(m, \"9223372036854775808\", 19) == 0) v = INT64_MIN;\n"
+        "        free(s);\n"
+        "        return XS_INT(v);\n"
         "    }\n"
-        "    /* trim leading zeros */\n"
-        "    size_t k = out_len; while (k > 1 && digits[k - 1] == 0) k--;\n"
-        "    char *out = (char*)malloc(k + 1);\n"
-        "    for (size_t i = 0; i < k; i++) out[i] = (char)('0' + digits[k - 1 - i]);\n"
-        "    out[k] = 0;\n"
-        "    free(digits);\n"
-        "    return out;\n"
+        "    return XS_BIGINT(s);\n"
+        "}\n"
+        "static int xs_bi_is_int(xs_val v) { return v.tag == 0 || v.tag == XS_BIGINT_TAG; }\n"
+        "static void xs_throw_arith(const char *kind, const char *msg);\n"
+        "static xs_val xs_bi_divide(xs_val a, xs_val b, int mode) {\n"
+        "    const char *bs = xs_bi_str(b);\n"
+        "    if (bs[0] == '0' && !bs[1]) {\n"
+        "        if (mode == 2) xs_throw_arith(\"modulo by zero\", \"cannot take remainder with divisor zero\");\n"
+        "        else xs_throw_arith(\"division by zero\", \"cannot divide by zero\");\n"
+        "        return XS_NULL;\n"
+        "    }\n"
+        "    return xs_bi_val(xs_bi_div_signed(xs_bi_str(a), bs, mode));\n"
         "}\n"
         "/* These checks must remain valid under -O2. The earlier code\n"
         "   relied on signed-overflow being defined; gcc/clang treat that\n"
@@ -8137,6 +8339,16 @@ char *transpile_c(Node *program, const char *filename) {
         "    return 0;\n"
         "#endif\n"
         "}\n"
+        "static int xs_bi_overflow_sub(int64_t a, int64_t b) {\n"
+        "#if defined(__GNUC__) || defined(__clang__)\n"
+        "    int64_t r;\n"
+        "    return __builtin_sub_overflow(a, b, &r);\n"
+        "#else\n"
+        "    if (b < 0 && a > INT64_MAX + b) return 1;\n"
+        "    if (b > 0 && a < INT64_MIN + b) return 1;\n"
+        "    return 0;\n"
+        "#endif\n"
+        "}\n"
         "static int xs_bi_overflow_mul(int64_t a, int64_t b) {\n"
         "#if defined(__GNUC__) || defined(__clang__)\n"
         "    int64_t r;\n"
@@ -8148,23 +8360,12 @@ char *transpile_c(Node *program, const char *filename) {
         "    int64_t bb = b < 0 ? -b : b;\n"
         "    return aa > INT64_MAX / bb;\n"
         "#endif\n"
-        "}\n\n"
+        "}\n"
         "static xs_val xs_add(xs_val a, xs_val b) {\n"
         "    if (a.tag == XS_DUR_TAG && b.tag == XS_DUR_TAG) return XS_DUR(a.i + b.i);\n"
-        "    if (a.tag == 0 && b.tag == 0) {\n"
-        "        if (xs_bi_overflow_add(a.i, b.i)) {\n"
-        "            char *as = xs_bi_from_i64(a.i);\n"
-        "            char *bs = xs_bi_from_i64(b.i);\n"
-        "            char *r = xs_bi_add_str(as, bs);\n"
-        "            free(as); free(bs);\n"
-        "            return XS_BIGINT(r);\n"
-        "        }\n"
-        "        return XS_INT(a.i + b.i);\n"
-        "    }\n"
-        "    if (a.tag == XS_BIGINT_TAG || b.tag == XS_BIGINT_TAG) {\n"
-        "        char *r = xs_bi_add_str(xs_bi_str(a), xs_bi_str(b));\n"
-        "        return XS_BIGINT(r);\n"
-        "    }\n"
+        "    if (a.tag == 0 && b.tag == 0 && !xs_bi_overflow_add(a.i, b.i)) return XS_INT(a.i + b.i);\n"
+        "    if (xs_bi_is_int(a) && xs_bi_is_int(b))\n"
+        "        return xs_bi_val(xs_bi_add_signed(xs_bi_str(a), xs_bi_str(b), 0));\n"
         "    /* string concat must run before the float branch; otherwise\n"
         "       \"pi: \" + 3.14 hits the float path and reinterprets the\n"
         "       string pointer as a double. */\n"
@@ -8200,9 +8401,12 @@ char *transpile_c(Node *program, const char *filename) {
         "     * structured catchable error instead. */\n"
         "    if (a.tag == 2 || b.tag == 2 || a.tag == 5 || b.tag == 5 || a.tag == 6 || b.tag == 6)\n"
         "        xs_throw_arith(\"type error\", \"unsupported operand type for -\");\n"
+        "    if (a.tag == 0 && b.tag == 0 && !xs_bi_overflow_sub(a.i, b.i)) return XS_INT(a.i - b.i);\n"
+        "    if (xs_bi_is_int(a) && xs_bi_is_int(b))\n"
+        "        return xs_bi_val(xs_bi_add_signed(xs_bi_str(a), xs_bi_str(b), 1));\n"
         "    if (a.tag == 1 || b.tag == 1) {\n"
-        "        double af = a.tag == 1 ? a.f : (double)a.i;\n"
-        "        double bf = b.tag == 1 ? b.f : (double)b.i;\n"
+        "        double af = a.tag == 1 ? a.f : a.tag == XS_BIGINT_TAG ? strtod(a.s, NULL) : (double)a.i;\n"
+        "        double bf = b.tag == 1 ? b.f : b.tag == XS_BIGINT_TAG ? strtod(b.s, NULL) : (double)b.i;\n"
         "        return XS_FLOAT(af - bf);\n"
         "    }\n"
         "    return XS_INT(a.i - b.i);\n"
@@ -8238,17 +8442,9 @@ char *transpile_c(Node *program, const char *filename) {
         "        double bf = b.tag == 1 ? b.f : (double)b.i;\n"
         "        return XS_FLOAT(af * bf);\n"
         "    }\n"
-        "    if (a.tag == XS_BIGINT_TAG || b.tag == XS_BIGINT_TAG) {\n"
-        "        char *r = xs_bi_mul_str(xs_bi_str(a), xs_bi_str(b));\n"
-        "        return XS_BIGINT(r);\n"
-        "    }\n"
-        "    if (a.tag == 0 && b.tag == 0 && xs_bi_overflow_mul(a.i, b.i)) {\n"
-        "        char *as = xs_bi_from_i64(a.i);\n"
-        "        char *bs = xs_bi_from_i64(b.i);\n"
-        "        char *r = xs_bi_mul_str(as, bs);\n"
-        "        free(as); free(bs);\n"
-        "        return XS_BIGINT(r);\n"
-        "    }\n"
+        "    if (xs_bi_is_int(a) && xs_bi_is_int(b) &&\n"
+        "        (a.tag == XS_BIGINT_TAG || b.tag == XS_BIGINT_TAG || xs_bi_overflow_mul(a.i, b.i)))\n"
+        "        return xs_bi_val(xs_bi_mul_signed(xs_bi_str(a), xs_bi_str(b)));\n"
         "    return XS_INT(a.i * b.i);\n"
         "}\n\n"
         "static void xs_throw_arith(const char *kind, const char *msg);\n"
@@ -8265,15 +8461,31 @@ char *transpile_c(Node *program, const char *filename) {
         "        double bf = b.tag == 1 ? b.f : (double)b.i;\n"
         "        return XS_FLOAT(af / bf);\n"
         "    }\n"
+        "    if (a.tag == XS_BIGINT_TAG || b.tag == XS_BIGINT_TAG || (a.i == INT64_MIN && b.i == -1))\n"
+        "        return xs_bi_divide(a, b, 0);\n"
         "    if (b.i == 0) xs_throw_arith(\"division by zero\", \"cannot divide by zero\");\n"
         "    return XS_INT(a.i / b.i);\n"
         "}\n\n"
         "static xs_val xs_mod(xs_val a, xs_val b) {\n"
+        "    if (a.tag == 1 || b.tag == 1) {\n"
+        "        double af = a.tag == 1 ? a.f : a.tag == XS_BIGINT_TAG ? strtod(a.s, NULL) : (double)a.i;\n"
+        "        double bf = b.tag == 1 ? b.f : b.tag == XS_BIGINT_TAG ? strtod(b.s, NULL) : (double)b.i;\n"
+        "        return XS_FLOAT(fmod(af, bf));\n"
+        "    }\n"
+        "    if (a.tag == XS_BIGINT_TAG || b.tag == XS_BIGINT_TAG) return xs_bi_divide(a, b, 2);\n"
         "    if (b.i == 0) xs_throw_arith(\"modulo by zero\", \"cannot take remainder with divisor zero\");\n"
+        "    if (b.i == -1) return XS_INT(0);\n"
         "    /* Truncated remainder: sign follows the dividend (C's %). */\n"
         "    return XS_INT(a.i % b.i);\n"
         "}\n\n"
         "static xs_val xs_idiv(xs_val a, xs_val b) {\n"
+        "    if (a.tag == 1 || b.tag == 1) {\n"
+        "        double af = a.tag == 1 ? a.f : a.tag == XS_BIGINT_TAG ? strtod(a.s, NULL) : (double)a.i;\n"
+        "        double bf = b.tag == 1 ? b.f : b.tag == XS_BIGINT_TAG ? strtod(b.s, NULL) : (double)b.i;\n"
+        "        return XS_FLOAT(floor(af / bf));\n"
+        "    }\n"
+        "    if (a.tag == XS_BIGINT_TAG || b.tag == XS_BIGINT_TAG || (a.i == INT64_MIN && b.i == -1))\n"
+        "        return xs_bi_divide(a, b, 1);\n"
         "    if (b.i == 0) xs_throw_arith(\"division by zero\", \"cannot floor-divide by zero\");\n"
         "    /* Floor division: matches VM (-7 // 2 = -4, not -3). */\n"
         "    int64_t q = a.i / b.i;\n"
@@ -8323,17 +8535,29 @@ char *transpile_c(Node *program, const char *filename) {
         "        char *bs_base = xs_bi_from_i64(base);\n"
         "        while (exp > 0) {\n"
         "            if (exp & 1) {\n"
-        "                char *t = xs_bi_mul_str(bs_r, bs_base);\n"
+        "                char *t = xs_bi_mul_signed(bs_r, bs_base);\n"
         "                free(bs_r); bs_r = t;\n"
         "            }\n"
         "            exp >>= 1;\n"
         "            if (exp > 0) {\n"
-        "                char *t = xs_bi_mul_str(bs_base, bs_base);\n"
+        "                char *t = xs_bi_mul_signed(bs_base, bs_base);\n"
         "                free(bs_base); bs_base = t;\n"
         "            }\n"
         "        }\n"
         "        free(bs_base);\n"
-        "        return XS_BIGINT(bs_r);\n"
+        "        return xs_bi_val(bs_r);\n"
+        "    }\n"
+        "    if (a.tag == XS_BIGINT_TAG && b.tag == 0 && b.i >= 0) {\n"
+        "        char *bs_r = strdup(\"1\");\n"
+        "        char *bs_base = strdup(a.s);\n"
+        "        int64_t exp = b.i;\n"
+        "        while (exp > 0) {\n"
+        "            if (exp & 1) { char *t = xs_bi_mul_signed(bs_r, bs_base); free(bs_r); bs_r = t; }\n"
+        "            exp >>= 1;\n"
+        "            if (exp > 0) { char *t = xs_bi_mul_signed(bs_base, bs_base); free(bs_base); bs_base = t; }\n"
+        "        }\n"
+        "        free(bs_base);\n"
+        "        return xs_bi_val(bs_r);\n"
         "    }\n"
         "    double da = (a.tag == 1) ? a.f : (double)a.i;\n"
         "    double db = (b.tag == 1) ? b.f : (double)b.i;\n"
@@ -8342,10 +8566,12 @@ char *transpile_c(Node *program, const char *filename) {
         "static const char *xs_tname(xs_val v) {\n"
         "    static const char *names[] = {\"int\",\"float\",\"str\",\"bool\",\"null\",\"array\",\"map\",\"channel\",\"fn\"};\n"
         "    if (v.tag == XS_DUR_TAG) return \"duration\";\n"
+        "    if (v.tag == XS_BIGINT_TAG) return \"int\";\n"
         "    return (v.tag >= 0 && v.tag < 9) ? names[v.tag] : \"value\";\n"
         "}\n"
         "static xs_val xs_neg(xs_val a) {\n"
-        "    if (a.tag == 0) return XS_INT(-a.i);\n"
+        "    if (a.tag == 0 && a.i != INT64_MIN) return XS_INT(-a.i);\n"
+        "    if (xs_bi_is_int(a)) return xs_bi_val(xs_bi_add_signed(\"0\", xs_bi_str(a), 1));\n"
         "    if (a.tag == 1) return XS_FLOAT(-a.f);\n"
         "    if (a.tag == XS_DUR_TAG) return XS_DUR(-a.i);\n"
         "    char m[96];\n"
@@ -8505,7 +8731,9 @@ char *transpile_c(Node *program, const char *filename) {
         "                         m->vals[i].tag == 2) evar = m->vals[i].s;\n"
         "            }\n"
         "            if (ety && evar) {\n"
-        "                int pos = snprintf(buf, 4096, \"%s::%s\", ety, evar);\n"
+        "                int pos = strcmp(ety, evar) == 0\n"
+        "                    ? snprintf(buf, 4096, \"%s\", evar)\n"
+        "                    : snprintf(buf, 4096, \"%s::%s\", ety, evar);\n"
         "                int has_args = 0;\n"
         "                for (int idx = 0; ; idx++) {\n"
         "                    char k[16]; snprintf(k, sizeof k, \"%d\", idx);\n"
@@ -8756,9 +8984,11 @@ char *transpile_c(Node *program, const char *filename) {
         "        longjmp(*__xs_handlers[--__xs_handler_top], 1);\n"
         "    }\n"
         "    xs_run_defers(0);\n"
-        "    fprintf(stderr, \"unhandled exception: %s\\n\", xs_to_str(v));\n"
+        "    /* uncaught: report and exit 1, like the native runtime */\n"
+        "    fprintf(stderr, \"uncaught: %s\\n\", xs_to_str(v));\n"
         "    xs_print_stack_trace();\n"
-        "    abort();\n"
+        "    fflush(stdout);\n"
+        "    exit(1);\n"
         "}\n"
         "static void xs_rethrow(void) {\n"
         "    /* re-throw the current exception to the next outer handler */\n"
@@ -8766,9 +8996,11 @@ char *transpile_c(Node *program, const char *filename) {
         "        xs_unwind_to_handler();\n"
         "        longjmp(*__xs_handlers[--__xs_handler_top], 1);\n"
         "    }\n"
-        "    fprintf(stderr, \"unhandled exception (rethrown): %s\\n\", xs_to_str(__xs_exception));\n"
+        "    xs_run_defers(0);\n"
+        "    fprintf(stderr, \"uncaught: %s\\n\", xs_to_str(__xs_exception));\n"
         "    xs_print_stack_trace();\n"
-        "    abort();\n"
+        "    fflush(stdout);\n"
+        "    exit(1);\n"
         "}\n"
         "static xs_val xs_get_exception(void) { return __xs_exception; }\n"
         "static int xs_get_exception_tag(void) { return __xs_exception_tag; }\n\n"
@@ -8838,6 +9070,62 @@ char *transpile_c(Node *program, const char *filename) {
         "    xs_throw_arith(\"type error\", \"value is not indexable\");\n"
         "    return XS_NULL;\n"
         "}\n\n"
+        "static xs_val xs_throw_arith_v(const char *kind, const char *msg);\n"
+        "static xs_val xs_map(int n, ...);\n"
+        "static int xs_is_result(xs_val v) {\n"
+        "    if (v.tag != 6 || !v.p) return 0;\n"
+        "    xs_hmap *m = (xs_hmap*)v.p;\n"
+        "    const char *t = NULL, *va = NULL;\n"
+        "    for (int i = 0; i < m->len; i++) {\n"
+        "        if (m->vals[i].tag != 2) continue;\n"
+        "        if (strcmp(m->keys[i], \"_type\") == 0) t = m->vals[i].s;\n"
+        "        else if (strcmp(m->keys[i], \"_variant\") == 0) va = m->vals[i].s;\n"
+        "    }\n"
+        "    return t && va && strcmp(t, va) == 0 &&\n"
+        "           (!strcmp(va, \"Ok\") || !strcmp(va, \"Err\") || !strcmp(va, \"Some\"));\n"
+        "}\n"
+        "static xs_val xs_mk_result(const char *v, xs_val x) {\n"
+        "    return xs_map(3, XS_STR(\"_type\"), XS_STR(v), XS_STR(\"_variant\"), XS_STR(v), XS_STR(\"0\"), x);\n"
+        "}\n"
+        "static xs_val xs_result_method(xs_val o, const char *m, xs_val *a, int n) {\n"
+        "    const char *v = o.tag == 4 ? \"None\" : xs_index(o, XS_STR(\"_variant\")).s;\n"
+        "    xs_val inner = o.tag == 4 ? XS_NULL : xs_index(o, XS_STR(\"0\"));\n"
+        "    int good = !strcmp(v, \"Ok\") || !strcmp(v, \"Some\");\n"
+        "    xs_val f = n > 0 ? a[0] : XS_NULL;\n"
+        "    if (!strcmp(m, \"is_ok\")) return XS_BOOL(!strcmp(v, \"Ok\"));\n"
+        "    if (!strcmp(m, \"is_err\")) return XS_BOOL(!strcmp(v, \"Err\"));\n"
+        "    if (!strcmp(m, \"is_some\")) return XS_BOOL(!strcmp(v, \"Some\"));\n"
+        "    if (!strcmp(m, \"is_none\")) return XS_BOOL(!strcmp(v, \"None\"));\n"
+        "    if (!strcmp(m, \"unwrap\") || !strcmp(m, \"expect\") || !strcmp(m, \"unwrap_err\")) {\n"
+        "        int want_err = !strcmp(m, \"unwrap_err\");\n"
+        "        if (want_err ? !strcmp(v, \"Err\") : good) return inner;\n"
+        "        char *msg;\n"
+        "        if (!strcmp(m, \"expect\") && n > 0) msg = strdup(xs_to_str(a[0]));\n"
+        "        else {\n"
+        "            const char *d = o.tag == 4 ? \"None\" : xs_to_str(o);\n"
+        "            msg = (char*)malloc(strlen(d) + 32);\n"
+        "            sprintf(msg, \"%s called on %s\", m, d);\n"
+        "        }\n"
+        "        return xs_throw_arith_v(\"ValueError\", msg);\n"
+        "    }\n"
+        "    if (!strcmp(m, \"unwrap_or\")) return good ? inner : (n > 0 ? a[0] : XS_NULL);\n"
+        "    if (!strcmp(m, \"unwrap_or_else\")) {\n"
+        "        if (good) return inner;\n"
+        "        if (n == 0) return XS_NULL;\n"
+        "        return !strcmp(v, \"Err\") ? xs_call(f, &inner, 1) : xs_call(f, NULL, 0);\n"
+        "    }\n"
+        "    if (!strcmp(m, \"map\")) return good && n > 0 ? xs_mk_result(v, xs_call(f, &inner, 1)) : o;\n"
+        "    if (!strcmp(m, \"map_err\")) return !strcmp(v, \"Err\") && n > 0 ? xs_mk_result(\"Err\", xs_call(f, &inner, 1)) : o;\n"
+        "    if (!strcmp(m, \"and_then\")) return good && n > 0 ? xs_call(f, &inner, 1) : o;\n"
+        "    if (!strcmp(m, \"or_else\")) {\n"
+        "        if (good || n == 0) return o;\n"
+        "        return !strcmp(v, \"Err\") ? xs_call(f, &inner, 1) : xs_call(f, NULL, 0);\n"
+        "    }\n"
+        "    if (!strcmp(m, \"ok\")) return !strcmp(v, \"Ok\") ? xs_mk_result(\"Some\", inner) : (!strcmp(v, \"Some\") ? o : XS_NULL);\n"
+        "    if (!strcmp(m, \"err\")) return !strcmp(v, \"Err\") ? xs_mk_result(\"Some\", inner) : XS_NULL;\n"
+        "    return o;\n"
+        "}\n"
+        "\n"
         "/* arr[start..end] / arr[start..=end]; null bounds mean open. */\n"
         "static xs_val xs_slice(xs_val v, xs_val start, xs_val end, int inclusive) {\n"
         "    int len = 0;\n"
@@ -8963,12 +9251,18 @@ char *transpile_c(Node *program, const char *filename) {
         "    va_end(ap);\n"
         "    return (xs_val){.tag=6, .p=m};\n"
         "}\n\n"
+        "static xs_val xs_throw_arith_v(const char *kind, const char *msg);\n"
         "static void xs_throw_arith(const char *kind, const char *msg) {\n"
         "    xs_val e = xs_map(2,\n"
         "        XS_STR(\"kind\"), XS_STR((char*)kind),\n"
         "        XS_STR(\"message\"), XS_STR((char*)msg));\n"
         "    xs_throw(e);\n"
         "}\n\n"
+        "static xs_val xs_throw_arith_v(const char *kind, const char *msg) {\n"
+        "    xs_throw_arith(kind, msg);\n"
+        "    return XS_NULL;\n"
+        "}\n"
+        "\n"
         "static xs_val xs_map_put(xs_val *map, xs_val key, xs_val val) {\n"
         "    if (!map || !map->p) return val;\n"
         "    if (map->tag == 5) {\n"
@@ -9170,8 +9464,83 @@ char *transpile_c(Node *program, const char *filename) {
         "static double xs_to_f64(xs_val v) {\n"
         "    if (v.tag == 1) return v.f;\n"
         "    if (v.tag == 0) return (double)v.i;\n"
+        "    if (v.tag == 3) return v.b ? 1.0 : 0.0;\n"
+        "    if ((v.tag == 2 || v.tag == 9) && v.s) return strtod(v.s, NULL);\n"
         "    return 0.0;\n"
-        "}\n\n"
+        "}\n"
+        "/* int(): ints and bigints as they are, floats truncated, strings\n"
+        "   parsed (past 64 bits they stay a bigint), bools as 0 / 1 */\n"
+        "static xs_val xs_bi_val(char *s);\n"
+        "static xs_val xs_int_of(xs_val v) {\n"
+        "    if (v.tag == 0 || v.tag == 9) return v;\n"
+        "    if (v.tag == 3) return XS_INT(v.b ? 1 : 0);\n"
+        "    if (v.tag == 1) {\n"
+        "        if (v.f != v.f || v.f - v.f != 0.0) {\n"
+        "            xs_throw_arith(\"TypeError\", \"int(): can't convert non-finite float\");\n"
+        "            return XS_NULL;\n"
+        "        }\n"
+        "        double t = trunc(v.f);\n"
+        "        if (t >= -9223372036854775808.0 && t < 9223372036854775808.0) return XS_INT((int64_t)t);\n"
+        "        char buf[400];\n"
+        "        snprintf(buf, sizeof buf, \"%.0f\", t);\n"
+        "        return xs_bi_val(strdup(buf));\n"
+        "    }\n"
+        "    if (v.tag == 2 && v.s) {\n"
+        "        const char *p = v.s;\n"
+        "        while (*p == ' ' || *p == '\\t' || *p == '\\n' || *p == '\\r') p++;\n"
+        "        if (!*p) { xs_throw_arith(\"ValueError\", \"int(): empty string\"); return XS_NULL; }\n"
+        "        int neg = 0, base = 10;\n"
+        "        if (*p == '-' || *p == '+') neg = *p++ == '-';\n"
+        "        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }\n"
+        "        else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) { base = 2; p += 2; }\n"
+        "        else if (p[0] == '0' && (p[1] == 'o' || p[1] == 'O')) { base = 8; p += 2; }\n"
+        "        const char *d0 = p;\n"
+        "        unsigned long long fast = 0;\n"
+        "        int big = 0;\n"
+        "        for (const char *q = p;; q++) {\n"
+        "            int d;\n"
+        "            if (*q >= '0' && *q <= '9') d = *q - '0';\n"
+        "            else if (*q >= 'a' && *q <= 'f') d = *q - 'a' + 10;\n"
+        "            else if (*q >= 'A' && *q <= 'F') d = *q - 'A' + 10;\n"
+        "            else break;\n"
+        "            if (d >= base) break;\n"
+        "            if (fast > (18446744073709551615ULL - (unsigned)d) / (unsigned)base) big = 1;\n"
+        "            else fast = fast * (unsigned)base + (unsigned)d;\n"
+        "        }\n"
+        "        if (fast > 9223372036854775808ULL || (fast == 9223372036854775808ULL && !neg)) big = 1;\n"
+        "        char *acc = strdup(\"0\");\n"
+        "        char bs[4];\n"
+        "        snprintf(bs, sizeof bs, \"%d\", base);\n"
+        "        for (;; p++) {\n"
+        "            int d;\n"
+        "            if (*p >= '0' && *p <= '9') d = *p - '0';\n"
+        "            else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;\n"
+        "            else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;\n"
+        "            else break;\n"
+        "            if (d >= base) break;\n"
+        "            if (!big) continue;\n"
+        "            char ds[4];\n"
+        "            snprintf(ds, sizeof ds, \"%d\", d);\n"
+        "            acc = strdup(xs_bi_add_signed(xs_bi_mul_signed(acc, bs), ds, 0));\n"
+        "        }\n"
+        "        const char *e = p;\n"
+        "        while (*e == ' ' || *e == '\\t' || *e == '\\n' || *e == '\\r') e++;\n"
+        "        if (p == d0 || *e) {\n"
+        "            size_t n = strlen(v.s) + 64;\n"
+        "            char *m = (char*)malloc(n);\n"
+        "            snprintf(m, n, p == d0 ? \"int(): invalid literal: '%s'\"\n"
+        "                                   : \"int(): trailing characters in '%s'\", v.s);\n"
+        "            xs_throw_arith(\"ValueError\", m);\n"
+        "            return XS_NULL;\n"
+        "        }\n"
+        "        if (!big) return XS_INT(neg ? (int64_t)(0ULL - fast) : (int64_t)fast);\n"
+        "        if (neg) acc = strdup(xs_bi_add_signed(\"0\", acc, 1));\n"
+        "        return xs_bi_val(acc);\n"
+        "    }\n"
+        "    xs_throw_arith(\"TypeError\", \"int(): cannot convert from this type\");\n"
+        "    return XS_NULL;\n"
+        "}\n"
+        "\n"
         "static xs_val xs_type(xs_val v) {\n"
         "    if (v.tag == 6 && v.p) {\n"
         "        xs_hmap *m = (xs_hmap*)v.p;\n"
@@ -9185,6 +9554,7 @@ char *transpile_c(Node *program, const char *filename) {
         "    }\n"
         "    static const char *names[] = {\"int\",\"float\",\"str\",\"bool\",\"null\",\"array\",\"map\",\"channel\"};\n"
         "    if (v.tag == 8) return XS_STR(\"fn\");\n"
+        "    if (v.tag == 9) return XS_STR(\"int\");\n"
         "    if (v.tag == XS_DUR_TAG) return XS_STR(\"duration\");\n"
         "    if (v.tag >= 0 && v.tag < 8) return XS_STR((char*)names[v.tag]);\n"
         "    return XS_STR(\"unknown\");\n"
@@ -9741,24 +10111,43 @@ char *transpile_c(Node *program, const char *filename) {
         "    return XS_FLOAT(0.0);\n"
         "}\n\n"
         "/* math .floor / .ceil / .round / .abs as methods */\n"
+        "static xs_val xs_neg(xs_val a);\n"
         "static xs_val xs_num_abs(xs_val v) {\n"
-        "    if (v.tag == 0) return XS_INT(v.i < 0 ? -v.i : v.i);\n"
+        "    if (v.tag == 0 && v.i != INT64_MIN) return XS_INT(v.i < 0 ? -v.i : v.i);\n"
+        "    if (v.tag == 0 || (v.tag == 9 && v.s && v.s[0] == '-')) return xs_neg(v);\n"
         "    if (v.tag == 1) return XS_FLOAT(v.f < 0 ? -v.f : v.f);\n"
         "    return v;\n"
         "}\n"
+        "static double xs_round_away(double v) {\n"
+        "    if (v != v || v - v != 0.0) return v;\n"
+        "    double t = trunc(v), d = v - t;\n"
+        "    return d >= 0.5 ? t + 1.0 : d <= -0.5 ? t - 1.0 : t;\n"
+        "}\n"
+        "static xs_val xs_whole(double t) {\n"
+        "    if (t != t || t - t != 0.0) return XS_FLOAT(t);\n"
+        "    if (t >= -9223372036854775808.0 && t < 9223372036854775808.0) return XS_INT((int64_t)t);\n"
+        "    char buf[400];\n"
+        "    snprintf(buf, sizeof buf, \"%.0f\", t);\n"
+        "    return xs_bi_val(strdup(buf));\n"
+        "}\n"
         "static xs_val xs_num_floor(xs_val v) {\n"
         "    if (v.tag == 0) return v;\n"
-        "    if (v.tag == 1) return XS_FLOAT(floor(v.f));\n"
+        "    if (v.tag == 1) return xs_whole(floor(v.f));\n"
         "    return v;\n"
         "}\n"
         "static xs_val xs_num_ceil(xs_val v) {\n"
         "    if (v.tag == 0) return v;\n"
-        "    if (v.tag == 1) return XS_FLOAT(ceil(v.f));\n"
+        "    if (v.tag == 1) return xs_whole(ceil(v.f));\n"
         "    return v;\n"
+        "}\n"
+        "static xs_val xs_num_round_to(xs_val v, xs_val d) {\n"
+        "    double x = xs_to_f64(v), scale = 1.0;\n"
+        "    for (long long k = 0; k < d.i; k++) scale *= 10.0;\n"
+        "    return XS_FLOAT(xs_round_away(x * scale) / scale);\n"
         "}\n"
         "static xs_val xs_num_round(xs_val v) {\n"
         "    if (v.tag == 0) return v;\n"
-        "    if (v.tag == 1) return XS_FLOAT(round(v.f));\n"
+        "    if (v.tag == 1) return xs_whole(xs_round_away(v.f));\n"
         "    return v;\n"
         "}\n"
         "static double xs_to_f64(xs_val v);\n"
@@ -10978,6 +11367,7 @@ char *transpile_c(Node *program, const char *filename) {
         sb_add(&s, "static xs_val __trigger_registry_name_fn(void *e, xs_val *a, int n) { (void)e;(void)n; int i=(int)a[0].i; if(i<0||i>=__xs_trigger_reg_size())return XS_NULL; return XS_STR(strdup(__xs_trigger_reg[i].name)); }\n");
         sb_add(&s, "static xs_val __trigger_registry_fn_fn(void *e, xs_val *a, int n) { (void)e;(void)n; int i=(int)a[0].i; if(i<0||i>=__xs_trigger_reg_size())return XS_NULL; return XS_STR(strdup(__xs_trigger_reg[i].fn)); }\n");
 
+        g_cur_params = NULL;
         sb_add(&s, "int main(int argc, char **argv) {\n");
         c_decls_reset();
         sb_add(&s, "    xs_user_argc = argc; xs_user_argv = argv;\n");
