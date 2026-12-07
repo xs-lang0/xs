@@ -402,7 +402,9 @@ static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
 #define RT_INT_OP        (NUM_IMPORTS + 92)
 #define RT_UNCAUGHT      (NUM_IMPORTS + 93)
 
-#define NUM_RT_FUNCS     94
+#define RT_MAP_DEL       (NUM_IMPORTS + 94)
+#define RT_ARR_REMOVE    (NUM_IMPORTS + 95)
+#define NUM_RT_FUNCS     96
 #define USER_FUNC_BASE   (NUM_IMPORTS + NUM_RT_FUNCS)
 
 /* ========================================================================
@@ -4059,6 +4061,48 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         if ((strcmp(method, "keys") == 0) && nargs == 0) {
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_call(code, RT_MAP_KEYS);
+            break;
+        }
+        /* m.remove(k) / m.delete(k) on a map; anything else (an array's
+           remove, a user method) goes the way it went before */
+        if ((strcmp(method, "remove") == 0 || strcmp(method, "delete") == 0) &&
+            nargs == 1 && !(node->method_call.obj &&
+                            VAL_TAG(node->method_call.obj) == NODE_IDENT &&
+                            strncmp(node->method_call.obj->ident.name, "__mdo", 5) == 0)) {
+            char tn[32];
+            static int mdo_ctr = 0;
+            snprintf(tn, sizeof tn, "__mdo%d", mdo_ctr++);
+            int t = locals_add(locals, tn);
+            compile_expr(node->method_call.obj, code, locals, ctx);
+            emit_local_set(code, t);
+            emit_local_get(code, t);
+            emit_call(code, RT_VAL_TAG);
+            emit_i32(code, TAG_MAP);
+            buf_byte(code, OP_I32_EQ);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+            emit_local_get(code, t);
+            compile_expr(node->method_call.args.items[0], code, locals, ctx);
+            emit_call(code, RT_MAP_DEL);
+            buf_byte(code, OP_ELSE);
+            emit_local_get(code, t);
+            emit_call(code, RT_VAL_TAG);
+            emit_i32(code, TAG_ARRAY);
+            buf_byte(code, OP_I32_EQ);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+            emit_local_get(code, t);
+            compile_expr(node->method_call.args.items[0], code, locals, ctx);
+            emit_call(code, RT_ARR_REMOVE);
+            buf_byte(code, OP_ELSE);
+            {
+                Node *again = node_new(NODE_METHOD_CALL, node->span);
+                again->method_call = node->method_call;
+                Node *id = node_new(NODE_IDENT, span_zero());
+                id->ident.name = xs_strdup(tn);
+                again->method_call.obj = id;
+                compile_expr(again, code, locals, ctx);
+            }
+            buf_byte(code, OP_END);
+            buf_byte(code, OP_END);
             break;
         }
         if ((strcmp(method, "values") == 0) && nargs == 0) {
@@ -11960,6 +12004,165 @@ static void emit_rt_map_set(WasmBuf *body) {
 }
 
 /* $map_get(map_val, key_val) -> i32 (value or null) */
+/* $map_del(map, key) -> null: drops the pair with that key, keeping the
+   others in insertion order (the pairs after it move down one) */
+static void emit_rt_map_del(WasmBuf *body) {
+    /* local 0=map, 1=key, 2=dp, 3=len, 4=i, 5=j */
+    int dp = 2, len = 3, idx = 4, j = 5;
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_I32);
+    emit_local_set(body, dp);
+    emit_local_get(body, dp);
+    emit_i32(body, 4); buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_set(body, len);
+    emit_i32(body, 0);
+    emit_local_set(body, idx);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, idx);
+    emit_local_get(body, len);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    /* key at dp + 8 + i*8 */
+    emit_local_get(body, dp);
+    emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, idx);
+    emit_i32(body, 8); buf_byte(body, OP_I32_MUL);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_get(body, 1);
+    emit_call(body, RT_VAL_EQ);
+    emit_call(body, RT_VAL_TRUTHY);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    /* shift the 8-byte pairs after i down by one, as 32-bit words */
+    emit_local_get(body, idx);
+    emit_i32(body, 2); buf_byte(body, OP_I32_MUL);
+    emit_local_set(body, j);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, j);
+    emit_local_get(body, len);
+    emit_i32(body, 1); buf_byte(body, OP_I32_SUB);
+    emit_i32(body, 2); buf_byte(body, OP_I32_MUL);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_local_get(body, dp);
+    emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, j);
+    emit_i32(body, 4); buf_byte(body, OP_I32_MUL);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, dp);
+    emit_i32(body, 16); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, j);
+    emit_i32(body, 4); buf_byte(body, OP_I32_MUL);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_get(body, j);
+    emit_i32(body, 1); buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, j);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    /* len-- */
+    emit_local_get(body, dp);
+    emit_i32(body, 4); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, len);
+    emit_i32(body, 1); buf_byte(body, OP_I32_SUB);
+    buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 2);
+    buf_byte(body, OP_END);
+    emit_local_get(body, idx);
+    emit_i32(body, 1); buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, idx);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    emit_i32(body, TAG_NULL);
+    emit_i32(body, 0);
+    emit_call(body, RT_VAL_NEW);
+}
+
+/* $arr_remove(arr, i) -> the element at i (negative counts from the
+   end), taken out of the array; null when i is out of range */
+static void emit_rt_arr_remove(WasmBuf *body) {
+    /* local 0=arr, 1=idx_val, 2=dp, 3=idx, 4=len, 5=res, 6=j */
+    int dp = 2, idx = 3, len = 4, res = 5, j = 6;
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_I32);
+    emit_local_set(body, dp);
+    emit_local_get(body, 1);
+    emit_call(body, RT_VAL_I32);
+    emit_local_set(body, idx);
+    emit_local_get(body, dp);
+    emit_i32(body, 4); buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_set(body, len);
+    emit_local_get(body, idx);
+    emit_i32(body, 0);
+    buf_byte(body, OP_I32_LT_S);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, idx);
+    emit_local_get(body, len);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, idx);
+    buf_byte(body, OP_END);
+    emit_local_get(body, idx);
+    emit_i32(body, 0);
+    buf_byte(body, OP_I32_LT_S);
+    emit_local_get(body, idx);
+    emit_local_get(body, len);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_null(body);
+    buf_byte(body, OP_ELSE);
+    /* res = items[idx] */
+    emit_local_get(body, dp);
+    emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, idx);
+    emit_i32(body, 4); buf_byte(body, OP_I32_MUL);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_set(body, res);
+    /* items[j] = items[j+1] for j in idx..len-1 */
+    emit_local_get(body, idx);
+    emit_local_set(body, j);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, j);
+    emit_local_get(body, len);
+    emit_i32(body, 1); buf_byte(body, OP_I32_SUB);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_local_get(body, dp);
+    emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, j);
+    emit_i32(body, 4); buf_byte(body, OP_I32_MUL);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, dp);
+    emit_i32(body, 12); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, j);
+    emit_i32(body, 4); buf_byte(body, OP_I32_MUL);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_get(body, j);
+    emit_i32(body, 1); buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, j);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    emit_local_get(body, dp);
+    emit_i32(body, 4); buf_byte(body, OP_I32_ADD);
+    emit_local_get(body, len);
+    emit_i32(body, 1); buf_byte(body, OP_I32_SUB);
+    buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_get(body, res);
+    buf_byte(body, OP_END);
+}
+
 static void emit_rt_map_get(WasmBuf *body) {
     /* local 0=map, 1=key, 2=dp, 3=len, 4=i, 5=k_ptr */
     /* Linear scan for matching key by comparing payloads */
@@ -22455,6 +22658,10 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         buf_leb128_u(&sec, 5);
         /* RT_UNCAUGHT: (i32) -> i32 = type 2 */
         buf_leb128_u(&sec, 2);
+        /* RT_MAP_DEL: (i32, i32) -> i32 = type 3 */
+        buf_leb128_u(&sec, 3);
+        /* RT_ARR_REMOVE: (i32, i32) -> i32 = type 3 */
+        buf_leb128_u(&sec, 3);
 
         /* User function type indices - use arity-based types.
            collect_nested already folds the implicit __env parameter into
@@ -22855,6 +23062,10 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         }
         /* 93: RT_UNCAUGHT (1 param, 5 extras) */
         build_rt_func(&sec, 1, 5, emit_rt_uncaught);
+        /* 94: RT_MAP_DEL (2 params, 4 extras) */
+        build_rt_func(&sec, 2, 4, emit_rt_map_del);
+        /* 95: RT_ARR_REMOVE (2 params, 5 extras) */
+        build_rt_func(&sec, 2, 5, emit_rt_arr_remove);
 
         /* User function bodies */
         for (int i = 0; i < total_user_funcs; i++) {

@@ -4713,7 +4713,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "                return args.length >= 2 ? args[1] : null;\n");
     sb_add(&s, "            }\n");
     sb_add(&s, "            case 'set': case 'put': o.set(args[0], args[1]); return o;\n");
-    sb_add(&s, "            case 'delete': case 'remove': { const ok = o.has(args[0]); o.delete(args[0]); return ok; }\n");
+    sb_add(&s, "            case 'delete': case 'remove': o.delete(args[0]); return null;\n");
     sb_add(&s, "            case 'merge': case 'update': {\n");
     sb_add(&s, "                const out = new Map(o);\n");
     sb_add(&s, "                const other = args[0];\n");
@@ -4816,6 +4816,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "            case 'concat': case 'extend': return o.concat(...args);\n");
     sb_add(&s, "            case 'push': { o.push(...args); return o; }\n");
     sb_add(&s, "            case 'pop': return o.pop();\n");
+    sb_add(&s, "            case 'remove': { let i = Number(args[0]); if (i < 0) i += o.length; if (!(i >= 0 && i < o.length)) return null; return o.splice(i, 1)[0]; }\n");
     sb_add(&s, "            case 'shift': return o.shift();\n");
     sb_add(&s, "            case 'unshift': { o.unshift(...args); return o; }\n");
     sb_add(&s, "            case 'slice': return o.slice(args[0], args[1]);\n");

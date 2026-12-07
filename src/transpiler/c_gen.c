@@ -2840,12 +2840,12 @@ static void emit_expr(SB *s, Node *n, int depth) {
             else sb_add(s, "XS_NULL");
             sb_addc(s, ')');
         } else if (strcmp(meth, "delete") == 0 || strcmp(meth, "remove") == 0) {
-            sb_add(s, "xs_map_delete(&");
+            sb_add(s, "({ xs_val __mdo = ");
             emit_expr(s, n->method_call.obj, depth);
-            sb_add(s, ", ");
+            sb_add(s, "; xs_map_delete(&__mdo, ");
             if (n->method_call.args.len > 0) emit_expr(s, n->method_call.args.items[0], depth);
             else sb_add(s, "XS_NULL");
-            sb_addc(s, ')');
+            sb_add(s, "); })");
         } else if (strcmp(meth, "split") == 0) {
             sb_add(s, "xs_str_split(");
             emit_expr(s, n->method_call.obj, depth);
@@ -4695,7 +4695,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
              * rejects rebinding before we get here. */
             if (!n->let.name || !c_redeclared(n->let.name, depth))
                 sb_add(s, "xs_val ");
-            if (n->let.name) sb_add(s, n->let.name);
+            if (n->let.name) emit_safe_name(s, n->let.name);
             else sb_add(s, "_");
             if (n->let.value) {
                 sb_add(s, " = ");
@@ -4757,7 +4757,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             sb_indent(s, depth);
             if (!n->let.name || !c_redeclared(n->let.name, depth))
                 sb_add(s, "xs_val ");
-            if (n->let.name) sb_add(s, n->let.name);
+            if (n->let.name) emit_safe_name(s, n->let.name);
             else sb_add(s, "_");
             if (n->let.value) {
                 sb_add(s, " = ");
@@ -9299,7 +9299,16 @@ char *transpile_c(Node *program, const char *filename) {
         "    return XS_BOOL(0);\n"
         "}\n"
         "static xs_val xs_map_delete(xs_val *map, xs_val key) {\n"
-        "    if (!map || map->tag != 6 || !map->p) return XS_BOOL(0);\n"
+        "    if (map && map->tag == 5 && map->p && key.tag == 0) {\n"
+        "        xs_arr *a = (xs_arr*)map->p;\n"
+        "        int64_t i = key.i < 0 ? key.i + a->len : key.i;\n"
+        "        if (i < 0 || i >= a->len) return XS_NULL;\n"
+        "        xs_val r = a->items[i];\n"
+        "        for (int64_t j = i; j + 1 < a->len; j++) a->items[j] = a->items[j+1];\n"
+        "        a->len--;\n"
+        "        return r;\n"
+        "    }\n"
+        "    if (!map || map->tag != 6 || !map->p) return XS_NULL;\n"
         "    xs_hmap *m = (xs_hmap*)map->p;\n"
         "    const char *ks = key.tag == 2 ? key.s : xs_to_str(key);\n"
         "    for (int i = 0; i < m->len; i++) {\n"
@@ -9309,10 +9318,10 @@ char *transpile_c(Node *program, const char *filename) {
         "                m->vals[j-1] = m->vals[j];\n"
         "            }\n"
         "            m->len--;\n"
-        "            return XS_BOOL(1);\n"
+        "            return XS_NULL;\n"
         "        }\n"
         "    }\n"
-        "    return XS_BOOL(0);\n"
+        "    return XS_NULL;\n"
         "}\n\n"
         "/* collections containers. Each container is an xs map with\n"
         " * `_type` (\"Deque\" | \"Stack\" | \"Set\" | \"Counter\" |\n"
