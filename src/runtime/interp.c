@@ -359,6 +359,11 @@ static void register_fn_decl_triggers(Interp *i, Node *stmt, Value *fn_v) {
    quarter of it is left (checked every few levels, see call_value). */
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
 #include <pthread.h>
+#if defined(__APPLE__)
+/* hidden by _POSIX_C_SOURCE above, still in libSystem */
+extern size_t pthread_get_stacksize_np(pthread_t);
+extern void  *pthread_get_stackaddr_np(pthread_t);
+#endif
 static __thread char *t_stack_floor;      /* overflow below this */
 static __thread int   t_stack_known = 0;  /* 1 known, -1 can't tell */
 static int c_stack_nearly_full(void) {
