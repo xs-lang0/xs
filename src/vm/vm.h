@@ -141,6 +141,9 @@ typedef struct VM {
        single_step rather than because the program finished. The JIT
        checks this to know whether to dispatch the next instruction. */
     int         step_yielded;
+    /* the last single step unwound a throw to a handler (catch or defer)
+       and stopped there, before the handler's first op */
+    int         step_unwound;
     /* Cached &stack[stack_cap - 16]. Recomputed by vm_grow_stack and
        in vm_new. Lets the JIT loop-top headroom check be a single
        cmp+jl instead of an arithmetic recompute every iteration. */
@@ -185,6 +188,7 @@ int  vm_run(VM *vm, XSProto *proto);
    negative on error. Used by the JIT-generated machine code. */
 int  vm_step(VM *vm);
 int  vm_step_jit(VM *vm);  /* faster variant for JIT (assumes single_step=1) */
+int  vm_jit_pending_throw(void);  /* compiled code in a try asks after a helper call */
 void vm_grow_stack(VM *vm); /* exposed for JIT's loop-top capacity check */
 int  vm_call_closure_fast(VM *vm, int argc);  /* JIT OP_CALL fast path */
 int  vm_tail_call_jit(VM *vm, int argc);      /* JIT OP_TAIL_CALL */

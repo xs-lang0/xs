@@ -123,11 +123,10 @@ Supported opcodes (from `op_supported` in `src/jit/ra_lower.c`):
 the full bytecode set. Locals live in registers, except the ones an
 inner closure captures: those stay in the frame and their loads and
 stores go through `vm_step_jit`, so the closure and the compiled code
-always see the same value. A function that contains `try`/`catch`
-still runs on the VM (the functions it calls compile as usual): an
-error raised inside a C helper that compiled code calls directly is
-only noticed at the next VM step, which is too late to enter the
-handler at the right point. Control-flow ops
+always see the same value. Functions with `try`/`catch` compile too:
+compiled code in them checks for a pending error after each operation
+that can raise one, and when there is one it hands the frame back to
+the VM, which unwinds to the handler and runs it. Control-flow ops
 (`OP_YIELD`, `OP_THROW`, `OP_AWAIT`, `OP_SPAWN`, the `OP_EFFECT_*`
 family, a `try`'s `finally`) and the actor / module / kwarg / import
 set lower through the `vm_step_jit` deopt trampoline rather than full
@@ -150,6 +149,7 @@ constant stack here too. No template-JIT middle tier.
 | Recursive call re-entry via `jit_entry` | works |
 | Refcount-pair peephole | works |
 | Functions with `defer` | works |
+| Functions with `try`/`catch` (the handler runs on the VM) | works |
 | Tail calls (frame reuse) | works |
 | Control-flow ops (THROW, AWAIT, YIELD, SPAWN, EFFECT_*, a try's finally) | deopt trampoline |
 

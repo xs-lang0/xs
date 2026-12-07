@@ -1791,6 +1791,7 @@ static int call_frame_push(VM *vm, Value *closure_val, int argc) {
                 while (vm->sp > te->stack_top) value_decref(POP());
                 PUSH(err);
                 cf->ip = te->catch_ip;
+                vm->step_unwound = 1;
                 return 0;  /* resume at catch */
             }
             upvalue_close_all(&vm->open_upvalues, cf->base);
@@ -2114,6 +2115,88 @@ int vm_run(VM *vm, XSProto *proto) {
     }                                                               \
 } while (0)
 
+/* A throw queued by xs_runtime_error (from an arithmetic op, a builtin,
+   a resource limit) is drained before the next opcode is fetched, with
+   the same unwind OP_THROW does. Kept out of vm_dispatch: it is rare,
+   and inlined it costs the hot loop registers.
+   Returns 0: landed in a handler (catch or defer), carry on there;
+           1: nothing caught it, vm_dispatch returns 1;
+           2: landed in a handler while single-stepping, vm_dispatch
+              returns 0 before the handler runs. */
+__attribute__((noinline, cold))
+static int vm_unwind_pending(VM *vm) {
+    Value *exc = g_xs_pending_throw;
+    g_xs_pending_throw = NULL;
+    int from_runtime = g_xs_throw_from_runtime;
+    int handled = 0;
+    while (vm->frame_count > 0) {
+        CallFrame *cf = &vm->frames[vm->frame_count - 1];
+        if (cf->try_depth > 0) {
+            TryEntry *te = &cf->try_stack[--cf->try_depth];
+            if (g_xs_in_try > 0) g_xs_in_try--;
+            while (vm->sp > te->stack_top) value_decref(POP());
+            PUSH(exc);
+            cf->ip = te->catch_ip;
+            g_xs_throw_from_runtime = 0;
+            handled = 1;
+            break;
+        }
+        /* same as OP_THROW: a frame's defers run before the error
+           leaves it */
+        if (cf->defer_depth > 0) {
+            vm->pending_throw_frame = vm->frame_count - 1;
+            if (vm->pending_throw_exc) value_decref(vm->pending_throw_exc);
+            vm->pending_throw_exc = exc;
+            cf->defer_return_ip = cf->ip;
+            vm_enter_defer(vm, cf);
+            handled = 1;
+            break;
+        }
+        /* Re-entry sentinel pushed by vm_invoke_public has no
+           closure_val; stop unwinding here so the throw bubbles back to
+           the embedder (e.g. wrap_call_dispatch's retry loop) instead of
+           tearing down the outer VM frames it was suspended on top of. */
+        if (cf->closure_val == NULL) {
+            g_xs_pending_throw = exc;
+            g_xs_throw_from_runtime = from_runtime;
+            return 1;
+        }
+        upvalue_close_all(&vm->open_upvalues, cf->base);
+        while (vm->sp > cf->base) value_decref(POP());
+        value_decref(cf->closure_val);
+        vm->frame_count--;
+    }
+    if (!handled) {
+        if (vm->is_thread_worker) {
+            /* Capture for the spawn-thread's future to surface on await;
+               otherwise stderr races between threads and an unjoined
+               spawn would print every time. */
+            vm->uncaught_thread_exc = exc;
+            return 1;
+        }
+        extern int g_xs_runtime_error_count;
+        if (!g_xs_throw_from_runtime) {
+            char *s = value_str(exc);
+            fprintf(stderr, "uncaught: %s\n", s);
+            free(s);
+            g_xs_runtime_error_count++;
+        }
+        value_decref(exc);
+        g_xs_throw_from_runtime = 0;
+        return 1;
+    }
+    /* Stepping one op at a time (compiled code driving us): the unwind is
+       this step's work. Stop at the handler so the caller can hand its
+       frame back before the handler runs; running its first op here would
+       let compiled code carry on as if nothing had been thrown. */
+    if (vm->single_step) {
+        vm->step_unwound = 1;
+        vm->step_yielded = 1;
+        return 2;
+    }
+    return 0;
+}
+
 static int vm_dispatch(VM *vm, int stop_frame) {
     CallFrame   *frame      = FRAME;
     XSProto     *cur_proto  = NULL;
@@ -2130,73 +2213,12 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         /* If xs_runtime_error queued a throw (e.g. from an arithmetic
            op or builtin), drain it before fetching the next opcode and
            run the same unwind logic OP_THROW would. */
-        if (g_xs_pending_throw) {
-            Value *exc = g_xs_pending_throw;
-            g_xs_pending_throw = NULL;
-            int from_runtime = g_xs_throw_from_runtime;
-            int handled = 0;
-            while (vm->frame_count > 0) {
-                CallFrame *cf = &vm->frames[vm->frame_count - 1];
-                if (cf->try_depth > 0) {
-                    TryEntry *te = &cf->try_stack[--cf->try_depth];
-                    if (g_xs_in_try > 0) g_xs_in_try--;
-                    while (vm->sp > te->stack_top) value_decref(POP());
-                    PUSH(exc);
-                    frame = cf; VM_REFRESH_PROTO_LOCALS();
-                    frame->ip = te->catch_ip;
-                    g_xs_throw_from_runtime = 0;
-                    handled = 1;
-                    break;
-                }
-                /* same as OP_THROW: a frame's defers run before the
-                   error leaves it */
-                if (cf->defer_depth > 0) {
-                    vm->pending_throw_frame = vm->frame_count - 1;
-                    if (vm->pending_throw_exc) value_decref(vm->pending_throw_exc);
-                    vm->pending_throw_exc = exc;
-                    cf->defer_return_ip = cf->ip;
-                    vm_enter_defer(vm, cf);
-                    frame = cf; VM_REFRESH_PROTO_LOCALS();
-                    handled = 1;
-                    break;
-                }
-                /* Re-entry sentinel pushed by vm_invoke_public has no
-                   closure_val; stop unwinding here so the throw bubbles
-                   back to the embedder (e.g. wrap_call_dispatch's retry
-                   loop) instead of tearing down the outer VM frames it
-                   was suspended on top of. */
-                if (cf->closure_val == NULL) {
-                    g_xs_pending_throw = exc;
-                    g_xs_throw_from_runtime = from_runtime;
-                    return 1;
-                }
-                upvalue_close_all(&vm->open_upvalues, cf->base);
-                while (vm->sp > cf->base) value_decref(POP());
-                value_decref(cf->closure_val);
-                vm->frame_count--;
-            }
-            (void)from_runtime;
-            if (!handled) {
-                if (vm->is_thread_worker) {
-                    /* Capture for the spawn-thread's future to surface
-                       on await; otherwise stderr races between threads
-                       and an unjoined spawn would print every time. */
-                    vm->uncaught_thread_exc = exc;
-                    return 1;
-                }
-                extern int g_xs_runtime_error_count;
-                extern __thread int g_xs_throw_from_runtime;
-                if (!g_xs_throw_from_runtime) {
-                    char *s = value_str(exc);
-                    fprintf(stderr, "uncaught: %s\n", s);
-                    free(s);
-                    g_xs_runtime_error_count++;
-                }
-                value_decref(exc);
-                g_xs_throw_from_runtime = 0;
-                return 1;
-            }
-            continue; /* re-enter loop at catch handler */
+        if (__builtin_expect(g_xs_pending_throw != NULL, 0)) {
+            int ur = vm_unwind_pending(vm);
+            if (ur == 1) return 1;
+            frame = FRAME; VM_REFRESH_PROTO_LOCALS();
+            if (ur == 2) return 0;
+            continue; /* re-enter loop at the handler */
         }
         Instruction instr = *frame->ip++;
         Opcode op = INSTR_OPCODE(instr);
@@ -3415,6 +3437,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             PUSH(exc);
                             frame = cf; VM_REFRESH_PROTO_LOCALS();
                             frame->ip = te->catch_ip;
+                            vm->step_unwound = 1;
                             handled = 1;
                             break;
                         }
@@ -6442,6 +6465,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     PUSH(exc);
                     frame = cf; VM_REFRESH_PROTO_LOCALS();
                     frame->ip = te->catch_ip;
+                    vm->step_unwound = 1;
                     handled = 1;
                     break;
                 }
@@ -6697,6 +6721,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     vm->frame_count = fi + 1;
                     frame = cf; VM_REFRESH_PROTO_LOCALS();
                     frame->ip = te->catch_ip;
+                    vm->step_unwound = 1;
                     eff_handled = 1;
                     break;
                 }
@@ -7920,11 +7945,19 @@ int vm_step(VM *vm) {
 /* JIT-only fast variant: assumes single_step is already 1 (set once
    by the JIT prologue) so we skip the save/restore. Avoids three
    memory writes per step in the hottest path. */
+int vm_jit_pending_throw(void) {
+    return g_xs_pending_throw != NULL;
+}
+
 int vm_step_jit(VM *vm) {
     if (vm->frame_count == 0) return 1;
     vm->step_yielded = 0;
+    vm->step_unwound = 0;
     int rc = vm_dispatch(vm, 0);
     if (rc != 0) return -1;
+    /* landed in a handler: compiled code has to leave (as for an error)
+       so the VM runs the handler on the frame it hands back */
+    if (vm->step_unwound) return -1;
     /* If a runtime_error fired during the step, propagate the throw
        instead of returning 0 -- otherwise the JIT pops a stale null
        result and keeps executing past the fault. */

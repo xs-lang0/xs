@@ -573,6 +573,17 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
             IRInst *in = &f->insts[ii];
             int bc_off = in->bc_offset;
 
+            /* In a function with a try, an error a helper raised has to
+             * reach the handler before anything else runs: check after
+             * every op that may have called one, and at each block entry
+             * for the branches that end a block. */
+            if (f->has_try && (ii > blk->start ? !ir_cannot_raise(f->insts[ii - 1].op) : bi > 0)) {
+                emit_call_abs(&em, (void *)(uintptr_t)vm_jit_pending_throw);
+                emit_test_eax_eax(&em);
+                size_t j_thr = emit_jcc_rel32_ph(&em, CC_NZ);
+                ADD_ERR_EXIT(j_thr);
+            }
+
             switch (in->op) {
 
             /* -------- PURE PUSHES -------- */
@@ -2220,6 +2231,19 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
     emit_byte(&em, 0x24); emit_byte(&em, (uint8_t)VM_OFF_FRAME_COUNT);
     emit_byte(&em, 0x3B); emit_byte(&em, 0x4D); emit_byte(&em, (uint8_t)(int8_t)-44);
     size_t j_gone = emit_jcc_rel32_ph(&em, CC_L);
+    /* r13 can be stale here: calls that grew vm->frames jump to this
+     * exit before refreshing it. Our frame is entry_fc - 1:
+     * movsxd rcx, [rbp - 44] ; dec rcx ; imul rcx, rcx, FRAME_SIZE ;
+     * mov rax, [r12 + VM_OFF_FRAMES] ; lea r13, [rax + rcx] */
+    emit_byte(&em, 0x48); emit_byte(&em, 0x63); emit_byte(&em, 0x4D);
+    emit_byte(&em, (uint8_t)(int8_t)-44);
+    emit_byte(&em, 0x48); emit_byte(&em, 0xFF); emit_byte(&em, 0xC9);
+    emit_byte(&em, 0x48); emit_byte(&em, 0x69); emit_byte(&em, 0xC9);
+    emit_i32(&em, FRAME_SIZE);
+    emit_byte(&em, 0x49); emit_byte(&em, 0x8B); emit_byte(&em, 0x44);
+    emit_byte(&em, 0x24); emit_byte(&em, (uint8_t)VM_OFF_FRAMES);
+    emit_byte(&em, 0x4C); emit_byte(&em, 0x8D); emit_byte(&em, 0x2C);
+    emit_byte(&em, 0x08);
     for (int si = 0; si < f->n_locals; si++) {
         if (!(f->local_written && f->local_written[si]))
             continue;

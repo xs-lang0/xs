@@ -216,7 +216,25 @@ typedef struct {
      * the caller's +1 on that slot stays in place throughout, so
      * teardown cleans it up without our help. */
     int8_t   *local_written;
+    /* the function has a try: compiled code checks for a pending throw
+       after anything that can raise one, so the VM can unwind to the
+       handler before anything else happens */
+    int       has_try;
 } IRFunc;
+
+/* Ops that never call into C code able to raise an error (or that
+   already turn a pending throw into an error exit themselves). */
+static inline int ir_cannot_raise(IROp op) {
+    switch (op) {
+    case IR_NOP: case IR_CONST: case IR_MOVE: case IR_LOAD_LOCAL:
+    case IR_STORE_LOCAL: case IR_PUSH_NULL: case IR_PUSH_TRUE:
+    case IR_PUSH_FALSE: case IR_JUMP: case IR_VM_STEP: case IR_VM_STEP_CF:
+    case IR_VM_STEP_DRAIN: case IR_RETURN: case IR_TAIL_CALL:
+        return 1;
+    default:
+        return 0;
+    }
+}
 
 /* Linear-scan register allocation output. For each vreg either:
  *   - assigned a physical x86-64 register (index into phys_regs[])

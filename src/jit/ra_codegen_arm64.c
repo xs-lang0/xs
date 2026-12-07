@@ -509,6 +509,15 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
             IRInst *in = &f->insts[ii];
             int bc_off = in->bc_offset;
 
+            /* see the x86-64 codegen: a pending throw in a function with
+             * a try leaves through err_exit before the next op */
+            if (f->has_try && (ii > blk->start ? !ir_cannot_raise(f->insts[ii - 1].op) : bi > 0)) {
+                a_call_abs(&em, (void *)(uintptr_t)vm_jit_pending_throw);
+                size_t j_thr = em.pos;
+                emit_u32(&em, 0x35000000u | 0u);   /* cbnz w0, err_exit */
+                ADD_ERR_EXIT(j_thr);
+            }
+
             switch (in->op) {
             case IR_NOP:
                 break;
@@ -1034,6 +1043,14 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
     a_ldr_w_off(&em, 1, X_VM, VM_OFF_FRAME_COUNT);
     emit_u32(&em, 0x6B00001Fu | ((uint32_t)24u << 16) | ((uint32_t)1u << 5));
     size_t j_gone = a_bcond_ph(&em, CC_LT);
+    /* x20 can be stale here (a call that grew vm->frames jumps to this
+     * exit before refreshing it): our frame is entry_fc - 1.
+     * SUB w1, w24, #1 ; x1 *= FRAME_SIZE ; x20 = vm->frames + x1 */
+    emit_u32(&em, 0x51000400u | (24u << 5) | 1u);
+    a_mov_imm64(&em, 2, (uint64_t)FRAME_SIZE);
+    a_mul_reg(&em, 1, 1, 2);
+    a_ldr_off(&em, 2, X_VM, VM_OFF_FRAMES);
+    a_add_reg(&em, X_FRAME, 2, 1);
     for (int si = 0; si < f->n_locals; si++) {
         if (!(f->local_written && f->local_written[si])) continue;
         IRVReg lv = f->local_vregs[si];

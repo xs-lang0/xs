@@ -277,6 +277,9 @@ static int *find_block_starts(XSProto *p, int *n_out) {
             int tgt = i + 1 + (int)INSTR_sBx(ins);
             ADD(tgt);
             if (i + 1 < p->chunk.len) ADD(i + 1);
+        } else if (op == OP_TRY_BEGIN) {
+            int tgt = i + 1 + (int)INSTR_sBx(ins);
+            if (tgt > i && tgt < p->chunk.len) ADD(tgt);
         } else if (op == OP_JUMP_IF_FALSE || op == OP_JUMP_IF_TRUE) {
             int tgt = i + 1 + (int)INSTR_sBx(ins);
             ADD(tgt);
@@ -450,6 +453,16 @@ IRFunc *ralow_lower(XSProto *proto) {
         if (INSTR_OPCODE(ins) == OP_TAIL_CALL && i + 1 < proto->chunk.len &&
             INSTR_OPCODE(proto->chunk.code[i + 1]) == OP_RETURN)
             in_stub[i + 1] = 1;
+        /* A catch handler starts with the exception on the stack and only
+         * the VM enters it: compiled code that hits a throw (or finds one
+         * pending after a helper call) leaves through err_exit, and the
+         * VM unwinds to the handler and runs it. */
+        if (INSTR_OPCODE(ins) == OP_TRY_BEGIN) {
+            f->has_try = 1;
+            int ct = i + 1 + (int)INSTR_sBx(ins);
+            if (ct > i && ct < proto->chunk.len) in_stub[ct] = 1;
+            continue;
+        }
         if (INSTR_OPCODE(ins) != OP_DEFER_PUSH) continue;
         int tgt = i + 1 + (int)INSTR_sBx(ins);
         for (int k = i + 1; k < tgt && k < proto->chunk.len; k++) in_stub[k] = 1;

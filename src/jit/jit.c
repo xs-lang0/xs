@@ -140,18 +140,23 @@ int tier2_run_until(VM *vm, int target_fc) {
             && top->closure_val->cl)
             proto = top->closure_val->cl->proto;
         int fc_before = vm->frame_count;
-        if (proto && proto->jit_entry && top->ip == proto->chunk.code) {
+        /* with a throw pending the VM has to unwind first, even when the
+           frame hasn't moved past its first op */
+        vm->step_unwound = 0;
+        if (proto && proto->jit_entry && top->ip == proto->chunk.code &&
+            !g_xs_pending_throw) {
             int (*fn)(VM *) = (int (*)(VM *))proto->jit_entry;
             rc = fn(vm);
         } else {
             vm->single_step = 1;
             rc = vm_step_jit(vm);
         }
-        /* A throw took the compiled frame with it and was caught by a
-           frame we're still driving (nothing is pending any more): that
-           frame now runs its handler, so keep going. */
-        if (rc != 0 && !g_xs_pending_throw &&
-            vm->frame_count < fc_before && vm->frame_count > target_fc) {
+        /* A throw was caught by a frame we're still driving (by this
+           step, or inside compiled code that then left): that frame now
+           runs its handler, so keep going. */
+        if (rc != 0 && !g_xs_pending_throw && vm->frame_count > target_fc &&
+            (vm->step_unwound || vm->frame_count < fc_before)) {
+            vm->step_unwound = 0;
             rc = 0;
             continue;
         }
@@ -167,6 +172,10 @@ int tier2_run_until(VM *vm, int target_fc) {
             if (!catchable) break;
             vm->single_step = 1;
             rc = vm_step_jit(vm);
+            if (rc != 0 && vm->step_unwound && !g_xs_pending_throw) {
+                vm->step_unwound = 0;
+                rc = 0;
+            }
             if (rc != 0) break;
         }
     }
