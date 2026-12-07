@@ -285,27 +285,37 @@ $(BUILD_DIR)/src/tls/bearssl/%.o: src/tls/bearssl/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Wno-maybe-uninitialized -Wno-unknown-pragmas -c -o $@ $<
 
-debug: CFLAGS = -g -O0 -Wall -Wextra -Wno-unused-parameter -std=c11 -Isrc -Isrc/tls/bearssl \
-                -DXS_VERSION='"$(XS_VERSION)"' -MMD -MP \
-                -fsanitize=address -fsanitize=undefined -DDEBUG \
-                $(foreach f,VM JIT PLUGINS SANDBOX TRACER LSP DAP EFFECTS TRANSPILER FMT PKG PROFILER COVERAGE DOC,-DXSC_ENABLE_$(f))
-debug: LDFLAGS += -fsanitize=address -fsanitize=undefined
-debug: clean $(TARGET)
-
-release: CFLAGS = -O3 -Wall -Wextra -Wno-unused-parameter -std=c11 -Isrc -Isrc/tls/bearssl \
-                  -DXS_VERSION='"$(XS_VERSION)"' -MMD -MP \
-                  -DNDEBUG -flto \
-                  $(foreach f,VM JIT PLUGINS SANDBOX TRACER LSP DAP EFFECTS TRANSPILER FMT PKG PROFILER COVERAGE DOC,-DXSC_ENABLE_$(f))
+# debug and release clean first and then build in a second make, so the
+# clean can't run alongside the compile under -j (it used to delete
+# objects while they were being built).
+ifeq ($(BUILD_FLAVOR),debug)
+CFLAGS = -g -O0 -Wall -Wextra -Wno-unused-parameter -std=c11 -Isrc -Isrc/tls/bearssl \
+         -DXS_VERSION='"$(XS_VERSION)"' -MMD -MP \
+         -fsanitize=address -fsanitize=undefined -DDEBUG \
+         $(foreach f,VM JIT PLUGINS SANDBOX TRACER LSP DAP EFFECTS TRANSPILER FMT PKG PROFILER COVERAGE DOC,-DXSC_ENABLE_$(f))
+LDFLAGS += -fsanitize=address -fsanitize=undefined
+endif
+ifeq ($(BUILD_FLAVOR),release)
+CFLAGS = -O3 -Wall -Wextra -Wno-unused-parameter -std=c11 -Isrc -Isrc/tls/bearssl \
+         -DXS_VERSION='"$(XS_VERSION)"' -MMD -MP \
+         -DNDEBUG -flto \
+         $(foreach f,VM JIT PLUGINS SANDBOX TRACER LSP DAP EFFECTS TRANSPILER FMT PKG PROFILER COVERAGE DOC,-DXSC_ENABLE_$(f))
 # LTO re-runs maybe-uninitialized analysis across TUs; the bearssl
 # AES path trips a false positive once the interleave helpers get
 # inlined. The compile-time suppression is in the per-file rule above;
 # mirror it at link time so LTO stays quiet too. Apple's linker rejects
 # -Wno-* flags, so feed them through gcc only on non-darwin.
-release: LDFLAGS += -flto $(STRIP_FLAG)
+LDFLAGS += -flto $(STRIP_FLAG)
 ifneq ($(shell uname -s),Darwin)
-release: LDFLAGS += -Wno-maybe-uninitialized
+LDFLAGS += -Wno-maybe-uninitialized
 endif
-release: clean $(TARGET)
+endif
+
+debug: clean
+	@$(MAKE) --no-print-directory BUILD_FLAVOR=debug $(TARGET)
+
+release: clean
+	@$(MAKE) --no-print-directory BUILD_FLAVOR=release $(TARGET)
 
 test: $(TARGET)
 	@bash tests/run-all.sh

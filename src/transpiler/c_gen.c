@@ -4580,6 +4580,9 @@ static void emit_block_or_expr_value(SB *s, Node *n, int depth) {
      * effects (throw, assign, push) actually run. Without this, the
      * old ternary path dropped them on the floor. */
     sb_add(s, "({ ");
+    /* names declared in here go out of scope with the braces, so a
+       sibling block can declare them again */
+    int saved_decls = g_c_n_decls;
     for (int i = 0; i < n->block.stmts.len; i++)
         emit_stmt(s, n->block.stmts.items[i], depth + 1);
     if (n->block.expr) {
@@ -4588,6 +4591,7 @@ static void emit_block_or_expr_value(SB *s, Node *n, int depth) {
     } else {
         sb_add(s, "XS_NULL; })");
     }
+    if (g_c_n_decls > saved_decls) g_c_n_decls = saved_decls;
 }
 
 static void emit_block_body(SB *s, Node *block, int depth) {
@@ -4596,6 +4600,7 @@ static void emit_block_body(SB *s, Node *block, int depth) {
         emit_stmt(s, block, depth);
         return;
     }
+    int saved_decls = g_c_n_decls;   /* see emit_block_or_expr_value */
     for (int i = 0; i < block->block.stmts.len; i++) {
         emit_stmt(s, block->block.stmts.items[i], depth);
     }
@@ -4617,6 +4622,7 @@ static void emit_block_body(SB *s, Node *block, int depth) {
             sb_add(s, ";\n");
         }
     }
+    if (g_c_n_decls > saved_decls) g_c_n_decls = saved_decls;
 }
 
 /* statement emitter */

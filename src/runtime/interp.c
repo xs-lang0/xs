@@ -352,6 +352,46 @@ static void register_fn_decl_triggers(Interp *i, Node *stmt, Value *fn_v) {
     }
 }
 
+/* The depth limit alone doesn't keep recursion off the end of the C
+   stack: how much stack a level takes depends on the shape of the code
+   and the build (sanitizers make frames several times bigger). Where the
+   thread's stack bounds can be read, calls also stop once less than a
+   quarter of it is left (checked every few levels, see call_value). */
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
+#include <pthread.h>
+static __thread char *t_stack_floor;      /* overflow below this */
+static __thread int   t_stack_known = 0;  /* 1 known, -1 can't tell */
+static int c_stack_nearly_full(void) {
+    /* the frame address, not a local's: under ASan locals can live on a
+       separate fake stack */
+    char *here = (char *)__builtin_frame_address(0);
+    if (t_stack_known == 0) {
+        char *lo = NULL; size_t size = 0;
+#if defined(__APPLE__)
+        size = pthread_get_stacksize_np(pthread_self());
+        lo = (char *)pthread_get_stackaddr_np(pthread_self()) - size;
+#else
+        pthread_attr_t at;
+        if (pthread_getattr_np(pthread_self(), &at) == 0) {
+            void *addr = NULL;
+            if (pthread_attr_getstack(&at, &addr, &size) != 0) size = 0;
+            lo = addr;
+            pthread_attr_destroy(&at);
+        }
+#endif
+        if (lo && size >= 64 * 1024 && here > lo && here < lo + size) {
+            t_stack_floor = lo + size / 4;
+            t_stack_known = 1;
+        } else {
+            t_stack_known = -1;
+        }
+    }
+    return t_stack_known == 1 && here < t_stack_floor;
+}
+#else
+static int c_stack_nearly_full(void) { return 0; }
+#endif
+
 static void push_env(Interp *i) {
     Env *child = env_new(i->env);
     i->env = child;
@@ -1091,7 +1131,10 @@ Value *call_value(Interp *i, Value *callee, Value **args, int argc,
             fprintf(stderr, "xs: warning: function '%s' is deprecated: %s\n",
                     fn->name ? fn->name : "<anonymous>", fn->deprecated_msg);
         }
-        if (i->depth >= i->max_depth) {
+        /* the stack check every 8 levels: the margin it keeps (a
+           quarter of the stack) is far more than 8 levels need */
+        if (i->depth >= i->max_depth ||
+            ((i->depth & 7) == 0 && c_stack_nearly_full())) {
             /* Raise as a catchable throw instead of exit() so that
                try/catch around deep recursion can recover. */
             char msg[160];
