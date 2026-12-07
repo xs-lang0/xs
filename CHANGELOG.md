@@ -1,5 +1,60 @@
 # Changelog
 
+## 1.3.1
+
+Faster on every backend, and kept that way: the interpreter, the VM
+and the JIT all do less work per program, and CI now fails any change
+that makes one of them slower.
+
+### Added
+
+- `make perf-gate` counts the instructions a set of workloads in
+  `benchmarks/gate/` takes on `--interp`, `--vm` and `--jit`, compares
+  them with a base commit and fails on more than 1% extra or on
+  backends that disagree. CI runs it on every push and pull request.
+
+### Changed
+
+- `--jit` actually runs compiled code: the top-level code used to stay
+  on the VM without calling into the compiled functions, so the JIT
+  mostly ran as the VM. It now compiles code that uses `del`, closures
+  that write to captured variables, and functions with `try` / `catch`.
+- The interpreter is 20-50% faster: variable lookups compare hashes
+  before names, scopes are reused instead of allocated per block or
+  call, operators don't compare strings to find out what they are.
+- The VM is 25-45% faster: small-int arithmetic and compares skip the
+  general path, field reads on plain objects are cached, and the rare
+  error-unwinding code is out of the dispatch loop.
+- Shared by all three: maps keep each key's hash and grow without
+  rehashing, small ints are no longer counted through a function call,
+  and resource limits cost nothing unless one is set.
+- String `+`, `join` and string repetition copy each byte once; `join`
+  and repetition used to be quadratic.
+- The interpreter raises its catchable stack-overflow error before the
+  C stack runs out, whatever the build (it could crash under
+  sanitizers).
+
+### Removed
+
+- `make bench-compare` and `benchmarks/baseline.json`: wall-clock times
+  on shared machines were too noisy to gate on. `make bench` still
+  prints the comparison table.
+
+### Fixed
+
+- Deleting a key from a map could make other keys disappear.
+- `remove()`: the VM ignored negative array indexes, `--emit wasm` had
+  no map or array `remove` at all, and the JS and C output returned
+  `true` / `false` where the runtime returns null (or failed on
+  arrays).
+- JIT: a throw caught in a compiled caller could come back as the
+  callee's return value; a compiled function that threw into a handler
+  further down could end the program silently.
+- C: a local named like a C library function (`log`) didn't compile,
+  and neither did the same name declared in two sibling blocks.
+- `make -j debug` and `make -j release` deleted objects while building
+  them.
+
 ## 1.3.0
 
 The release where every backend agrees. The interpreter, VM, JIT and
