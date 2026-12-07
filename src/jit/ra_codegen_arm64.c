@@ -857,6 +857,14 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
                 size_t j_err2 = em.pos;
                 emit_u32(&em, 0x35000000u | 0u);
                 ADD_ERR_EXIT(j_err2);
+                /* a step that ran a call can unwind past this frame:
+                 * same check as the x86 backend */
+                a_ldr_w_off(&em, 1, X_VM, VM_OFF_FRAME_COUNT);
+                emit_u32(&em, 0x6B00001Fu | ((uint32_t)24u << 16) | ((uint32_t)1u << 5));
+                {
+                    size_t j_gone_c = a_bcond_ph(&em, CC_LT);
+                    ADD_ERR_EXIT(j_gone_c);
+                }
                 {
                     emit_u32(&em, 0xB9400000u | ((uint32_t)(RC_STASH_DISP / 4) << 10) |
                                    ((uint32_t)29u << 5) | 1u);
@@ -923,6 +931,14 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
                 size_t j_err_mc = em.pos;
                 emit_u32(&em, 0x35000000u | 0u); /* CBNZ w0, .err */
                 ADD_ERR_EXIT(j_err_mc);
+                /* a step that ran a call can unwind past this frame:
+                 * same check as the x86 backend */
+                a_ldr_w_off(&em, 1, X_VM, VM_OFF_FRAME_COUNT);
+                emit_u32(&em, 0x6B00001Fu | ((uint32_t)24u << 16) | ((uint32_t)1u << 5));
+                {
+                    size_t j_gone_c = a_bcond_ph(&em, CC_LT);
+                    ADD_ERR_EXIT(j_gone_c);
+                }
 
                 /* If a frame was pushed (closure path), drain it. */
                 {

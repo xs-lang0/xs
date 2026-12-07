@@ -139,12 +139,21 @@ int tier2_run_until(VM *vm, int target_fc) {
         if (top->closure_val && VAL_TAG(top->closure_val) == XS_CLOSURE
             && top->closure_val->cl)
             proto = top->closure_val->cl->proto;
+        int fc_before = vm->frame_count;
         if (proto && proto->jit_entry && top->ip == proto->chunk.code) {
             int (*fn)(VM *) = (int (*)(VM *))proto->jit_entry;
             rc = fn(vm);
         } else {
             vm->single_step = 1;
             rc = vm_step_jit(vm);
+        }
+        /* A throw took the compiled frame with it and was caught by a
+           frame we're still driving (nothing is pending any more): that
+           frame now runs its handler, so keep going. */
+        if (rc != 0 && !g_xs_pending_throw &&
+            vm->frame_count < fc_before && vm->frame_count > target_fc) {
+            rc = 0;
+            continue;
         }
         if (rc != 0) {
             /* An error raised inside a try that one of the frames we

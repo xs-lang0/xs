@@ -1532,6 +1532,16 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
                 emit_test_eax_eax(&em);
                 size_t j_err_mc = emit_jcc_rel32_ph(&em, CC_NZ);
                 ADD_ERR_EXIT(j_err_mc);
+                /* a step that ran a call can unwind past this frame (a
+                 * stack overflow raised in its callee): out through the
+                 * exit that knows the frame is gone */
+                emit_byte(&em, 0x41); emit_byte(&em, 0x8B); emit_byte(&em, 0x4C);
+                emit_byte(&em, 0x24); emit_byte(&em, (uint8_t)VM_OFF_FRAME_COUNT);
+                emit_byte(&em, 0x3B); emit_byte(&em, 0x4D); emit_byte(&em, (uint8_t)(int8_t)-44);
+                {
+                    size_t j_gone_c = emit_jcc_rel32_ph(&em, CC_L);
+                    ADD_ERR_EXIT(j_gone_c);
+                }
 
                 /* If a frame was pushed (closure method case), drain
                  * via tier2_run_until before pulling the result. */
@@ -2144,6 +2154,16 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
                 emit_test_eax_eax(&em);
                 size_t j_ex2 = emit_jcc_rel32_ph(&em, CC_NZ);
                 ADD_ERR_EXIT(j_ex2);
+                /* a step that ran a call can unwind past this frame (a
+                 * stack overflow raised in its callee): out through the
+                 * exit that knows the frame is gone */
+                emit_byte(&em, 0x41); emit_byte(&em, 0x8B); emit_byte(&em, 0x4C);
+                emit_byte(&em, 0x24); emit_byte(&em, (uint8_t)VM_OFF_FRAME_COUNT);
+                emit_byte(&em, 0x3B); emit_byte(&em, 0x4D); emit_byte(&em, (uint8_t)(int8_t)-44);
+                {
+                    size_t j_gone_c = emit_jcc_rel32_ph(&em, CC_L);
+                    ADD_ERR_EXIT(j_gone_c);
+                }
                 {
                     emit_byte(&em, 0x8B); emit_byte(&em, 0x75);
                     emit_byte(&em, (uint8_t)(int8_t)RC_STASH_DISP);

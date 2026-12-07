@@ -9,6 +9,7 @@ typedef struct {
     char   *name;
     Value  *value;
     int     mutable;
+    uint32_t hash;   /* of name; lookups compare it before the string */
 } Binding;
 
 /* reactive binding entry */

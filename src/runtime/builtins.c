@@ -1588,7 +1588,8 @@ Value *xs_make_result(const char *variant, Value *payload) {
 }
 
 int xs_is_result(Value *v) {
-    if (!v || VAL_TAG(v) != XS_ENUM_VAL || !v->en || !v->en->variant ||
+    if (!v || VAL_TAG(v) != XS_ENUM_VAL) return 0;
+    if (!v->en || !v->en->variant ||
         !v->en->type_name || strcmp(v->en->type_name, v->en->variant) != 0)
         return 0;
     const char *n = v->en->variant;
@@ -1633,9 +1634,10 @@ Value *xs_result_unwrap_ok(Value *v) {
 
 Value *xs_result_method(Value *obj, const char *name, Value **args, int argc,
                         XSCallFn call, void *ctx) {
-    if (!xs_is_result_method(name)) return NULL;
+    /* the receiver first: it rules out almost every call for free */
     int is_res = xs_is_result(obj);
     if (!is_res && VAL_TAG(obj) != XS_NULL) return NULL;
+    if (!xs_is_result_method(name)) return NULL;
     const char *var = is_res ? obj->en->variant : "None";
     Value *inner = is_res && obj->en->arr_data && obj->en->arr_data->len > 0
                    ? obj->en->arr_data->items[0] : XS_NULL_VAL;

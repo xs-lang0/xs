@@ -68,11 +68,7 @@ static void free_one(GCNode *node) {
                 break;
             case XS_MAP:
             case XS_MODULE:
-                if (v->map) {
-                    free(v->map->keys);
-                    free(v->map->vals);
-                    free(v->map);
-                }
+                map_free_storage(v->map);
                 break;
             case XS_OVERLOAD:
                 if (v->overload) {
@@ -105,11 +101,7 @@ static void free_one(GCNode *node) {
                     v->st->refcount--;
                     if (v->st->refcount <= 0) {
                         free(v->st->type_name);
-                        if (v->st->fields) {
-                            free(v->st->fields->keys);
-                            free(v->st->fields->vals);
-                            free(v->st->fields);
-                        }
+                        map_free_storage(v->st->fields);
                         free(v->st);
                     }
                 }

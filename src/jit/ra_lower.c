@@ -9,6 +9,7 @@
 #include "jit/ra_ir.h"
 #include "core/xs.h"
 #include "vm/bytecode.h"
+#include "core/value.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,6 +133,7 @@ static int op_supported(Opcode op) {
          * (or, for SWAP, rearrange on the virtual stack). */
         case OP_SWAP:
         case OP_CLOSE_UPVALUES:
+        case OP_DEL_LOCAL:
         case OP_TRY_BEGIN:
         case OP_TRY_END:
         case OP_CATCH:
@@ -340,6 +342,11 @@ IRFunc *ralow_lower(XSProto *proto) {
         Opcode op = INSTR_OPCODE(proto->chunk.code[i]);
         if (!op_supported(op))
             return bail(NULL, RALOW_BAIL_UNSUPPORTED_OP, (int)op);
+        /* `del x` leaves a tombstone LOAD_LOCAL must catch; compiled
+           loads don't look, so only the top-level reservation (A=1)
+           is lowered */
+        if (op == OP_DEL_LOCAL && !INSTR_A(proto->chunk.code[i]))
+            return bail(NULL, RALOW_BAIL_UNSUPPORTED_OP, (int)op);
         if (op == OP_CALL) {
             int argc = INSTR_C(proto->chunk.code[i]);
             if (argc > IR_MAX_CALL_ARGS)
@@ -389,6 +396,32 @@ IRFunc *ralow_lower(XSProto *proto) {
         f->local_written = xs_calloc((size_t)f->n_locals, sizeof(int8_t));
         for (int i = 0; i < f->n_locals; i++)
             f->local_vregs[i] = new_vreg(f);
+    }
+
+    /* Slots a closure in this function captures by reference live in
+     * the frame, not in a register: the closure reads and writes
+     * frame->base[slot] through its upvalue, so the compiled code has to
+     * as well. Their loads and stores go through vm_step_jit, which works
+     * on the frame directly. */
+    int8_t *in_frame = f->n_locals > 0 ? xs_calloc((size_t)f->n_locals, sizeof(int8_t)) : NULL;
+    int any_in_frame = 0;
+    for (int pc = 0; in_frame && pc < proto->chunk.len; pc++) {
+        Instruction ins = proto->chunk.code[pc];
+        if (INSTR_OPCODE(ins) != OP_MAKE_CLOSURE) continue;
+        int ci = (int)INSTR_Bx(ins);
+        if (ci < 0 || ci >= proto->chunk.nconsts) continue;
+        Value *nv = proto->chunk.consts[ci];
+        if (!nv || VAL_TAG(nv) != XS_INT) continue;
+        int inner_idx = (int)VAL_INT(nv);
+        if (inner_idx < 0 || inner_idx >= proto->n_inner || !proto->inner[inner_idx]) continue;
+        XSProto *ip = proto->inner[inner_idx];
+        for (int u = 0; u < ip->n_upvalues; u++) {
+            UVDesc *d = &ip->uv_descs[u];
+            if (d->is_local && d->index >= 0 && d->index < f->n_locals) {
+                in_frame[d->index] = 1;
+                any_in_frame = 1;
+            }
+        }
     }
 
     /* Find block starts and build the block table. Each block's IR
@@ -551,13 +584,19 @@ IRFunc *ralow_lower(XSProto *proto) {
             }
             case OP_LOAD_LOCAL: {
                 IRVReg d = new_vreg(f);
-                ir_emit(f, IR_LOAD_LOCAL, d, -1, -1, bx, pc);
+                if (in_frame && bx < f->n_locals && in_frame[bx])
+                    ir_emit(f, IR_VM_STEP, d, -1, -1, 0, pc);
+                else
+                    ir_emit(f, IR_LOAD_LOCAL, d, -1, -1, bx, pc);
                 vstack_push(&vs, d);
                 break;
             }
             case OP_STORE_LOCAL: {
                 IRVReg v = vstack_pop(&vs);
-                ir_emit(f, IR_STORE_LOCAL, -1, v, -1, bx, pc);
+                if (in_frame && bx < f->n_locals && in_frame[bx])
+                    ir_emit(f, IR_VM_STEP, -1, v, -1, 0, pc);
+                else
+                    ir_emit(f, IR_STORE_LOCAL, -1, v, -1, bx, pc);
                 break;
             }
             case OP_LOAD_GLOBAL: {
@@ -858,6 +897,19 @@ IRFunc *ralow_lower(XSProto *proto) {
                 ir_emit(f, IR_VM_STEP, -1, cls, trait, 0, pc);
                 break;
             }
+            case OP_DEL_LOCAL: {
+                if (in_frame && bx < f->n_locals && in_frame[bx]) {
+                    ir_emit(f, IR_VM_STEP, -1, -1, -1, 0, pc);
+                    break;
+                }
+                /* a top-level slot reserved ahead of its declaration:
+                   the slot holds the "unset" marker until then */
+                IRVReg d = new_vreg(f);
+                int ci = chunk_add_const(&proto->chunk, XS_UNSET_VAL);
+                ir_emit(f, IR_CONST, d, -1, -1, ci, pc);
+                ir_emit(f, IR_STORE_LOCAL, -1, d, -1, bx, pc);
+                break;
+            }
             case OP_CLOSE_UPVALUES:
             case OP_TRY_BEGIN:
             case OP_TRY_END:
@@ -1034,6 +1086,7 @@ IRFunc *ralow_lower(XSProto *proto) {
                 free(vs.v);
                 free(stack_in_count);
                 free(phi_vregs);
+                free(in_frame);
                 return bail(f, RALOW_BAIL_UNSUPPORTED_OP, (int)op);
             }
         }
@@ -1059,6 +1112,7 @@ IRFunc *ralow_lower(XSProto *proto) {
     }
     free(starts);
     free(in_stub);
+    free(in_frame);
     int underflowed = vs.underflow;
     int phi_disagree_final = phi_disagree;
     free(vs.v);
@@ -1118,8 +1172,9 @@ IRFunc *ralow_lower(XSProto *proto) {
     }
 
     /* Attempt one level of self-recursive inlining. Controlled by
-     * XS_JIT_INLINE (default on; set to 0/n/N to disable). */
-    {
+     * XS_JIT_INLINE (default on; set to 0/n/N to disable). A clone has
+     * no frame of its own, so frame-resident locals rule it out. */
+    if (!any_in_frame) {
         const char *off = getenv("XS_JIT_INLINE");
         if (!off || (off[0] != '0' && off[0] != 'n' && off[0] != 'N'))
             ir_try_inline_self(f);

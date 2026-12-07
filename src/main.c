@@ -2731,6 +2731,8 @@ run_file:;
                         map_set(vm->globals, "argv", argv_val);
                         value_decref(argv_val);
                     }
+                    extern int g_vm_enter_jit;
+                    g_vm_enter_jit = 1;
                     int jit_rc = vm_run_with(vm, proto, fn);
                     /* compiled main can hand its frame back to the VM (a
                        control-flow op, a tail call it couldn't make
@@ -2750,9 +2752,16 @@ run_file:;
                     if (jit_rc == 0 && g_xs_runtime_error_count > 0) jit_rc = 1;
                     return jit_rc;
                 }
-                jit_free(jit);
+                /* main itself didn't compile, but the fns it calls did
+                   (jit_compile does the whole tree): the VM runs main
+                   and enters their compiled code. The JIT stays alive
+                   for the rest of the run. */
+                {
+                    extern int g_vm_enter_jit;
+                    g_vm_enter_jit = 1;
+                }
                 if (getenv("XS_VERBOSE_JIT"))
-                    fprintf(stderr, "xs: --jit: native code emit failed, falling back to VM\n");
+                    fprintf(stderr, "xs: --jit: main runs on the VM, its callees compiled\n");
             } else {
                 if (jit) jit_free(jit);
                 if (getenv("XS_VERBOSE_JIT"))

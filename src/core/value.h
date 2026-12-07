@@ -6,9 +6,16 @@
 Value *xs_null(void);
 Value *xs_bool(int b);
 Value *xs_int(int64_t i);
+Value *xs_int_boxed(int64_t i);   /* for ints too wide to tag */
+static inline Value *xs_int_inl(int64_t i) {
+    return xs_fits_smi(i) ? xs_int_to_smi(i) : xs_int_boxed(i);
+}
+#define xs_int(i) xs_int_inl(i)
 Value *xs_float(double f);
 Value *xs_str(const char *s);
 Value *xs_str_n(const char *s, size_t n);
+Value *xs_str_cat(Value *a, Value *b);
+Value *xs_str_take(char *buf);   /* owns buf (malloc'd, NUL-terminated) */
 Value *xs_char(char c);
 Value *xs_array_new(void);
 Value *xs_tuple_new(void);
@@ -31,6 +38,22 @@ extern Value *XS_UNSET_VAL;   /* top-level slot whose declaration hasn't run yet
 
 Value *value_incref(Value *v);
 void   value_decref(Value *v);
+void   value_free_slow(Value *v);   /* the refcount reached zero */
+
+/* Small ints are tagged pointers with no refcount, and they are most of
+   what gets counted, so the check happens inline and only real objects
+   pay for a call. The functions above still exist for anything built
+   against an older header. */
+static inline Value *value_incref_inl(Value *v) {
+    if (v && !xs_is_smi(v)) v->refcount++;
+    return v;
+}
+static inline void value_decref_inl(Value *v) {
+    if (!v || xs_is_smi(v)) return;
+    if (--v->refcount <= 0) value_free_slow(v);
+}
+#define value_incref(v) value_incref_inl(v)
+#define value_decref(v) value_decref_inl(v)
 
 int     value_truthy(Value *v);
 int     value_is_callable(Value *v);
@@ -46,6 +69,15 @@ Value   *array_get(XSArray *a, int i);
 void     array_free(XSArray *a);
 
 XSMap  *map_new(void);
+uint32_t map_hash_key(const char *k);
+Value  *map_get_hashed(XSMap *m, const char *k, uint32_t h);
+/* map_get for a string literal key: the hash is worked out once per call
+   site instead of on every lookup (the runtime's own "__type"-style keys
+   are looked up constantly) */
+#define map_get_lit(m, lit) __extension__ ({                    \
+        static uint32_t _xs_lit_h; static int _xs_lit_ok;        \
+        if (!_xs_lit_ok) { _xs_lit_h = map_hash_key(lit); _xs_lit_ok = 1; } \
+        map_get_hashed((m), (lit), _xs_lit_h); })
 void    map_set(XSMap *m, const char *k, Value *v);
 /* Convenience for freshly-allocated values: stores into the map (which
  * bumps its own ref) and then drops the caller's +1. Lets stdlib
@@ -57,6 +89,9 @@ int     map_has(XSMap *m, const char *k);
 void    map_del(XSMap *m, const char *k);
 char  **map_keys(XSMap *m, int *len_out);
 void    map_free(XSMap *m);
+/* frees the map and its tables but not the keys/values in them (the GC
+   uses it once it has dealt with those itself) */
+void    map_free_storage(XSMap *m);
 Value  *map_get_at(XSMap *m, const char *k, int *bucket_out);
 
 XSFunc *func_new(const char *name, Node **params, int nparams, Node *body, Env *closure);

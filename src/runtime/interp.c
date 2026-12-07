@@ -989,7 +989,7 @@ Value *call_value(Interp *i, Value *callee, Value **args, int argc,
        the fn name to a map carrying _wrap_kind, so the call dispatcher
        has to recognise it first and route to the wrapper logic. */
     if (VAL_TAG(callee) == XS_MAP && callee->map &&
-        map_get(callee->map, "_wrap_kind")) {
+        map_get_lit(callee->map, "_wrap_kind")) {
         extern Value *wrap_call_dispatch(Interp *, Value *, Value **, int);
         Value *r = wrap_call_dispatch(i, callee, args, argc);
         if (r) return r;
@@ -1502,8 +1502,8 @@ tail_call_entry: ;
         inst_val->tag = XS_INST; inst_val->refcount = 1;
         inst_val->inst = inst;
 
-        Value *init_fn = map_get(inst->methods, "__init__");
-        if (!init_fn) init_fn = map_get(inst->methods, "init");
+        Value *init_fn = map_get_lit(inst->methods, "__init__");
+        if (!init_fn) init_fn = map_get_lit(inst->methods, "init");
         if (init_fn && VAL_TAG(init_fn) == XS_FUNC) {
             XSFunc *ifn = init_fn->fn;
             int expected = ifn->nparams > 0 ? ifn->nparams - 1 : 0;
@@ -1592,8 +1592,8 @@ tail_call_entry: ;
             actor->handle_fn->refcount++;
         }
         actor->closure = src->closure ? env_incref(src->closure) : NULL;
-        Value *init_fn = map_get(actor->methods, "init");
-        if (!init_fn) init_fn = map_get(actor->methods, "__init__");
+        Value *init_fn = map_get_lit(actor->methods, "init");
+        if (!init_fn) init_fn = map_get_lit(actor->methods, "__init__");
         Value *actor_val = xs_calloc(1, sizeof(Value));
         actor_val->tag = XS_ACTOR;
         actor_val->refcount = 1;
@@ -1696,7 +1696,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             Value *r;
             if (has_self_param) {
                 Value *real_self = obj;
-                Value *super_self = map_get(obj->inst->fields, "__super_self__");
+                Value *super_self = map_get_lit(obj->inst->fields, "__super_self__");
                 if (super_self && VAL_TAG(super_self) == XS_INST)
                     real_self = super_self;
                 Value **new_args = xs_malloc((argc+1)*sizeof(Value*));
@@ -2010,13 +2010,14 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 total+=(int)strlen(rs); free(rs);
                 if (j<arr2->len-1) total+=slen;
             }
-            char *res=xs_malloc(total+1); res[0]='\0';
+            char *res=xs_malloc(total+1), *w=res;
             for (int j=0;j<arr2->len;j++) {
                 char *rs=value_str(arr2->items[j]);
-                strcat(res,rs); free(rs);
-                if (j<arr2->len-1) strcat(res,s);
+                size_t rl=strlen(rs); memcpy(w,rs,rl); w+=rl; free(rs);
+                if (j<arr2->len-1) { memcpy(w,s,(size_t)slen); w+=slen; }
             }
-            Value *v=xs_str(res); free(res); return v;
+            *w='\0';
+            return xs_str_take(res);
         }
         /* substr/slice: str.slice(start, end) or str[i..j] */
         if (strcmp(method, "slice") == 0 || strcmp(method, "substr") == 0 || strcmp(method, "substring") == 0) {
@@ -2640,13 +2641,14 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 total+=(int)strlen(strs[j]);
                 if (j<arr->len-1) total+=seplen;
             }
-            char *res=xs_malloc(total+1); res[0]='\0';
+            char *res=xs_malloc(total+1), *w=res;
             for (int j=0;j<arr->len;j++) {
-                strcat(res,strs[j]); free(strs[j]);
-                if (j<arr->len-1) strcat(res,sep);
+                size_t rl=strlen(strs[j]); memcpy(w,strs[j],rl); w+=rl; free(strs[j]);
+                if (j<arr->len-1) { memcpy(w,sep,(size_t)seplen); w+=seplen; }
             }
+            *w='\0';
             free(strs);
-            Value *v=xs_str(res); free(res); return v;
+            return xs_str_take(res);
         }
         if (strcmp(method, "slice") == 0) {
             int start2=0, end2=arr->len;
@@ -3241,17 +3243,17 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
            and reads one value. End-of-stream is signaled by a
            {_gen_eos: true} sentinel sent by the worker. */
         {
-            Value *gtype = map_get(m, "__type");
-            Value *ych   = map_get(m, "_yield_chan");
-            Value *rch   = map_get(m, "_resume_chan");
+            Value *gtype = map_get_lit(m, "__type");
+            Value *ych   = map_get_lit(m, "_yield_chan");
+            Value *rch   = map_get_lit(m, "_resume_chan");
             /* Eager WASM generator: _array + _index replace the worker
                thread. .next() walks the pre-collected array. */
-            Value *gen_arr = map_get(m, "_array");
+            Value *gen_arr = map_get_lit(m, "_array");
             if (gtype && VAL_TAG(gtype) == XS_STR &&
                 strcmp(gtype->s, "generator") == 0 && gen_arr &&
                 VAL_TAG(gen_arr) == XS_ARRAY &&
                 strcmp(method, "next") == 0) {
-                Value *idx_v = map_get(m, "_index");
+                Value *idx_v = map_get_lit(m, "_index");
                 int idx = (idx_v && VAL_IS_INT(idx_v)) ? (int)VAL_INT(idx_v) : 0;
                 Value *result = xs_map_new();
                 if (idx >= gen_arr->arr->len) {
@@ -3273,7 +3275,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 strcmp(gtype->s, "generator") == 0 &&
                 ych && rch) {
                 if (strcmp(method, "next") == 0) {
-                    Value *done = map_get(m, "_done");
+                    Value *done = map_get_lit(m, "_done");
                     Value *result = xs_map_new();
                     if (done && VAL_TAG(done) == XS_BOOL && VAL_INT(done)) {
                         Value *nv = value_incref(XS_NULL_VAL);
@@ -3298,7 +3300,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                     i->env = saved_env;
                     int eos = 0;
                     if (v && VAL_TAG(v) == XS_MAP) {
-                        Value *e = map_get(v->map, "_gen_eos");
+                        Value *e = map_get_lit(v->map, "_gen_eos");
                         if (e && VAL_TAG(e) == XS_BOOL && VAL_INT(e)) eos = 1;
                     }
                     if (eos) {
@@ -3324,7 +3326,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
            dispatch so we can route through xs_chan_* with the channel
            as receiver (the bound natives don't get self prepended). */
         {
-            Value *cid = map_get(m, "_chan_id");
+            Value *cid = map_get_lit(m, "_chan_id");
             if (cid && VAL_TAG(cid) == XS_INT) {
                 if (strcmp(method,"send")==0) {
                     if (argc < 1) return value_incref(XS_NULL_VAL);
@@ -3377,7 +3379,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         }
         /* Generator iterator protocol */
         {
-            Value *ct = map_get(m, "__type");
+            Value *ct = map_get_lit(m, "__type");
             if (ct && VAL_TAG(ct) == XS_STR && strcmp(ct->s, "generator") == 0) {
                 if (strcmp(method, "to_array") == 0 ||
                     strcmp(method, "collect") == 0 ||
@@ -3386,9 +3388,9 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                      * unconsumed tail. The lazy worker-thread path doesn't
                      * pre-populate _yields, so callers there should iterate
                      * via for-in. */
-                    Value *yields = map_get(m, "_yields");
+                    Value *yields = map_get_lit(m, "_yields");
                     if (yields && VAL_TAG(yields) == XS_ARRAY) {
-                        Value *idx_v  = map_get(m, "_index");
+                        Value *idx_v  = map_get_lit(m, "_index");
                         int idx = idx_v && VAL_TAG(idx_v) == XS_INT ? (int)VAL_INT(idx_v) : 0;
                         Value *arr = xs_array_new();
                         for (int yi = idx; yi < yields->arr->len; yi++)
@@ -3401,8 +3403,8 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                     }
                 }
                 if (strcmp(method, "next") == 0) {
-                    Value *yields = map_get(m, "_yields");
-                    Value *idx_v  = map_get(m, "_index");
+                    Value *yields = map_get_lit(m, "_yields");
+                    Value *idx_v  = map_get_lit(m, "_index");
                     int idx = idx_v && VAL_TAG(idx_v) == XS_INT ? (int)VAL_INT(idx_v) : 0;
                     Value *result = xs_map_new();
                     if (yields && VAL_TAG(yields) == XS_ARRAY && idx < yields->arr->len) {
@@ -3446,7 +3448,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         /* Stopwatch object: has _start field */
         if ((strcmp(method,"elapsed")==0||strcmp(method,"elapsed_ms")==0) &&
             map_has(m,"_start")) {
-            Value *sv = map_get(m, "_start");
+            Value *sv = map_get_lit(m, "_start");
             double start = sv ? (VAL_TAG(sv)==XS_FLOAT ? sv->f : (double)VAL_INT(sv)) : 0.0;
             struct timespec ts2; clock_gettime(CLOCK_REALTIME, &ts2);
             double now2 = (double)ts2.tv_sec + (double)ts2.tv_nsec/1e9;
@@ -3463,7 +3465,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         }
         /* Collections early dispatch (must be before generic len/is_empty/get) */
         {
-            Value *ct = map_get(m, "_type");
+            Value *ct = map_get_lit(m, "_type");
             if (ct && VAL_TAG(ct) == XS_STR) {
                 /* All collection types: route to full dispatch for any method */
                 if (strcmp(ct->s,"Stack")==0||strcmp(ct->s,"PriorityQueue")==0||
@@ -3474,14 +3476,14 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 /* Signal reactive primitive */
                 if (strcmp(ct->s,"Signal")==0) {
                     if (strcmp(method,"get")==0) {
-                        Value *v=map_get(m,"_val");
+                        Value *v=map_get_lit(m, "_val");
                         return v?value_incref(v):value_incref(XS_NULL_VAL);
                     }
                     if (strcmp(method,"set")==0) {
                         if (argc<1) return value_incref(XS_NULL_VAL);
                         map_set(m,"_val",value_incref(args[0]));
                         /* call subscribers */
-                        Value *subs=map_get(m,"_subs");
+                        Value *subs=map_get_lit(m, "_subs");
                         if (subs&&VAL_TAG(subs)==XS_ARRAY) {
                             for (int si=0;si<subs->arr->len;si++)
                                 { Value *r=call_value(i, subs->arr->items[si], args, 1, "signal_sub"); if(r) value_decref(r); }
@@ -3490,7 +3492,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                     }
                     if (strcmp(method,"subscribe")==0) {
                         if (argc<1) return value_incref(XS_NULL_VAL);
-                        Value *subs=map_get(m,"_subs");
+                        Value *subs=map_get_lit(m, "_subs");
                         if (subs&&VAL_TAG(subs)==XS_ARRAY)
                             array_push(subs->arr, value_incref(args[0]));
                         return value_incref(XS_NULL_VAL);
@@ -3499,7 +3501,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 /* Derived reactive primitive */
                 if (strcmp(ct->s,"Derived")==0) {
                     if (strcmp(method,"get")==0) {
-                        Value *fn=map_get(m,"_fn");
+                        Value *fn=map_get_lit(m, "_fn");
                         if (!fn) return value_incref(XS_NULL_VAL);
                         return call_value(i, fn, NULL, 0, "derived_get");
                     }
@@ -3605,7 +3607,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         }
         if (strcmp(method, "set") == 0 || strcmp(method, "insert") == 0) {
             if (argc<2||VAL_TAG(args[0])!=XS_STR) return value_incref(XS_NULL_VAL);
-            map_set(m, args[0]->s, value_incref(args[1]));
+            map_set(m, args[0]->s, args[1]);
             return value_incref(XS_NULL_VAL);
         }
         if (strcmp(method, "remove") == 0 || strcmp(method, "delete") == 0) {
@@ -3690,10 +3692,10 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         /* Collections: Stack / PriorityQueue / Counter dispatch */
         collections_full_dispatch:;
         {
-            Value *type_val = map_get(m, "_type");
+            Value *type_val = map_get_lit(m, "_type");
             if (type_val && VAL_TAG(type_val) == XS_STR) {
                 const char *ctype = type_val->s;
-                Value *data = map_get(m, "_data");
+                Value *data = map_get_lit(m, "_data");
                 /* Stack */
                 if (strcmp(ctype, "Stack") == 0 && data && VAL_TAG(data) == XS_ARRAY) {
                     XSArray *arr = data->arr;
@@ -3783,7 +3785,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 }
                 /* Set */
                 if (strcmp(ctype, "Set") == 0) {
-                    Value *sdata = map_get(m, "_data");
+                    Value *sdata = map_get_lit(m, "_data");
                     if (sdata && VAL_TAG(sdata) == XS_MAP) {
                         XSMap *sd = sdata->map;
                         if (strcmp(method, "add") == 0) {
@@ -3836,7 +3838,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                             }
                             free(ks);
                             if (argc >= 1 && VAL_TAG(args[0]) == XS_MAP) {
-                                Value *odata = map_get(args[0]->map, "_data");
+                                Value *odata = map_get_lit(args[0]->map, "_data");
                                 if (odata && VAL_TAG(odata) == XS_MAP) {
                                     int nk2 = 0; char **ks2 = map_keys(odata->map, &nk2);
                                     for (int j = 0; j < nk2; j++) {
@@ -3854,7 +3856,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                             Value *nt = xs_str("Set"); map_set(ns->map, "_type", nt); value_decref(nt);
                             Value *nd = xs_map_new(); map_set(ns->map, "_data", nd); value_decref(nd);
                             if (argc >= 1 && VAL_TAG(args[0]) == XS_MAP) {
-                                Value *odata = map_get(args[0]->map, "_data");
+                                Value *odata = map_get_lit(args[0]->map, "_data");
                                 if (odata && VAL_TAG(odata) == XS_MAP) {
                                     int nk = 0; char **ks = map_keys(sd, &nk);
                                     for (int j = 0; j < nk; j++) {
@@ -3875,7 +3877,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                             Value *nd = xs_map_new(); map_set(ns->map, "_data", nd); value_decref(nd);
                             int nk = 0; char **ks = map_keys(sd, &nk);
                             if (argc >= 1 && VAL_TAG(args[0]) == XS_MAP) {
-                                Value *odata = map_get(args[0]->map, "_data");
+                                Value *odata = map_get_lit(args[0]->map, "_data");
                                 if (odata && VAL_TAG(odata) == XS_MAP) {
                                     for (int j = 0; j < nk; j++) {
                                         if (!map_has(odata->map, ks[j])) {
@@ -3905,8 +3907,8 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 }
                 /* OrderedMap */
                 if (strcmp(ctype, "OrderedMap") == 0) {
-                    Value *om_keys = map_get(m, "_keys");
-                    Value *om_data = map_get(m, "_data");
+                    Value *om_keys = map_get_lit(m, "_keys");
+                    Value *om_data = map_get_lit(m, "_data");
                     if (om_keys && VAL_TAG(om_keys) == XS_ARRAY && om_data && VAL_TAG(om_data) == XS_MAP) {
                         XSArray *ka = om_keys->arr;
                         XSMap *dm = om_data->map;
@@ -4616,7 +4618,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
     if (VAL_TAG(obj) == XS_ENUM_VAL && obj->en->type_name) {
         Value *type_mod = env_get(i->env, obj->en->type_name);
         if (type_mod && (VAL_TAG(type_mod) == XS_MODULE || VAL_TAG(type_mod) == XS_MAP)) {
-            Value *impl_val = map_get(type_mod->map, "__impl__");
+            Value *impl_val = map_get_lit(type_mod->map, "__impl__");
             if (impl_val && (VAL_TAG(impl_val) == XS_MAP || VAL_TAG(impl_val) == XS_MODULE)) {
                 Value *fn = map_get(impl_val->map, method);
                 if (fn && (VAL_TAG(fn) == XS_FUNC || VAL_TAG(fn) == XS_NATIVE)) {
@@ -4702,19 +4704,20 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
 static Value *eval_binop(Interp *i, Node *n) {
     const char *op = n->binop.op;
 
-    if (strcmp(op,"&&")==0 || strcmp(op,"and")==0) {
+    /* checked by first character: these run before every operator */
+    if ((op[0]=='&' && op[1]=='&' && !op[2]) || (op[0]=='a' && strcmp(op,"and")==0)) {
         Value *l = EVAL(i, n->binop.left);
         if (!value_truthy(l)) return l;
         value_decref(l);
         return EVAL(i, n->binop.right);
     }
-    if (strcmp(op,"||")==0 || strcmp(op,"or")==0) {
+    if ((op[0]=='|' && op[1]=='|' && !op[2]) || (op[0]=='o' && strcmp(op,"or")==0)) {
         Value *l = EVAL(i, n->binop.left);
         if (value_truthy(l)) return l;
         value_decref(l);
         return EVAL(i, n->binop.right);
     }
-    if (strcmp(op,"??")==0) {
+    if (op[0]=='?' && op[1]=='?' && !op[2]) {
         Value *l = EVAL(i, n->binop.left);
         if (VAL_TAG(l) != XS_NULL) return l;
         value_decref(l);
@@ -4730,7 +4733,7 @@ static Value *eval_binop(Interp *i, Node *n) {
     }
     Value *result = NULL;
 
-    if (strcmp(op, "<=>") == 0) {
+    if (op[0]=='<' && op[1]=='=' && op[2]=='>' && !op[3]) {
         if (VAL_TAG(left) == XS_INT && VAL_TAG(right) == XS_INT) {
             int64_t cmp = (VAL_INT(left) > VAL_INT(right)) - (VAL_INT(left) < VAL_INT(right));
             result = xs_int(cmp);
@@ -4921,13 +4924,7 @@ static Value *eval_binop(Interp *i, Node *n) {
     }
 
     if ((VAL_TAG(left) == XS_STR || VAL_TAG(right) == XS_STR) && op[0]=='+' && op[1]=='\0') {
-        char *ls = value_str(left);
-        char *rs = value_str(right);
-        int la=(int)strlen(ls), lb=(int)strlen(rs);
-        char *buf=xs_malloc(la+lb+1);
-        memcpy(buf,ls,la); memcpy(buf+la,rs,lb+1);
-        free(ls); free(rs);
-        result=xs_str(buf); free(buf); goto done;
+        result = xs_str_cat(left, right); goto done;
     }
     if (VAL_TAG(left) == XS_STR) {
         if (op[0]=='+') {
@@ -4940,11 +4937,7 @@ static Value *eval_binop(Interp *i, Node *n) {
             result = xs_str(buf); free(buf); goto done;
         }
         if (op[0]=='+' && op[1]=='+') {
-            char *rs = value_str(right);
-            int la=(int)strlen(left->s), lb=(int)strlen(rs);
-            char *buf=xs_malloc(la+lb+1);
-            memcpy(buf,left->s,la); memcpy(buf+la,rs,lb+1);
-            free(rs); result=xs_str(buf); free(buf); goto done;
+            result = xs_str_cat(left, right); goto done;
         }
         if (op[0]=='=' && op[1]=='=') {
             result = (VAL_TAG(right)==XS_STR && strcmp(left->s,right->s)==0) ?
@@ -4962,10 +4955,11 @@ static Value *eval_binop(Interp *i, Node *n) {
         if (op[0]=='>') { result=value_cmp(left,right)>0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
         if (op[0]=='*' && VAL_TAG(right)==XS_INT) {
             int n2 = (int)VAL_INT(right); if (n2<0) n2=0;
-            int slen=(int)strlen(left->s);
-            char *buf=xs_malloc(slen*n2+1); buf[0]='\0';
-            for (int j=0;j<n2;j++) strcat(buf,left->s);
-            result=xs_str(buf); free(buf); goto done;
+            size_t slen=strlen(left->s);
+            char *buf=xs_malloc(slen*(size_t)n2+1);
+            for (int j=0;j<n2;j++) memcpy(buf+slen*(size_t)j, left->s, slen);
+            buf[slen*(size_t)n2]='\0';
+            result=xs_str_take(buf); goto done;
         }
     }
 
@@ -4973,10 +4967,11 @@ static Value *eval_binop(Interp *i, Node *n) {
     if (op[0]=='*' && op[1]=='\0' &&
         VAL_TAG(left)==XS_INT && VAL_TAG(right)==XS_STR) {
         int n2 = (int)VAL_INT(left); if (n2<0) n2=0;
-        int slen=(int)strlen(right->s);
-        char *buf=xs_malloc(slen*n2+1); buf[0]='\0';
-        for (int j=0;j<n2;j++) strcat(buf,right->s);
-        result=xs_str(buf); free(buf); goto done;
+        size_t slen=strlen(right->s);
+        char *buf=xs_malloc(slen*(size_t)n2+1);
+        for (int j=0;j<n2;j++) memcpy(buf+slen*(size_t)j, right->s, slen);
+        buf[slen*(size_t)n2]='\0';
+        result=xs_str_take(buf); goto done;
     }
 
     /* arr * int / int * arr: array repetition, mirrors string. */
@@ -5011,7 +5006,7 @@ static Value *eval_binop(Interp *i, Node *n) {
            their identity instead of silently becoming bare maps. */
         if (VAL_TAG(left)==XS_MAP && VAL_TAG(right)==XS_MAP &&
             left->map && right->map &&
-            !map_get(left->map, "_type") && !map_get(right->map, "_type")) {
+            !map_get_lit(left->map, "_type") && !map_get_lit(right->map, "_type")) {
             Value *res = xs_map_new();
             int nk = 0;
             char **keys = map_keys(left->map, &nk);
@@ -5149,9 +5144,9 @@ static Value *eval_binop(Interp *i, Node *n) {
             if (!op_fn) op_fn = map_get(left->inst->class_->methods, op);
         }
         if (!op_fn && op[0]=='!' && op[1]=='=') {
-            op_fn = map_get(left->inst->methods, "__eq__");
+            op_fn = map_get_lit(left->inst->methods, "__eq__");
             if (!op_fn && left->inst->class_)
-                op_fn = map_get(left->inst->class_->methods, "__eq__");
+                op_fn = map_get_lit(left->inst->class_->methods, "__eq__");
             if (op_fn && (VAL_TAG(op_fn) == XS_FUNC || VAL_TAG(op_fn) == XS_NATIVE)) {
                 int has_self = 0;
                 if (VAL_TAG(op_fn) == XS_FUNC && op_fn->fn->nparams > 0) {
@@ -5170,9 +5165,9 @@ static Value *eval_binop(Interp *i, Node *n) {
             op_fn = NULL;
         }
         if (!op_fn && op[0]=='>' && op[1]=='\0') {
-            op_fn = map_get(left->inst->methods, "__lt__");
+            op_fn = map_get_lit(left->inst->methods, "__lt__");
             if (!op_fn && left->inst->class_)
-                op_fn = map_get(left->inst->class_->methods, "__lt__");
+                op_fn = map_get_lit(left->inst->class_->methods, "__lt__");
             if (op_fn && VAL_TAG(right) == XS_INST) {
                 Value *call_args[2] = { right, left };
                 result = call_value(i, op_fn, call_args, 2, "__lt__");
@@ -6081,7 +6076,7 @@ do_call: ;
         } else if (VAL_TAG(obj) == XS_MAP || VAL_TAG(obj) == XS_MODULE) {
             int is_chan = 0;
             {
-                Value *cid = map_get(obj->map, "_chan_id");
+                Value *cid = map_get_lit(obj->map, "_chan_id");
                 if (cid && VAL_TAG(cid) == XS_INT) is_chan = 1;
             }
             const char *key_str = NULL;
@@ -6125,9 +6120,9 @@ do_call: ;
             } else result = value_incref(XS_NULL_VAL);
         } else if (VAL_TAG(obj) == XS_INST && obj->inst) {
             /* __index__ dunder method on instances */
-            Value *fn = map_get(obj->inst->methods, "__index__");
+            Value *fn = map_get_lit(obj->inst->methods, "__index__");
             if (!fn && obj->inst->class_ && obj->inst->class_->methods)
-                fn = map_get(obj->inst->class_->methods, "__index__");
+                fn = map_get_lit(obj->inst->class_->methods, "__index__");
             if (fn && (VAL_TAG(fn) == XS_FUNC || VAL_TAG(fn) == XS_NATIVE)) {
                 int has_self = 0;
                 if (VAL_TAG(fn) == XS_FUNC && fn->fn->nparams > 0) {
@@ -6198,7 +6193,7 @@ do_call: ;
                maps so a typo doesn't expose the buffer or condvar id. */
             int is_chan = 0;
             {
-                Value *cid = map_get(obj->map, "_chan_id");
+                Value *cid = map_get_lit(obj->map, "_chan_id");
                 if (cid && VAL_TAG(cid) == XS_INT) is_chan = 1;
             }
             if (is_chan && (strcmp(name, "_buf") == 0 ||
@@ -6344,7 +6339,7 @@ do_call: ;
         while (1) {
             /* Loop-head budget tick. Statement-level ticks miss pure
                expression loops like `while true { ... }`. */
-            if (xs_limits_tick()) {
+            if (XS_LIMITS_TICK()) {
                 xs_runtime_error(span_zero(), "ResourceLimit", NULL,
                                  "%s exceeded", xs_limits_exceeded_name());
                 if (i->cf.signal) break;
@@ -6425,8 +6420,8 @@ do_call: ;
                 pop_env(i);
                 FOR_BREAK_CHECK
             }
-        } else if (VAL_TAG(iter) == XS_MAP && map_get(iter->map, "_chan_id") &&
-                   VAL_TAG(map_get(iter->map, "_chan_id")) == XS_INT) {
+        } else if (VAL_TAG(iter) == XS_MAP && map_get_lit(iter->map, "_chan_id") &&
+                   VAL_TAG(map_get_lit(iter->map, "_chan_id")) == XS_INT) {
             /* Channel iteration: blocking recv until the channel is
                closed and drained. Matches what people coming from Go's
                `for v := range ch` expect; the previous non-blocking
@@ -6457,9 +6452,9 @@ do_call: ;
                 pop_env(i);
                 FOR_BREAK_CHECK
             }
-        } else if (VAL_TAG(iter) == XS_MAP && map_get(iter->map, "__type") &&
-                   map_get(iter->map, "__type")->tag == XS_STR &&
-                   strcmp(map_get(iter->map, "__type")->s, "generator") == 0) {
+        } else if (VAL_TAG(iter) == XS_MAP && map_get_lit(iter->map, "__type") &&
+                   map_get_lit(iter->map, "__type")->tag == XS_STR &&
+                   strcmp(map_get_lit(iter->map, "__type")->s, "generator") == 0) {
             /* Generator iterator: drive the worker via .next() until
                EOS. Break inside the body unwinds the loop without
                draining the generator (the worker eventually finishes
@@ -6467,9 +6462,9 @@ do_call: ;
             while (1) {
                 Value *res = eval_method(i, iter, "next", NULL, 0);
                 if (!res || VAL_TAG(res) != XS_MAP) { if (res) value_decref(res); break; }
-                Value *done = map_get(res->map, "done");
+                Value *done = map_get_lit(res->map, "done");
                 if (done && VAL_TAG(done) == XS_BOOL && VAL_INT(done)) { value_decref(res); break; }
-                Value *val = map_get(res->map, "value");
+                Value *val = map_get_lit(res->map, "value");
                 push_env(i);
                 bind_pattern(i, n->for_loop.pattern, val ? val : XS_NULL_VAL, i->env, 1);
                 interp_exec(i, n->for_loop.body);
@@ -6833,7 +6828,7 @@ do_call: ;
                             if (hooks[h].target && strcmp(hooks[h].hook_kind, "destructor") == 0) {
                                 Value *target_val = env_get(i->env, hooks[h].target);
                                 if (target_val && VAL_TAG(target_val) == XS_MAP) {
-                                    Value *destroy_fn = map_get(target_val->map, "destroy");
+                                    Value *destroy_fn = map_get_lit(target_val->map, "destroy");
                                     if (destroy_fn && (VAL_TAG(destroy_fn) == XS_CLOSURE || VAL_TAG(destroy_fn) == XS_NATIVE)) {
                                         Value *r = call_value(i, destroy_fn, NULL, 0, "destructor_hook");
                                         if (r) value_decref(r);
@@ -7250,7 +7245,7 @@ do_call: ;
         Value *v = EVAL(i, n->await_.expr);
         if (i->cf.signal) { value_decref(v); return value_incref(XS_NULL_VAL); }
         if (VAL_TAG(v) == XS_MAP) {
-            Value *tid_val = map_get(v->map, "_task_id");
+            Value *tid_val = map_get_lit(v->map, "_task_id");
             if (tid_val && VAL_TAG(tid_val) == XS_INT) {
                 int tid = (int)VAL_INT(tid_val);
                 Value *r = xs_await_task(tid);
@@ -7259,9 +7254,9 @@ do_call: ;
                 value_decref(v);
                 return r;
             }
-            Value *status = map_get(v->map, "_status");
+            Value *status = map_get_lit(v->map, "_status");
             if (status && VAL_TAG(status) == XS_STR && strcmp(status->s, "done") == 0) {
-                Value *res = map_get(v->map, "_result");
+                Value *res = map_get_lit(v->map, "_result");
                 Value *ret = res ? value_incref(res) : value_incref(XS_NULL_VAL);
                 value_decref(v);
                 return ret;
@@ -7333,7 +7328,7 @@ do_call: ;
         for (int j = 0; j < tasks->len; j++) {
             Value *fut = tasks->items[j];
             if (!fut || VAL_TAG(fut) != XS_MAP) continue;
-            Value *tid_v = map_get(fut->map, "_task_id");
+            Value *tid_v = map_get_lit(fut->map, "_task_id");
             if (!tid_v || VAL_TAG(tid_v) != XS_INT) continue;
             int errored = 0;
             Value *err  = NULL;
@@ -7342,7 +7337,7 @@ do_call: ;
             if (errored && err) {
                 int is_cancel = 0;
                 if (VAL_TAG(err) == XS_MAP) {
-                    Value *kind = map_get(err->map, "kind");
+                    Value *kind = map_get_lit(err->map, "kind");
                     if (kind && VAL_TAG(kind) == XS_STR &&
                         strcmp(kind->s, "Cancelled") == 0) is_cancel = 1;
                 }
@@ -7538,11 +7533,11 @@ do_call: ;
             Value *close_args[1] = { resource };
             Value *close_fn = NULL;
             if (VAL_TAG(resource) == XS_STRUCT_VAL && resource->map)
-                close_fn = map_get(resource->map, "close");
+                close_fn = map_get_lit(resource->map, "close");
             else if (VAL_TAG(resource) == XS_INST && resource->inst->fields)
-                close_fn = map_get(resource->inst->fields, "close");
+                close_fn = map_get_lit(resource->inst->fields, "close");
             else if (VAL_TAG(resource) == XS_MAP)
-                close_fn = map_get(resource->map, "close");
+                close_fn = map_get_lit(resource->map, "close");
             if (close_fn && (VAL_TAG(close_fn) == XS_FUNC || VAL_TAG(close_fn) == XS_NATIVE)) {
                 Value *cr = call_value(i, close_fn, close_args, 1, "close");
                 value_decref(cr);
@@ -8248,8 +8243,8 @@ static Value *native_hook_remove(Interp *interp, Value **args, int argc) {
     Value *self = (argc > 0 && args[0] && VAL_TAG(args[0]) == XS_MAP) ? args[0] : NULL;
     if (!self) return value_incref(XS_NULL_VAL);
 
-    Value *idx_v = map_get(self->map, "_hook_idx");
-    Value *type_v = map_get(self->map, "_hook_type");
+    Value *idx_v = map_get_lit(self->map, "_hook_idx");
+    Value *type_v = map_get_lit(self->map, "_hook_type");
     if (!idx_v || VAL_TAG(idx_v) != XS_INT || !type_v || VAL_TAG(type_v) != XS_STR)
         return value_incref(XS_NULL_VAL);
 
@@ -8834,10 +8829,10 @@ static void exec_plugin_load(Interp *i, Node *stmt, const char *resolved) {
         const char *pver = NULL;
         Value *pval = env_get(tmp->globals, "plugin");
         if (pval && VAL_TAG(pval) == XS_MAP) {
-            Value *meta = map_get(pval->map, "meta");
+            Value *meta = map_get_lit(pval->map, "meta");
             if (meta && VAL_TAG(meta) == XS_MAP) {
-                Value *name_v = map_get(meta->map, "name");
-                Value *ver_v = map_get(meta->map, "version");
+                Value *name_v = map_get_lit(meta->map, "name");
+                Value *ver_v = map_get_lit(meta->map, "version");
                 if (name_v && VAL_TAG(name_v) == XS_STR) pname = name_v->s;
                 if (ver_v && VAL_TAG(ver_v) == XS_STR) pver = ver_v->s;
             }
@@ -9399,7 +9394,7 @@ void interp_exec(Interp *i, Node *stmt) {
     /* Per-statement resource-limit tick. The interpreter does more work
        per tick than the VM, so one tick per statement keeps budgets
        roughly comparable when the same program runs on both backends. */
-    if (xs_limits_tick()) {
+    if (XS_LIMITS_TICK()) {
         xs_runtime_error(span_zero(), "ResourceLimit", NULL,
                          "%s exceeded", xs_limits_exceeded_name());
         if (i->cf.signal) return;
@@ -9620,8 +9615,8 @@ void interp_exec(Interp *i, Node *stmt) {
                carrying the same name; running the stmt path here would
                clobber that wrapper with the raw fn again. */
             if (existing && VAL_TAG(existing) == XS_MAP && existing->map) {
-                Value *wk = map_get(existing->map, "_wrap_kind");
-                Value *wn = map_get(existing->map, "_wrap_name");
+                Value *wk = map_get_lit(existing->map, "_wrap_kind");
+                Value *wn = map_get_lit(existing->map, "_wrap_name");
                 if (wk && VAL_TAG(wk) == XS_STR &&
                     wn && VAL_TAG(wn) == XS_STR &&
                     stmt->fn_decl.name &&
@@ -9896,7 +9891,7 @@ void interp_exec(Interp *i, Node *stmt) {
             cls->traits[idx] = xs_strdup(stmt->impl_decl.trait_name);
             Value *trait_val = env_get(i->env, stmt->impl_decl.trait_name);
             if (trait_val && VAL_TAG(trait_val) == XS_MAP) {
-                Value *defaults = map_get(trait_val->map, "__defaults__");
+                Value *defaults = map_get_lit(trait_val->map, "__defaults__");
                 if (defaults && VAL_TAG(defaults) == XS_MAP) {
                     int nk = 0; char **ks = map_keys(defaults->map, &nk);
                     for (int j = 0; j < nk; j++) {
@@ -9920,7 +9915,7 @@ void interp_exec(Interp *i, Node *stmt) {
         }
         XSMap *enum_impl = NULL;
         if (cls_val && (VAL_TAG(cls_val) == XS_MODULE || VAL_TAG(cls_val) == XS_MAP)) {
-            Value *impl_val = map_get(cls_val->map, "__impl__");
+            Value *impl_val = map_get_lit(cls_val->map, "__impl__");
             if (!impl_val) {
                 Value *new_impl = xs_map_new();
                 map_set(cls_val->map, "__impl__", new_impl);

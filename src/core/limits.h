@@ -45,6 +45,13 @@ int     xs_limits_exceeded(void);
    runtime error (see xs_limits_throw). */
 int     xs_limits_tick(void);
 
+/* Non-zero while any cap is configured. The interpreter and the VM tick
+   only then, so a program without limits pays one predictable branch
+   per instruction instead of a call (instructions are only counted while
+   a cap is set). */
+extern __thread int g_xs_limits_on;
+#define XS_LIMITS_TICK() (__builtin_expect(g_xs_limits_on, 0) && xs_limits_tick())
+
 /* Slow-path check. Verifies all configured limits. Use this at
    coarse boundaries (statement head in the interpreter, every few
    hundred VM opcodes). Returns non-zero if exceeded. */

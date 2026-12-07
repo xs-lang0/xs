@@ -83,7 +83,11 @@ struct XSMap {
        walks `order[0..len)` instead of the bucket array so users see
        the keys in the order they were added rather than hash order. */
     int     *order;
-    int      order_cap;
+    /* hash of the key in each occupied bucket, so a probe compares
+       hashes before strings and growing doesn't rehash */
+    uint32_t *hashes;
+    /* keys, vals, hashes and order are one allocation, owned by keys:
+       free it with map_free / map_free_storage, never piece by piece */
 };
 
 struct XSFunc {

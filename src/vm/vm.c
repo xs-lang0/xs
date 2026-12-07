@@ -25,6 +25,27 @@
 } while(0)
 #define POP()    (*--vm->sp)
 #define PEEK(n)  (vm->sp[-(n)-1])
+
+/* Both operands small ints: the common case for arithmetic and compares.
+   Tagged ints carry no refcount, so the fast paths just overwrite the
+   stack slots; anything that overflows the tag range, or isn't two small
+   ints, falls through to the full handler. */
+#define SMI_PAIR()  (xs_is_smi(vm->sp[-1]) && xs_is_smi(vm->sp[-2]))
+#define SMI_ARITH(builtin) do {                                         \
+        if (SMI_PAIR()) {                                                \
+            int64_t _x = xs_smi_to_int(vm->sp[-2]), _y = xs_smi_to_int(vm->sp[-1]), _z; \
+            if (!builtin(_x, _y, &_z) && xs_fits_smi(_z)) {             \
+                vm->sp--; vm->sp[-1] = xs_int_to_smi(_z); goto next_op; \
+            }                                                            \
+        }                                                                \
+    } while (0)
+#define SMI_CMP(cmp) do {                                               \
+        if (SMI_PAIR()) {                                                \
+            int64_t _x = xs_smi_to_int(vm->sp[-2]), _y = xs_smi_to_int(vm->sp[-1]); \
+            vm->sp--; vm->sp[-1] = value_incref((_x cmp _y) ? XS_TRUE_VAL : XS_FALSE_VAL); \
+            goto next_op;                                                \
+        }                                                                \
+    } while (0)
 #define FRAME    (&vm->frames[vm->frame_count - 1])
 #define CL       (FRAME->closure_val->cl)
 #define PROTO    (CL->proto)
@@ -57,6 +78,14 @@ static inline XSMap *frame_globals(VM *vm, CallFrame *frame) {
 
 static int vm_dispatch(VM *vm, int stop_frame);
 static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc);
+
+/* --jit: a call the VM makes to a fn that has compiled code runs that
+   code (tier2_run_until drives it, and any frame it hands back, until
+   the call returns). Set by main.c; off for the plain VM. */
+int g_vm_enter_jit = 0;
+#ifdef XSC_ENABLE_JIT
+int tier2_run_until(VM *vm, int target_fc);
+#endif
 
 /* Build the source span for the instruction the current frame just
    executed. Used to land runtime errors on the offending source line
@@ -294,7 +323,7 @@ static Value *vm_type(Interp *interp, Value **args, int argc) {
        in the VM. Surface the type name so type(Foo()) is "Foo" rather
        than "map", matching --interp's XS_INST handling. */
     if (tag == XS_MAP && args[0]->map) {
-        Value *tn = map_get(args[0]->map, "__type");
+        Value *tn = map_get_lit(args[0]->map, "__type");
         if (tn && VAL_TAG(tn) == XS_STR && tn->s && tn->s[0])
             return xs_str(tn->s);
     }
@@ -882,12 +911,12 @@ static Value *vm_plugin_add_method(Interp *interp, Value **args, int argc) {
     /* called as method: runtime.add_method(type, name, fn) → args = [self, type, name, fn] */
     int off = (argc >= 4 && VAL_TAG(args[0]) == XS_MAP) ? 1 : 0;
     if (argc >= 3 + off && VAL_TAG(args[off]) == XS_STR && VAL_TAG(args[off+1]) == XS_STR && g_plugin_vm) {
-        Value *pmethods = map_get(g_plugin_vm->globals, "__plugin_methods");
+        Value *pmethods = map_get_lit(g_plugin_vm->globals, "__plugin_methods");
         if (!pmethods) {
             pmethods = xs_map_new();
             map_set(g_plugin_vm->globals, "__plugin_methods", pmethods);
             value_decref(pmethods);
-            pmethods = map_get(g_plugin_vm->globals, "__plugin_methods");
+            pmethods = map_get_lit(g_plugin_vm->globals, "__plugin_methods");
         }
         Value *type_methods = map_get(pmethods->map, args[off]->s);
         if (!type_methods) {
@@ -1199,7 +1228,7 @@ static Value *vm_load_plugin(Interp *interp, Value **args, int argc) {
     /* try relative to source file directory */
     char resolved[1024];
     if (!f) {
-        Value *src_file = map_get(g_plugin_vm->globals, "__source_file");
+        Value *src_file = map_get_lit(g_plugin_vm->globals, "__source_file");
         if (src_file && VAL_TAG(src_file) == XS_STR) {
             const char *dir_end = strrchr(src_file->s, '/');
             if (!dir_end) dir_end = strrchr(src_file->s, '\\');
@@ -1243,8 +1272,8 @@ static Value *vm_load_plugin(Interp *interp, Value **args, int argc) {
        overwritten with VM-aware versions afterwards */
     Value *plugin = xs_map_new();
     build_plugin_map(plugin);
-    Value *runtime = map_get(plugin->map, "runtime");
-    Value *global_obj = runtime ? map_get(runtime->map, "global") : NULL;
+    Value *runtime = map_get_lit(plugin->map, "runtime");
+    Value *global_obj = runtime ? map_get_lit(runtime->map, "global") : NULL;
     if (global_obj) {
         { Value *v = xs_native(vm_plugin_global_set); map_set(global_obj->map, "set", v); value_decref(v); }
         { Value *v = xs_str("plugin_global"); map_set(global_obj->map, "__type", v); value_decref(v); }
@@ -1939,7 +1968,7 @@ static Value *vm_try_dunder(VM *vm, Value *obj, const char *dunder, Value *other
     if (VAL_TAG(obj) != XS_MAP) return NULL;
     Value *fn = map_get(obj->map, dunder);
     if (!fn) {
-        Value *methods = map_get(obj->map, "__methods");
+        Value *methods = map_get_lit(obj->map, "__methods");
         if (methods && VAL_TAG(methods) == XS_MAP)
             fn = map_get(methods->map, dunder);
     }
@@ -1953,11 +1982,11 @@ static Value *vm_try_dunder(VM *vm, Value *obj, const char *dunder, Value *other
    operator impl is registered on the class global's __methods. */
 static Value *vm_try_map_op(VM *vm, Value *a, const char *op, Value *b) {
     if (VAL_TAG(a) != XS_MAP || !a->map) return NULL;
-    Value *type = map_get(a->map, "__type");
+    Value *type = map_get_lit(a->map, "__type");
     if (!type || VAL_TAG(type) != XS_STR || !type->s) return NULL;
     Value *cls = map_get(vm->globals, type->s);
     if (!cls || (VAL_TAG(cls) != XS_MAP && VAL_TAG(cls) != XS_MODULE) || !cls->map) return NULL;
-    Value *methods = map_get(cls->map, "__methods");
+    Value *methods = map_get_lit(cls->map, "__methods");
     if (!methods || VAL_TAG(methods) != XS_MAP) return NULL;
     Value *fn = map_get(methods->map, op);
     if (!fn || (VAL_TAG(fn) != XS_CLOSURE && VAL_TAG(fn) != XS_FUNC && VAL_TAG(fn) != XS_NATIVE))
@@ -2094,7 +2123,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
     for (;;) {
         /* Per-opcode resource-limit tick. Bails out through the same
            pending-throw path so try/catch can catch it. */
-        if (xs_limits_tick()) {
+        if (XS_LIMITS_TICK()) {
             xs_runtime_error(vm_current_span(vm), "ResourceLimit", NULL,
                              "%s exceeded", xs_limits_exceeded_name());
         }
@@ -2316,6 +2345,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
 
         case OP_ADD: {
+            SMI_ARITH(__builtin_add_overflow);
             Value *b = POP(), *a = POP(); Value *r;
             if ((VAL_TAG(a) == XS_DURATION || VAL_TAG(b) == XS_DURATION)
                 && (r = vm_try_duration_op(a, "+", b)) != NULL) {
@@ -2326,12 +2356,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                        (VAL_TAG(b) == XS_INT || VAL_TAG(b) == XS_BIGINT)) {
                 r = xs_numeric_add(a, b);
             } else if (VAL_TAG(a) == XS_STR || VAL_TAG(b) == XS_STR) {
-                char *as = value_str(a), *bs = value_str(b);
-                size_t n = strlen(as) + strlen(bs) + 1;
-                char *buf = xs_malloc(n);
-                strcpy(buf, as); strcat(buf, bs);
-                free(as); free(bs);
-                r = xs_str(buf); free(buf);
+                r = xs_str_cat(a, b);
             } else if (VAL_TAG(a) == XS_ARRAY && VAL_TAG(b) == XS_ARRAY) {
                 r = xs_array_new();
                 for (int ai = 0; ai < a->arr->len; ai++) array_push(r->arr, a->arr->items[ai]);
@@ -2358,6 +2383,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             value_decref(a); value_decref(b); PUSH(r); break;
         }
         case OP_SUB: {
+            SMI_ARITH(__builtin_sub_overflow);
             Value *b=POP(), *a=POP(); Value *r;
             if ((VAL_TAG(a) == XS_DURATION || VAL_TAG(b) == XS_DURATION)
                 && (r = vm_try_duration_op(a, "-", b)) != NULL) {
@@ -2385,6 +2411,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             value_decref(a); value_decref(b); PUSH(r); break;
         }
         case OP_MUL: {
+            SMI_ARITH(__builtin_mul_overflow);
             Value *b=POP(), *a=POP(); Value *r;
             if ((VAL_TAG(a) == XS_DURATION || VAL_TAG(b) == XS_DURATION)
                 && (r = vm_try_duration_op(a, "*", b)) != NULL) {
@@ -2470,6 +2497,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             value_decref(a); value_decref(b); PUSH(r); break;
         }
         case OP_MOD: {
+            if (SMI_PAIR()) {
+                int64_t x = xs_smi_to_int(vm->sp[-2]), y = xs_smi_to_int(vm->sp[-1]);
+                if (y != 0) {
+                    vm->sp--;
+                    vm->sp[-1] = xs_int_to_smi(y == -1 ? 0 : x % y);
+                    break;
+                }
+            }
             Value *b=POP(), *a=POP();
             Value *r;
             if ((VAL_TAG(a) == XS_DURATION || VAL_TAG(b) == XS_DURATION)
@@ -2550,7 +2585,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                typed wrappers don't silently lose their identity. */
             if (VAL_TAG(a) == XS_MAP && VAL_TAG(b) == XS_MAP &&
                 a->map && b->map &&
-                !map_get(a->map, "_type") && !map_get(b->map, "_type")) {
+                !map_get_lit(a->map, "_type") && !map_get_lit(b->map, "_type")) {
                 Value *r = xs_map_new();
                 int nk = 0;
                 char **keys = map_keys(a->map, &nk);
@@ -2570,11 +2605,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 value_decref(a); value_decref(b);
                 PUSH(r); break;
             }
-            char *as=value_str(a), *bs=value_str(b);
-            size_t n=strlen(as)+strlen(bs)+1;
-            char *buf=xs_malloc(n); strcpy(buf,as); strcat(buf,bs);
-            free(as); free(bs); value_decref(a); value_decref(b);
-            Value *r=xs_str(buf); free(buf); PUSH(r); break;
+            Value *r = xs_str_cat(a, b);
+            value_decref(a); value_decref(b);
+            PUSH(r); break;
         }
 
         // --- comparisons
@@ -2583,16 +2616,17 @@ static int vm_dispatch(VM *vm, int stop_frame) {
          * declared in the user's `impl` block. Without the second lookup,
          * arithmetic ops dispatched correctly but comparisons silently
          * fell back to value_equal / value_cmp on the struct fields. */
-        case OP_EQ:  { Value *b=POP(),*a=POP(); Value *r;
+        case OP_EQ:  { SMI_CMP(==); Value *b=POP(),*a=POP(); Value *r;
                        if (VAL_TAG(a)==XS_MAP && (r=vm_try_dunder(vm,a,"__eq__",b))!=NULL) { value_decref(a);value_decref(b);PUSH(r); }
                        else if (VAL_TAG(a)==XS_MAP && (r=vm_try_map_op(vm,a,"==",b))!=NULL) { value_decref(a);value_decref(b);PUSH(r); }
                        else { PUSH(xs_bool(value_equal(a,b))); value_decref(a);value_decref(b); } break; }
-        case OP_NEQ: { Value *b=POP(),*a=POP(); Value *r;
+        case OP_NEQ: { SMI_CMP(!=); Value *b=POP(),*a=POP(); Value *r;
                        if (VAL_TAG(a)==XS_MAP && (r=vm_try_dunder(vm,a,"__ne__",b))!=NULL) { value_decref(a);value_decref(b);PUSH(r); }
                        else if (VAL_TAG(a)==XS_MAP && (r=vm_try_map_op(vm,a,"!=",b))!=NULL) { value_decref(a);value_decref(b);PUSH(r); }
                        else { PUSH(xs_bool(!value_equal(a,b))); value_decref(a);value_decref(b); } break; }
-#define VM_CMP_OP(opname, sym, predicate)                                       \
-        { Value *b=POP(),*a=POP(); Value *r;                                    \
+#define VM_CMP_OP(opname, sym, predicate, cmp)                                  \
+        { SMI_CMP(cmp);                                                         \
+          Value *b=POP(),*a=POP(); Value *r;                                    \
           if (VAL_TAG(a)==XS_MAP && (r=vm_try_dunder(vm,a,opname,b))!=NULL) {   \
               value_decref(a);value_decref(b);PUSH(r);                          \
           } else if (VAL_TAG(a)==XS_MAP && (r=vm_try_map_op(vm,a,sym,b))!=NULL){ \
@@ -2605,10 +2639,10 @@ static int vm_dispatch(VM *vm, int stop_frame) {
               PUSH(value_incref(XS_NULL_VAL));                                  \
           } else { PUSH(xs_bool(predicate)); value_decref(a);value_decref(b); } \
           break; }
-        case OP_LT:  VM_CMP_OP("__lt__", "<",  value_cmp(a,b)<0)
-        case OP_GT:  VM_CMP_OP("__gt__", ">",  value_cmp(a,b)>0)
-        case OP_LTE: VM_CMP_OP("__le__", "<=", value_cmp(a,b)<=0)
-        case OP_GTE: VM_CMP_OP("__ge__", ">=", value_cmp(a,b)>=0)
+        case OP_LT:  VM_CMP_OP("__lt__", "<",  value_cmp(a,b)<0, <)
+        case OP_GT:  VM_CMP_OP("__gt__", ">",  value_cmp(a,b)>0, >)
+        case OP_LTE: VM_CMP_OP("__le__", "<=", value_cmp(a,b)<=0, <=)
+        case OP_GTE: VM_CMP_OP("__ge__", ">=", value_cmp(a,b)>=0, >=)
 #undef VM_CMP_OP
 
         /* collections */
@@ -2680,7 +2714,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     else snprintf(kbuf, sizeof kbuf, "%g", idx->f);
                     key = kbuf;
                 }
-                Value *cid = map_get(col->map, "_chan_id");
+                Value *cid = map_get_lit(col->map, "_chan_id");
                 int is_chan = (cid && VAL_TAG(cid) == XS_INT);
                 if (is_chan && (strcmp(key, "_buf") == 0 ||
                                 strcmp(key, "_cap") == 0 ||
@@ -2848,7 +2882,36 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                  * resolve correctly. */
             }
             if (VAL_TAG(obj) == XS_MAP || VAL_TAG(obj) == XS_MODULE) {
-                Value *cid = map_get(obj->map, "_chan_id");
+                /* Same idea for plain maps (structs, objects): remember
+                   the bucket. A bucket whose key is still `name` is the
+                   entry, whatever map this is, since keys are unique. */
+                XSMap *om = obj->map;
+                if (name[0] != '_' && ip_idx >= 0 && ip_idx < chk->len) {
+                    if (chk->ic_version) {
+                        uint64_t packed = chk->ic_version[ip_idx];
+                        int cb = (int)(packed & 0xFFFFFFFFu);
+                        if ((int)(packed >> 32) == om->cap && cb >= 0 && cb < om->cap) {
+                            const char *bk = om->keys[cb];
+                            if (bk && (bk == name || strcmp(bk, name) == 0) && om->vals[cb]) {
+                                r = value_incref(om->vals[cb]);
+                                value_decref(obj); PUSH(r); break;
+                            }
+                        }
+                    }
+                    int bucket = -1;
+                    Value *v = map_get_at(om, name, &bucket);
+                    if (v && bucket >= 0) {
+                        if (!chk->ic_version)
+                            chk->ic_version = xs_calloc((size_t)chk->len, sizeof(uint64_t));
+                        if (chk->ic_class) chk->ic_class[ip_idx] = NULL;
+                        chk->ic_version[ip_idx] =
+                            ((uint64_t)(uint32_t)om->cap << 32) | (uint64_t)(uint32_t)bucket;
+                        r = value_incref(v);
+                        value_decref(obj); PUSH(r); break;
+                    }
+                }
+                /* the channel's private keys all start with '_' */
+                Value *cid = name[0] == '_' ? map_get_lit(obj->map, "_chan_id") : NULL;
                 int is_chan = (cid && VAL_TAG(cid) == XS_INT);
                 if (is_chan && (strcmp(name, "_buf") == 0 ||
                                 strcmp(name, "_cap") == 0 ||
@@ -2862,13 +2925,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (v) {
                     r = value_incref(v);
                 } else {
-                    Value *methods = map_get(obj->map, "__methods");
+                    Value *methods = map_get_lit(obj->map, "__methods");
                     if (methods && VAL_TAG(methods) == XS_MAP) {
                         Value *mv = map_get(methods->map, name);
                         if (mv) r = value_incref(mv);
                     }
                     if (!r) {
-                        Value *impl = map_get(obj->map, "__impl__");
+                        Value *impl = map_get_lit(obj->map, "__impl__");
                         if (impl && VAL_TAG(impl) == XS_MAP) {
                             Value *mv = map_get(impl->map, name);
                             if (mv) r = value_incref(mv);
@@ -2946,12 +3009,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             frame->ip += INSTR_sBx(instr); break;
         case OP_JUMP_IF_FALSE: {
             Value *cond = POP();
-            if (!value_truthy(cond)) frame->ip += INSTR_sBx(instr);
+            int t = cond == XS_TRUE_VAL ? 1 : cond == XS_FALSE_VAL ? 0 : value_truthy(cond);
+            if (!t) frame->ip += INSTR_sBx(instr);
             value_decref(cond); break;
         }
         case OP_JUMP_IF_TRUE: {
             Value *cond = POP();
-            if (value_truthy(cond)) frame->ip += INSTR_sBx(instr);
+            int t = cond == XS_TRUE_VAL ? 1 : cond == XS_FALSE_VAL ? 0 : value_truthy(cond);
+            if (t) frame->ip += INSTR_sBx(instr);
             value_decref(cond); break;
         }
 
@@ -3021,7 +3086,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                _wrap_kind; route to the runtime helper that handles the
                around-call logic and may dispatch back to the original. */
             if (VAL_TAG(callee) == XS_MAP && callee->map &&
-                map_get(callee->map, "_wrap_kind")) {
+                map_get_lit(callee->map, "_wrap_kind")) {
                 extern Value *wrap_call_dispatch(Interp *, Value *, Value **, int);
                 Value **args = vm->sp - argc;
                 Value *result = wrap_call_dispatch(NULL, callee, args, argc);
@@ -3048,8 +3113,25 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 }
                 value_decref(saved);
                 frame = FRAME; VM_REFRESH_PROTO_LOCALS();
+#ifdef XSC_ENABLE_JIT
+                if (g_vm_enter_jit && !vm->single_step && cur_proto->jit_entry &&
+                    frame->ip == cur_chunk->code) {
+                    int caller_fc = vm->frame_count - 1;
+                    int rc = tier2_run_until(vm, caller_fc);
+                    vm->single_step = 0;
+                    if (vm->frame_count == 0) return rc < 0 ? 1 : 0;
+                    /* rc != 0 with the caller still there is a throw the
+                       compiled code left: either caught in this frame
+                       (frame->ip is on the catch) or pending, which the
+                       top of the loop unwinds. Only an unwind that took
+                       the caller too ends this dispatch. */
+                    if (rc != 0 && !g_xs_pending_throw && vm->frame_count < caller_fc)
+                        return 1;
+                    frame = FRAME; VM_REFRESH_PROTO_LOCALS();
+                }
+#endif
             } else if (VAL_TAG(callee) == XS_MAP || VAL_TAG(callee) == XS_MODULE) {
-                Value *fields = map_get(callee->map, "__fields");
+                Value *fields = map_get_lit(callee->map, "__fields");
                 if (fields && VAL_TAG(fields) == XS_MAP) {
                     Value *inst = xs_map_new();
                     for (int oi = 0; oi < fields->map->len; oi++) {
@@ -3066,22 +3148,22 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                 value_decref(cv);
                         }
                     }
-                    Value *methods = map_get(callee->map, "__methods");
+                    Value *methods = map_get_lit(callee->map, "__methods");
                     if (methods && VAL_TAG(methods) == XS_MAP)
                         for (int j = 0; j < methods->map->cap; j++)
                             if (methods->map->keys[j])
                                 map_set(inst->map, methods->map->keys[j],
                                         value_incref(methods->map->vals[j]));
-                    Value *cls_name = map_get(callee->map, "__name");
+                    Value *cls_name = map_get_lit(callee->map, "__name");
                     if (cls_name) map_set(inst->map, "__type", value_incref(cls_name));
-                    Value *bases = map_get(callee->map, "__bases");
+                    Value *bases = map_get_lit(callee->map, "__bases");
                     if (bases) {
                         map_set(inst->map, "__bases", value_incref(bases));
                         if (VAL_TAG(bases) == XS_ARRAY && bases->arr->len > 0) {
                             Value *super_inst = xs_map_new();
                             Value *base_cls = bases->arr->items[0];
                             if (VAL_TAG(base_cls) == XS_MAP) {
-                                Value *bm = map_get(base_cls->map, "__methods");
+                                Value *bm = map_get_lit(base_cls->map, "__methods");
                                 if (bm && VAL_TAG(bm) == XS_MAP)
                                     for (int bj = 0; bj < bm->map->cap; bj++)
                                         if (bm->map->keys[bj])
@@ -3098,7 +3180,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                      * the args go to init and shouldn't shadow defaults
                      * field-by-field. */
                     if (argc > 0 && fields->map->len > 0 &&
-                        !map_get(callee->map, "__methods") /* no methods at all */) {
+                        !map_get_lit(callee->map, "__methods") /* no methods at all */) {
                         int fi = 0;
                         for (int oi = 0; oi < fields->map->len && fi < argc; oi++) {
                             int j = fields->map->order ? fields->map->order[oi] : oi;
@@ -3109,7 +3191,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     } else if (argc > 0 && fields->map->len > 0) {
                         /* class has methods (incl. init?) — only do positional
                          * binding if there's no init. */
-                        Value *m = map_get(callee->map, "__methods");
+                        Value *m = map_get_lit(callee->map, "__methods");
                         int has_init = (m && VAL_TAG(m) == XS_MAP && map_has(m->map, "init"));
                         if (!has_init) {
                             int fi = 0;
@@ -3121,7 +3203,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             }
                         }
                     }
-                    Value *init_fn = map_get(inst->map, "init");
+                    Value *init_fn = map_get_lit(inst->map, "init");
                     Value *ca_s[256], **ctor_args = argc <= 256 ? ca_s : malloc(argc * sizeof(Value*));
                     for (int j = 0; j < argc; j++)
                         ctor_args[j] = value_incref(vm->sp[-argc + j]);
@@ -3137,7 +3219,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if (init_arity > 0 && argc != init_arity - 1) {
                         Span s = {0};
                         const char *cname = "<class>";
-                        Value *cname_v = map_get(inst->map, "__type");
+                        Value *cname_v = map_get_lit(inst->map, "__type");
                         if (cname_v && VAL_TAG(cname_v) == XS_STR && cname_v->s)
                             cname = cname_v->s;
                         xs_runtime_error(s, "type mismatch", NULL,
@@ -3415,7 +3497,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 }
                 value_decref(result);
                 if (!vm->main_called) {
-                    Value *main_fn = map_get(vm->globals, "main");
+                    Value *main_fn = map_get_lit(vm->globals, "main");
                     if (main_fn && VAL_TAG(main_fn) == XS_CLOSURE) {
                         vm->main_called = 1;
                         value_incref(main_fn);
@@ -3470,15 +3552,15 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             Value *iter = POP(); Value *r;
             if (VAL_TAG(iter)==XS_ARRAY||VAL_TAG(iter)==XS_TUPLE) r = xs_int(iter->arr->len);
             else if (VAL_TAG(iter)==XS_STR) r = xs_int((int64_t)strlen(iter->s));
-            else if (VAL_TAG(iter)==XS_MAP && map_get(iter->map, "__type") &&
-                     map_get(iter->map, "__type")->tag == XS_STR &&
-                     strcmp(map_get(iter->map, "__type")->s, "generator") == 0) {
-                Value *yields = map_get(iter->map, "_yields");
+            else if (VAL_TAG(iter)==XS_MAP && map_get_lit(iter->map, "__type") &&
+                     map_get_lit(iter->map, "__type")->tag == XS_STR &&
+                     strcmp(map_get_lit(iter->map, "__type")->s, "generator") == 0) {
+                Value *yields = map_get_lit(iter->map, "_yields");
                 r = xs_int(yields && VAL_TAG(yields) == XS_ARRAY ? yields->arr->len : 0);
             }
             else if ((VAL_TAG(iter)==XS_MAP || VAL_TAG(iter)==XS_MODULE) &&
-                     iter->map && map_get(iter->map, "_chan_id") &&
-                     VAL_TAG(map_get(iter->map, "_chan_id")) == XS_INT) {
+                     iter->map && map_get_lit(iter->map, "_chan_id") &&
+                     VAL_TAG(map_get_lit(iter->map, "_chan_id")) == XS_INT) {
                 /* Channel: report INT64_MAX so the loop's idx<len check
                    never aborts the iteration prematurely. ITER_GET does
                    blocking recv and bails to the post-loop label via
@@ -3509,17 +3591,17 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (i>=0&&i<slen) { char buf[2]={s[i],0}; r=xs_str(buf); }
                 else r = value_incref(XS_NULL_VAL);
             } else if (VAL_TAG(iter)==XS_MAP && iter->map &&
-                       map_get(iter->map, "__type") &&
-                       map_get(iter->map, "__type")->tag == XS_STR &&
-                       strcmp(map_get(iter->map, "__type")->s, "generator") == 0) {
-                Value *yields = map_get(iter->map, "_yields");
+                       map_get_lit(iter->map, "__type") &&
+                       map_get_lit(iter->map, "__type")->tag == XS_STR &&
+                       strcmp(map_get_lit(iter->map, "__type")->s, "generator") == 0) {
+                Value *yields = map_get_lit(iter->map, "_yields");
                 if (yields && VAL_TAG(yields) == XS_ARRAY && i >= 0 && i < yields->arr->len)
                     r = value_incref(yields->arr->items[i]);
                 else
                     r = value_incref(XS_NULL_VAL);
             } else if ((VAL_TAG(iter)==XS_MAP || VAL_TAG(iter)==XS_MODULE) &&
-                       iter->map && map_get(iter->map, "_chan_id") &&
-                       VAL_TAG(map_get(iter->map, "_chan_id")) == XS_INT) {
+                       iter->map && map_get_lit(iter->map, "_chan_id") &&
+                       VAL_TAG(map_get_lit(iter->map, "_chan_id")) == XS_INT) {
                 /* Channel iteration: blocking recv until the producer
                    closes the channel. Returns null only when the buffer
                    is drained AND the channel is closed; in that case
@@ -3604,8 +3686,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             }
 
             /* Result / Option values (and null as None) */
-            if (xs_is_result_method(mc_name) &&
-                (xs_is_result(mc_obj) || VAL_TAG(mc_obj) == XS_NULL)) {
+            if ((VAL_TAG(mc_obj) == XS_NULL || xs_is_result(mc_obj)) &&
+                xs_is_result_method(mc_name)) {
                 Value *r = xs_result_method(mc_obj, mc_name, mc_args, mc_argc,
                                             vm_result_call, vm);
                 frame = FRAME; VM_REFRESH_PROTO_LOCALS();
@@ -3617,11 +3699,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
 
             /* Stopwatch: { _start: float } from time.stopwatch(). */
             if (VAL_TAG(mc_obj) == XS_MAP && mc_obj->map &&
-                map_get(mc_obj->map, "_start") &&
                 (strcmp(mc_name, "elapsed") == 0 ||
                  strcmp(mc_name, "elapsed_ms") == 0 ||
-                 strcmp(mc_name, "reset") == 0)) {
-                Value *sv = map_get(mc_obj->map, "_start");
+                 strcmp(mc_name, "reset") == 0) &&
+                map_get_lit(mc_obj->map, "_start")) {
+                Value *sv = map_get_lit(mc_obj->map, "_start");
                 double start = sv && VAL_TAG(sv) == XS_FLOAT ? sv->f
                               : sv && VAL_TAG(sv) == XS_INT ? (double)VAL_INT(sv) : 0.0;
                 struct timespec ts2; clock_gettime(CLOCK_REALTIME, &ts2);
@@ -3649,10 +3731,10 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                .push/.contains/etc with "no method". Mirror the most
                common methods here. */
             if (VAL_TAG(mc_obj) == XS_MAP && mc_obj->map) {
-                Value *_ct = map_get(mc_obj->map, "_type");
+                Value *_ct = map_get_lit(mc_obj->map, "_type");
                 if (_ct && VAL_TAG(_ct) == XS_STR && _ct->s) {
                     const char *ct = _ct->s;
-                    Value *_data = map_get(mc_obj->map, "_data");
+                    Value *_data = map_get_lit(mc_obj->map, "_data");
                     int matched = 1;
                     if (strcmp(ct, "Stack") == 0 && _data && VAL_TAG(_data) == XS_ARRAY) {
                         XSArray *a = _data->arr;
@@ -3737,7 +3819,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             Value *nd = xs_map_new(); map_set(ns->map, "_data", nd); value_decref(nd);
                             XSMap *odata = NULL;
                             if (mc_argc >= 1 && VAL_TAG(mc_args[0]) == XS_MAP) {
-                                Value *od = map_get(mc_args[0]->map, "_data");
+                                Value *od = map_get_lit(mc_args[0]->map, "_data");
                                 if (od && VAL_TAG(od) == XS_MAP) odata = od->map;
                             }
                             int nk = 0; char **ks = map_keys(sd, &nk);
@@ -3805,8 +3887,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             mc_result = r;
                         } else matched = 0;
                     } else if (strcmp(ct, "OrderedMap") == 0) {
-                        Value *_keys = map_get(mc_obj->map, "_keys");
-                        Value *_dt = map_get(mc_obj->map, "_data");
+                        Value *_keys = map_get_lit(mc_obj->map, "_keys");
+                        Value *_dt = map_get_lit(mc_obj->map, "_data");
                         if (_keys && VAL_TAG(_keys) == XS_ARRAY &&
                             _dt && VAL_TAG(_dt) == XS_MAP) {
                             XSArray *ka = _keys->arr;
@@ -3989,7 +4071,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                    first type's method to the second. */
                 {
                     int64_t type_tag = (int64_t)(intptr_t)mc_obj->map;
-                    Value *type_name = map_get(mc_obj->map, "__type");
+                    Value *type_name = map_get_lit(mc_obj->map, "__type");
                     if (type_name && VAL_TAG(type_name) == XS_STR && type_name->s) {
                         uint64_t h = 1469598103934665603ULL;
                         for (const char *p = type_name->s; *p; p++) {
@@ -4019,14 +4101,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         goto map_generic_method;
                     }
                 }
-                Value *_gen_type = map_get(mc_obj->map, "__type");
+                Value *_gen_type = map_get_lit(mc_obj->map, "__type");
                 if (_gen_type && VAL_TAG(_gen_type) == XS_STR &&
                     strcmp(_gen_type->s, "generator") == 0 &&
                     (strcmp(mc_name, "to_array") == 0 ||
                      strcmp(mc_name, "collect") == 0 ||
                      strcmp(mc_name, "to_list") == 0)) {
-                    Value *yields = map_get(mc_obj->map, "_yields");
-                    Value *idx_v  = map_get(mc_obj->map, "_index");
+                    Value *yields = map_get_lit(mc_obj->map, "_yields");
+                    Value *idx_v  = map_get_lit(mc_obj->map, "_index");
                     int idx = idx_v && VAL_TAG(idx_v) == XS_INT ? (int)VAL_INT(idx_v) : 0;
                     Value *arr = xs_array_new();
                     if (yields && VAL_TAG(yields) == XS_ARRAY) {
@@ -4041,8 +4123,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 } else if (_gen_type && VAL_TAG(_gen_type) == XS_STR &&
                     strcmp(_gen_type->s, "generator") == 0 &&
                     strcmp(mc_name, "next") == 0) {
-                    Value *yields = map_get(mc_obj->map, "_yields");
-                    Value *idx_v  = map_get(mc_obj->map, "_index");
+                    Value *yields = map_get_lit(mc_obj->map, "_yields");
+                    Value *idx_v  = map_get_lit(mc_obj->map, "_index");
                     int idx = idx_v && VAL_TAG(idx_v) == XS_INT ? (int)VAL_INT(idx_v) : 0;
                     mc_result = xs_map_new();
                     if (yields && VAL_TAG(yields) == XS_ARRAY && idx < yields->arr->len) {
@@ -4137,9 +4219,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                     value_incref(mc_args[0]->map->vals[j]));
                     mc_result = out;
                 } else if (strcmp(mc_name,"len")==0||strcmp(mc_name,"size")==0) {
-                    Value *ch_type = map_get(mc_obj->map, "__type");
+                    Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
-                        Value *buf = map_get(mc_obj->map, "_buf");
+                        Value *buf = map_get_lit(mc_obj->map, "_buf");
                         mc_result = xs_int(buf && VAL_TAG(buf) == XS_ARRAY ? buf->arr->len : 0);
                     } else
                     mc_result=xs_int(mc_obj->map->len);
@@ -4154,21 +4236,21 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result=v?value_incref(v):(mc_argc>=2?value_incref(mc_args[1]):value_incref(XS_NULL_VAL));
                 } else if (strcmp(mc_name,"set")==0&&mc_argc>=2&&VAL_TAG(mc_args[0])==XS_STR) {
                     /* check if this is a plugin global.set: delegate to native */
-                    Value *set_fn = map_get(mc_obj->map, "set");
+                    Value *set_fn = map_get_lit(mc_obj->map, "set");
                     if (set_fn && VAL_TAG(set_fn) == XS_NATIVE) {
                         goto map_generic_method;
                     }
                     map_set(mc_obj->map,mc_args[0]->s,mc_args[1]);
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if ((strcmp(mc_name,"delete")==0||strcmp(mc_name,"remove")==0) &&
-                           !map_get(mc_obj->map, "__type") &&
-                           !map_get(mc_obj->map, "__methods")) {
+                           !map_get_lit(mc_obj->map, "__type") &&
+                           !map_get_lit(mc_obj->map, "__methods")) {
                     if(mc_argc>=1&&VAL_TAG(mc_args[0])==XS_STR) {
                         map_del(mc_obj->map,mc_args[0]->s);
                     }
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"send")==0 && mc_argc>=1) {
-                    Value *ch_type = map_get(mc_obj->map, "__type");
+                    Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
                         extern int xs_chan_send(Value *, Value *);
                         if (!xs_chan_send(mc_obj, mc_args[0])) {
@@ -4182,7 +4264,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     } else goto map_generic_method;
                 } else if (strcmp(mc_name,"recv")==0 || strcmp(mc_name,"try_recv")==0
                                                         || strcmp(mc_name,"recv_pair")==0) {
-                    Value *ch_type = map_get(mc_obj->map, "__type");
+                    Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
                         if (strcmp(mc_name, "try_recv") == 0) {
                             extern Value *xs_chan_try_recv(Value *);
@@ -4206,26 +4288,26 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         }
                     } else goto map_generic_method;
                 } else if (strcmp(mc_name,"close")==0) {
-                    Value *ch_type = map_get(mc_obj->map, "__type");
+                    Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
                         extern void xs_chan_close(Value *);
                         xs_chan_close(mc_obj);
                         mc_result = value_incref(XS_NULL_VAL);
                     } else goto map_generic_method;
                 } else if (strcmp(mc_name,"is_closed")==0) {
-                    Value *ch_type = map_get(mc_obj->map, "__type");
+                    Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
                         extern int xs_chan_is_closed(Value *);
                         mc_result = xs_bool(xs_chan_is_closed(mc_obj));
                     } else goto map_generic_method;
                 } else if (strcmp(mc_name,"cap")==0) {
-                    Value *ch_type = map_get(mc_obj->map, "__type");
+                    Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
                         extern int xs_chan_cap(Value *);
                         mc_result = xs_int(xs_chan_cap(mc_obj));
                     } else goto map_generic_method;
                 } else if (strcmp(mc_name,"is_empty")==0) {
-                    Value *ch_type = map_get(mc_obj->map, "__type");
+                    Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
                         extern int xs_chan_len(Value *);
                         mc_result = xs_bool(xs_chan_len(mc_obj) == 0);
@@ -4233,7 +4315,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         mc_result = xs_bool(mc_obj->map->len == 0);
                     }
                 } else if (strcmp(mc_name,"is_full")==0) {
-                    Value *ch_type = map_get(mc_obj->map, "__type");
+                    Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
                         extern int xs_chan_is_full(Value *);
                         mc_result = xs_bool(xs_chan_is_full(mc_obj));
@@ -4316,7 +4398,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if(n2<alen) arr->arr->len=(int)n2;
                     mc_result=arr;
                 } else if (strcmp(mc_name,"elapsed")==0) {
-                    Value *start_v = map_get(mc_obj->map, "_start");
+                    Value *start_v = map_get_lit(mc_obj->map, "_start");
                     if (start_v && (VAL_TAG(start_v) == XS_FLOAT || VAL_TAG(start_v) == XS_INT)) {
                         struct timespec _ts; clock_gettime(CLOCK_REALTIME, &_ts);
                         double now = (double)_ts.tv_sec + (double)_ts.tv_nsec/1e9;
@@ -4326,8 +4408,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 } else if (strcmp(mc_name,"to_map")==0) {
                     mc_result=value_incref(mc_obj);
                 } else if (strcmp(mc_name,"unwrap")==0) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
-                    Value *val_v = map_get(mc_obj->map, "_val");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
+                    Value *val_v = map_get_lit(mc_obj->map, "_val");
                     if (tag_v && VAL_TAG(tag_v) == XS_STR && strcmp(tag_v->s, "Err")==0) {
                         char *es = val_v ? value_str(val_v) : xs_strdup("Err");
                         fprintf(stderr, "unwrap called on Err: %s\n", es); free(es);
@@ -4339,42 +4421,42 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         mc_result = val_v ? value_incref(val_v) : value_incref(XS_NULL_VAL);
                     }
                 } else if (strcmp(mc_name,"unwrap_or")==0&&mc_argc>=1) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
-                    Value *val_v = map_get(mc_obj->map, "_val");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
+                    Value *val_v = map_get_lit(mc_obj->map, "_val");
                     int is_err = tag_v && VAL_TAG(tag_v) == XS_STR &&
                         (strcmp(tag_v->s,"Err")==0 || strcmp(tag_v->s,"None")==0);
                     mc_result = is_err ? value_incref(mc_args[0]) : (val_v ? value_incref(val_v) : value_incref(XS_NULL_VAL));
                 } else if (strcmp(mc_name,"is_ok")==0) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
                     mc_result = xs_bool(tag_v && VAL_TAG(tag_v) == XS_STR && strcmp(tag_v->s,"Ok")==0);
                 } else if (strcmp(mc_name,"is_err")==0) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
                     mc_result = xs_bool(tag_v && VAL_TAG(tag_v) == XS_STR && strcmp(tag_v->s,"Err")==0);
                 } else if (strcmp(mc_name,"is_some")==0) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
                     mc_result = xs_bool(tag_v && VAL_TAG(tag_v) == XS_STR && strcmp(tag_v->s,"Some")==0);
                 } else if (strcmp(mc_name,"is_none")==0) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
                     mc_result = xs_bool(tag_v && VAL_TAG(tag_v) == XS_STR && strcmp(tag_v->s,"None")==0);
                 } else if (strcmp(mc_name,"ok")==0) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
-                    Value *val_v = map_get(mc_obj->map, "_val");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
+                    Value *val_v = map_get_lit(mc_obj->map, "_val");
                     if (tag_v && VAL_TAG(tag_v) == XS_STR && strcmp(tag_v->s,"Ok")==0)
                         mc_result = val_v ? value_incref(val_v) : value_incref(XS_NULL_VAL);
                     else mc_result = value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"or_else")==0&&mc_argc>=1) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
                     if (tag_v && VAL_TAG(tag_v) == XS_STR && strcmp(tag_v->s,"Err")==0) {
-                        Value *val_v = map_get(mc_obj->map, "_val");
+                        Value *val_v = map_get_lit(mc_obj->map, "_val");
                         Value *arg = val_v ? val_v : XS_NULL_VAL;
                         mc_result = vm_invoke(vm, mc_args[0], &arg, 1);
                         frame = FRAME; VM_REFRESH_PROTO_LOCALS();
                         if (!mc_result) mc_result = value_incref(XS_NULL_VAL);
                     } else mc_result = value_incref(mc_obj);
                 } else if (strcmp(mc_name,"map_err")==0&&mc_argc>=1) {
-                    Value *tag_v = map_get(mc_obj->map, "_tag");
+                    Value *tag_v = map_get_lit(mc_obj->map, "_tag");
                     if (tag_v && VAL_TAG(tag_v) == XS_STR && strcmp(tag_v->s,"Err")==0) {
-                        Value *val_v = map_get(mc_obj->map, "_val");
+                        Value *val_v = map_get_lit(mc_obj->map, "_val");
                         Value *arg = val_v ? val_v : XS_NULL_VAL;
                         Value *new_err = vm_invoke(vm, mc_args[0], &arg, 1);
                         frame = FRAME; VM_REFRESH_PROTO_LOCALS();
@@ -4385,7 +4467,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         mc_result = m;
                     } else mc_result = value_incref(mc_obj);
                 } else if (strcmp(mc_name,"is_a")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_STR) {
-                    Value *type_name = map_get(mc_obj->map, "__type");
+                    Value *type_name = map_get_lit(mc_obj->map, "__type");
                     int match = type_name && VAL_TAG(type_name) == XS_STR && strcmp(type_name->s, mc_args[0]->s)==0;
                     mc_result = xs_bool(match);
                 } else if (strcmp(mc_name,"subscribe")==0||strcmp(mc_name,"reset")==0||
@@ -4396,26 +4478,26 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *fn = mc_cached_fn;
                     if (!fn) fn = map_get(mc_obj->map, mc_name);
                     if (!fn) {
-                        Value *methods = map_get(mc_obj->map, "__methods");
+                        Value *methods = map_get_lit(mc_obj->map, "__methods");
                         if (methods && VAL_TAG(methods) == XS_MAP)
                             fn = map_get(methods->map, mc_name);
                     }
                     if (!fn) {
-                        Value *impl = map_get(mc_obj->map, "__impl__");
+                        Value *impl = map_get_lit(mc_obj->map, "__impl__");
                         if (impl && VAL_TAG(impl) == XS_MAP)
                             fn = map_get(impl->map, mc_name);
                     }
                     /* look up methods on the type (for struct impl) */
                     if (!fn) {
-                        Value *type_name = map_get(mc_obj->map, "__type");
+                        Value *type_name = map_get_lit(mc_obj->map, "__type");
                         if (type_name && VAL_TAG(type_name) == XS_STR) {
                             Value *type_val = map_get(frame_globals(vm, frame), type_name->s);
                             if (type_val && VAL_TAG(type_val) == XS_MAP) {
-                                Value *tm = map_get(type_val->map, "__methods");
+                                Value *tm = map_get_lit(type_val->map, "__methods");
                                 if (tm && VAL_TAG(tm) == XS_MAP)
                                     fn = map_get(tm->map, mc_name);
                                 if (!fn) {
-                                    Value *ti = map_get(type_val->map, "__impl__");
+                                    Value *ti = map_get_lit(type_val->map, "__impl__");
                                     if (ti && VAL_TAG(ti) == XS_MAP)
                                         fn = map_get(ti->map, mc_name);
                                 }
@@ -4431,9 +4513,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             needs_self     = mc_cached_needs_self;
                         } else {
                             is_module_call = (VAL_TAG(mc_obj) == XS_MODULE) ||
-                                (VAL_TAG(mc_obj) == XS_MAP && !map_get(mc_obj->map, "__type") &&
-                                 !map_get(mc_obj->map, "__methods") && !map_get(mc_obj->map, "__fields") &&
-                                 !map_get(mc_obj->map, "__self"));
+                                (VAL_TAG(mc_obj) == XS_MAP && !map_get_lit(mc_obj->map, "__type") &&
+                                 !map_get_lit(mc_obj->map, "__methods") && !map_get_lit(mc_obj->map, "__fields") &&
+                                 !map_get_lit(mc_obj->map, "__self"));
                             /* async.channel() / async.signal() return an
                                XS_MODULE whose methods (send/recv/close)
                                must still see the channel itself as the
@@ -4441,7 +4523,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                receiver carries a channel id so the
                                native gets ch as a[0]. */
                             if (is_module_call && mc_obj->map &&
-                                map_get(mc_obj->map, "_chan_id"))
+                                map_get_lit(mc_obj->map, "_chan_id"))
                                 is_module_call = 0;
                             /* `super` proxy: has __self pointing at the
                                real instance. The dispatch path below
@@ -4458,7 +4540,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                can skip the probes above. Match the lookup
                                keying above: fold __type into the tag. */
                             int64_t upd_tag = (int64_t)(intptr_t)mc_obj->map;
-                            Value *tn = map_get(mc_obj->map, "__type");
+                            Value *tn = map_get_lit(mc_obj->map, "__type");
                             if (tn && VAL_TAG(tn) == XS_STR && tn->s) {
                                 uint64_t h = 1469598103934665603ULL;
                                 for (const char *p = tn->s; *p; p++) {
@@ -4474,7 +4556,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         }
                         if (VAL_TAG(fn) == XS_CLOSURE && needs_self && !is_module_call) {
                             /* super proxy: replace self with __self */
-                            Value *self_ref = map_get(mc_obj->map, "__self");
+                            Value *self_ref = map_get_lit(mc_obj->map, "__self");
                             if (self_ref) {
                                 value_incref(self_ref);
                                 value_decref(vm->sp[-mc_argc - 1]);
@@ -4525,12 +4607,12 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                        of OP_CALL, scoped to the no-`init` case which is
                        how plain structs declared with `struct` work. */
                     if (fn && VAL_TAG(fn) == XS_MAP && fn->map &&
-                        map_get(fn->map, "__fields")) {
+                        map_get_lit(fn->map, "__fields")) {
                         Value *cls = fn;
-                        Value *fields = map_get(cls->map, "__fields");
-                        Value *methods = map_get(cls->map, "__methods");
+                        Value *fields = map_get_lit(cls->map, "__fields");
+                        Value *methods = map_get_lit(cls->map, "__methods");
                         Value *init_fn = (methods && VAL_TAG(methods) == XS_MAP)
-                                         ? map_get(methods->map, "init") : NULL;
+                                         ? map_get_lit(methods->map, "init") : NULL;
                         Value *inst = xs_map_new();
                         if (fields && VAL_TAG(fields) == XS_MAP) {
                             for (int oi = 0; oi < fields->map->len; oi++) {
@@ -4560,7 +4642,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                     map_set(inst->map, methods->map->keys[j],
                                             value_incref(methods->map->vals[j]));
                         }
-                        Value *cls_name = map_get(cls->map, "__name");
+                        Value *cls_name = map_get_lit(cls->map, "__name");
                         if (cls_name) map_set(inst->map, "__type", value_incref(cls_name));
                         for (int j = 0; j < mc_argc; j++) value_decref(POP());
                         value_decref(POP());
@@ -5253,6 +5335,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"remove")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_INT) {
                     int64_t pos=VAL_INT(mc_args[0]);
+                    if(pos<0) pos+=mc_obj->arr->len;
                     if(pos>=0&&pos<mc_obj->arr->len){
                         mc_result=value_incref(mc_obj->arr->items[pos]);
                         value_decref(mc_obj->arr->items[pos]);
@@ -6158,7 +6241,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result = xs_bool(match);
                 } else {
                 /* check plugin methods */
-                Value *pmethods = map_get(vm->globals, "__plugin_methods");
+                Value *pmethods = map_get_lit(vm->globals, "__plugin_methods");
                 int generic_matched = 0;
                 if (pmethods && VAL_TAG(pmethods) == XS_MAP) {
                     const char *type_name = NULL;
@@ -6193,7 +6276,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
 
             /* check plugin methods if result is null */
             if (!mc_called && mc_result && VAL_TAG(mc_result) == XS_NULL) {
-                Value *pmethods = map_get(vm->globals, "__plugin_methods");
+                Value *pmethods = map_get_lit(vm->globals, "__plugin_methods");
                 if (pmethods && VAL_TAG(pmethods) == XS_MAP) {
                     const char *ptype = NULL;
                     if (VAL_TAG(mc_obj) == XS_STR) ptype = "str";
@@ -6841,8 +6924,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         case OP_AWAIT: {
             Value *task = POP();
             if (VAL_TAG(task) == XS_MAP) {
-                Value *kind = map_get(task->map, "_kind");
-                Value *tid_val = map_get(task->map, "_task_id");
+                Value *kind = map_get_lit(task->map, "_kind");
+                Value *tid_val = map_get_lit(task->map, "_task_id");
                 /* Threaded spawn future: kind=="task" + _task_id refers to
                    the OS-thread task table. Block on its condvar until
                    the worker finishes, surfacing any captured throw. */
@@ -6899,13 +6982,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     }
                     value_decref(task);
                 } else {
-                    Value *status = map_get(task->map, "_status");
+                    Value *status = map_get_lit(task->map, "_status");
                     if (status && VAL_TAG(status) == XS_STR && strcmp(status->s, "done") == 0) {
-                        Value *await_result = map_get(task->map, "_result");
+                        Value *await_result = map_get_lit(task->map, "_result");
                         PUSH(await_result ? value_incref(await_result) : value_incref(XS_NULL_VAL));
                         value_decref(task);
                     } else if (status && VAL_TAG(status) == XS_STR && strcmp(status->s, "pending") == 0) {
-                        Value *task_fn = map_get(task->map, "_fn");
+                        Value *task_fn = map_get_lit(task->map, "_fn");
                         if (task_fn && VAL_TAG(task_fn) == XS_NATIVE) {
                             Value *await_result = task_fn->native(NULL, NULL, 0);
                             { Value *sv = xs_str("done"); map_set(task->map, "_status", sv); value_decref(sv); }
@@ -6933,13 +7016,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                 PUSH(task);
                             }
                         } else {
-                            Value *await_result = map_get(task->map, "_result");
+                            Value *await_result = map_get_lit(task->map, "_result");
                             PUSH(await_result ? value_incref(await_result) : value_incref(task));
                             if (!await_result) value_decref(task);
                             else value_decref(task);
                         }
                     } else {
-                        Value *await_result = map_get(task->map, "_result");
+                        Value *await_result = map_get_lit(task->map, "_result");
                         if (await_result) {
                             PUSH(value_incref(await_result));
                             value_decref(task);
@@ -7014,7 +7097,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     /* Register the new task with the enclosing nursery (if
                        any) so its OP_NURSERY_END will join on it. */
                     if (vm->nursery_depth > 0 && fut && VAL_TAG(fut) == XS_MAP) {
-                        Value *tid_v = map_get(fut->map, "_task_id");
+                        Value *tid_v = map_get_lit(fut->map, "_task_id");
                         if (tid_v && VAL_TAG(tid_v) == XS_INT) {
                             int d = vm->nursery_depth - 1;
                             if (vm->nursery_lens[d] >= vm->nursery_caps[d]) {
@@ -7054,22 +7137,22 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             }
             Value *task = xs_map_new();
             if (0) {
-            } else if (VAL_TAG(fn) == XS_MAP && map_get(fn->map, "__actor_name")) {
+            } else if (VAL_TAG(fn) == XS_MAP && map_get_lit(fn->map, "__actor_name")) {
                 /* spawn an actor: create instance with state + methods merged */
                 value_decref(task);
                 Value *actor_inst = xs_map_new();
-                Value *state = map_get(fn->map, "__state");
+                Value *state = map_get_lit(fn->map, "__state");
                 if (state && VAL_TAG(state) == XS_MAP) {
                     for (int j = 0; j < state->map->cap; j++)
                         if (state->map->keys[j])
                             map_set(actor_inst->map, state->map->keys[j],
                                     value_incref(state->map->vals[j]));
                 }
-                Value *methods = map_get(fn->map, "__methods");
+                Value *methods = map_get_lit(fn->map, "__methods");
                 if (methods && VAL_TAG(methods) == XS_MAP) {
                     map_set(actor_inst->map, "__methods", value_incref(methods));
                 }
-                Value *aname = map_get(fn->map, "__actor_name");
+                Value *aname = map_get_lit(fn->map, "__actor_name");
                 if (aname) map_set(actor_inst->map, "__type", value_incref(aname));
                 value_decref(fn);
                 PUSH(actor_inst);
@@ -7134,7 +7217,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                        let Cancelled mask a later real error either. */
                     int is_cancel = 0;
                     if (VAL_TAG(e) == XS_MAP) {
-                        Value *kind = map_get(e->map, "kind");
+                        Value *kind = map_get_lit(e->map, "kind");
                         if (kind && VAL_TAG(kind) == XS_STR &&
                             strcmp(kind->s, "Cancelled") == 0) is_cancel = 1;
                     }
@@ -7148,7 +7231,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         Value *cur = g_xs_pending_throw;
                         int cur_is_cancel = 0;
                         if (VAL_TAG(cur) == XS_MAP) {
-                            Value *kind = map_get(cur->map, "kind");
+                            Value *kind = map_get_lit(cur->map, "kind");
                             if (kind && VAL_TAG(kind) == XS_STR &&
                                 strcmp(kind->s, "Cancelled") == 0) cur_is_cancel = 1;
                         }
@@ -7204,8 +7287,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             Value *class_val = POP();
             if ((VAL_TAG(class_val) == XS_MAP || VAL_TAG(class_val) == XS_MODULE) &&
                 (VAL_TAG(trait_val) == XS_MAP || VAL_TAG(trait_val) == XS_MODULE)) {
-                Value *methods = map_get(class_val->map, "__methods");
-                Value *defaults = map_get(trait_val->map, "__defaults");
+                Value *methods = map_get_lit(class_val->map, "__methods");
+                Value *defaults = map_get_lit(trait_val->map, "__defaults");
                 if (methods && VAL_TAG(methods) == XS_MAP &&
                     defaults && VAL_TAG(defaults) == XS_MAP) {
                     XSMap *dm = defaults->map;
@@ -7226,16 +7309,16 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             Value *name_val = POP();
             Value *type_val = POP();
             if (VAL_TAG(type_val) == XS_MAP || VAL_TAG(type_val) == XS_MODULE) {
-                Value *methods = map_get(type_val->map, "__methods");
+                Value *methods = map_get_lit(type_val->map, "__methods");
                 if (methods && VAL_TAG(methods) == XS_MAP && VAL_TAG(name_val) == XS_STR) {
                     map_set(methods->map, name_val->s, closure);
                 } else if (VAL_TAG(name_val) == XS_STR) {
-                    Value *impl = map_get(type_val->map, "__impl__");
+                    Value *impl = map_get_lit(type_val->map, "__impl__");
                     if (!impl) {
                         impl = xs_map_new();
                         map_set(type_val->map, "__impl__", impl);
                         value_decref(impl);
-                        impl = map_get(type_val->map, "__impl__");
+                        impl = map_get_lit(type_val->map, "__impl__");
                     }
                     if (impl && VAL_TAG(impl) == XS_MAP)
                         map_set(impl->map, name_val->s, closure);
@@ -7274,9 +7357,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             Value *actor_val = POP();
             Value *result = value_incref(XS_NULL_VAL);
             if (VAL_TAG(actor_val) == XS_MAP) {
-                Value *methods = map_get(actor_val->map, "__methods");
+                Value *methods = map_get_lit(actor_val->map, "__methods");
                 if (methods && VAL_TAG(methods) == XS_MAP) {
-                    Value *handle_fn = map_get(methods->map, "handle");
+                    Value *handle_fn = map_get_lit(methods->map, "handle");
                     if (handle_fn && VAL_TAG(handle_fn) == XS_CLOSURE) {
                         /* call handle(self, msg) via vm_invoke */
                         Value *args2[2] = { actor_val, msg };
@@ -7290,7 +7373,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 XSActor *act = actor_val->actor;
                 if (act->handle_fn) {
                     if (act->methods) {
-                        Value *hfn = map_get(act->methods, "handle");
+                        Value *hfn = map_get_lit(act->methods, "handle");
                         if (hfn && VAL_TAG(hfn) == XS_NATIVE) {
                             Value *hargs[1] = { msg };
                             Value *hr = hfn->native(NULL, hargs, 1);
@@ -7384,10 +7467,10 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             if (VAL_TAG(cls_val) == XS_MAP || VAL_TAG(cls_val) == XS_MODULE) {
                 /* the type's own name, not the spelling at the literal:
                    `P { ... }` after `let P = Point` is a Point */
-                Value *own = map_get(cls_val->map, "__type");
-                if (!own || VAL_TAG(own) != XS_STR) own = map_get(cls_val->map, "__name");
+                Value *own = map_get_lit(cls_val->map, "__type");
+                if (!own || VAL_TAG(own) != XS_STR) own = map_get_lit(cls_val->map, "__name");
                 if (own && VAL_TAG(own) == XS_STR && own->s && own->s[0]) cls_name = own->s;
-                Value *fields = map_get(cls_val->map, "__fields");
+                Value *fields = map_get_lit(cls_val->map, "__fields");
                 if (fields && VAL_TAG(fields) == XS_MAP) {
                     /* declaration order, so instances print like the
                        interpreter's: `Pet { name: rex, age: 3 }` */
@@ -7407,7 +7490,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         }
                     }
                 }
-                Value *methods = map_get(cls_val->map, "__methods");
+                Value *methods = map_get_lit(cls_val->map, "__methods");
                 if (methods && VAL_TAG(methods) == XS_MAP) {
                     for (int j = 0; j < methods->map->cap; j++) {
                         if (methods->map->keys[j])
@@ -7418,7 +7501,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             }
             { Value *nv = xs_str(cls_name); map_set(inst->map, "__type", nv); value_decref(nv); }
             {
-                Value *mi_init = map_get(inst->map, "init");
+                Value *mi_init = map_get_lit(inst->map, "init");
                 if (mi_init && VAL_TAG(mi_init) == XS_NATIVE && nargs > 0) {
                     Value *mi_call_args[257];
                     mi_call_args[0] = inst;
@@ -7461,8 +7544,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             Value *child = POP();
             if ((VAL_TAG(base) == XS_MAP || VAL_TAG(base) == XS_MODULE) &&
                 (VAL_TAG(child) == XS_MAP || VAL_TAG(child) == XS_MODULE)) {
-                Value *base_fields = map_get(base->map, "__fields");
-                Value *child_fields = map_get(child->map, "__fields");
+                Value *base_fields = map_get_lit(base->map, "__fields");
+                Value *child_fields = map_get_lit(child->map, "__fields");
                 if (base_fields && VAL_TAG(base_fields) == XS_MAP && child_fields && VAL_TAG(child_fields) == XS_MAP) {
                     /* base fields first, then the child's own, in
                        declaration order (an override keeps the base's
@@ -7484,8 +7567,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     map_set(child->map, "__fields", merged);
                     value_decref(merged);
                 }
-                Value *base_methods = map_get(base->map, "__methods");
-                Value *child_methods = map_get(child->map, "__methods");
+                Value *base_methods = map_get_lit(base->map, "__methods");
+                Value *child_methods = map_get_lit(child->map, "__methods");
                 if (base_methods && VAL_TAG(base_methods) == XS_MAP && child_methods && VAL_TAG(child_methods) == XS_MAP) {
                     for (int j = 0; j < base_methods->map->cap; j++) {
                         if (base_methods->map->keys[j] &&
@@ -7629,12 +7712,12 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (is_ok && val->en->arr_data && val->en->arr_data->len > 0)
                     inner = val->en->arr_data->items[0];
             } else if (VAL_TAG(val) == XS_MAP) {
-                Value *tag_val = map_get(val->map, "_tag");
+                Value *tag_val = map_get_lit(val->map, "_tag");
                 if (tag_val && VAL_TAG(tag_val) == XS_STR) {
                     if (strcmp(tag_val->s, "Err") == 0) is_err = 1;
                     else if (strcmp(tag_val->s, "Ok") == 0) is_ok = 1;
                 }
-                if (is_ok) inner = map_get(val->map, "_val");
+                if (is_ok) inner = map_get_lit(val->map, "_val");
             }
             if (is_err) {
                 upvalue_close_all(&vm->open_upvalues, frame->base);
@@ -7752,13 +7835,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                    sees Dog -> Animal. Cap at 64 to dodge cycles in the
                    rare case the runtime mis-builds the chain. */
                 else if (VAL_TAG(left) == XS_MAP && left->map) {
-                    Value *tn = map_get(left->map, "__type");
+                    Value *tn = map_get_lit(left->map, "__type");
                     if (tn && VAL_TAG(tn) == XS_STR && tn->s &&
                         strcmp(tn->s, t) == 0) {
                         match = 1;
                     } else {
                         Value *queue[64]; int qhead = 0, qtail = 0;
-                        Value *bases = map_get(left->map, "__bases");
+                        Value *bases = map_get_lit(left->map, "__bases");
                         if (bases && VAL_TAG(bases) == XS_ARRAY && bases->arr) {
                             for (int b = 0; b < bases->arr->len && qtail < 64; b++)
                                 if (bases->arr->items[b]) queue[qtail++] = bases->arr->items[b];
@@ -7766,10 +7849,10 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         while (qhead < qtail && !match) {
                             Value *base = queue[qhead++];
                             if (!base || VAL_TAG(base) != XS_MAP || !base->map) continue;
-                            Value *bn = map_get(base->map, "__name");
+                            Value *bn = map_get_lit(base->map, "__name");
                             if (bn && VAL_TAG(bn) == XS_STR && bn->s &&
                                 strcmp(bn->s, t) == 0) { match = 1; break; }
-                            Value *bb = map_get(base->map, "__bases");
+                            Value *bb = map_get_lit(base->map, "__bases");
                             if (bb && VAL_TAG(bb) == XS_ARRAY && bb->arr) {
                                 for (int b = 0; b < bb->arr->len && qtail < 64; b++)
                                     if (bb->arr->items[b]) queue[qtail++] = bb->arr->items[b];
@@ -7809,6 +7892,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             fprintf(stderr, "bad opcode %d\n", (int)op);
             return 1;
         }
+    next_op:
         /* Cooperative single-step exit for the JIT: when the JIT-emitted
            machine code wants to drive one opcode per call, it sets
            vm->single_step before invoking and we bail out right here.
@@ -7885,7 +7969,7 @@ Value *vm_index_get_fast(Value *col, Value *idx) {
     if (VAL_TAG(col) == XS_MAP && VAL_TAG(idx) == XS_STR) {
         /* Channels store a few private keys we hide from index_get;
            punt those to the slow path so the existing logic runs. */
-        Value *cid = map_get(col->map, "_chan_id");
+        Value *cid = map_get_lit(col->map, "_chan_id");
         if (cid && VAL_TAG(cid) == XS_INT) return NULL;
         Value *v = map_get(col->map, idx->s);
         Value *r = v ? value_incref(v) : value_incref(XS_NULL_VAL);
@@ -7975,13 +8059,8 @@ Value *vm_concat_fast(Value *a, Value *b) {
         value_decref(a); value_decref(b);
         return r;
     }
-    char *as = value_str(a), *bs = value_str(b);
-    size_t n = strlen(as) + strlen(bs) + 1;
-    char *buf = xs_malloc(n); strcpy(buf, as); strcat(buf, bs);
-    free(as); free(bs);
+    Value *r = xs_str_cat(a, b);
     value_decref(a); value_decref(b);
-    Value *r = xs_str(buf);
-    free(buf);
     return r;
 }
 
@@ -8017,19 +8096,19 @@ Value *vm_iter_get_fast(Value *iter, Value *idx, int want_pairs) {
         int64_t step  = iter->range->step ? iter->range->step : 1;
         r = xs_int(start + i * step);
     } else if (VAL_TAG(iter) == XS_MAP && iter->map &&
-               map_get(iter->map, "__type") &&
-               VAL_TAG(map_get(iter->map, "__type")) == XS_STR &&
-               strcmp(map_get(iter->map, "__type")->s, "generator") == 0) {
+               map_get_lit(iter->map, "__type") &&
+               VAL_TAG(map_get_lit(iter->map, "__type")) == XS_STR &&
+               strcmp(map_get_lit(iter->map, "__type")->s, "generator") == 0) {
         /* Generator: index into the materialised yields array. */
-        Value *yields = map_get(iter->map, "_yields");
+        Value *yields = map_get_lit(iter->map, "_yields");
         if (yields && VAL_TAG(yields) == XS_ARRAY &&
             i >= 0 && i < yields->arr->len)
             r = value_incref(yields->arr->items[i]);
         else
             r = value_incref(XS_NULL_VAL);
     } else if (VAL_TAG(iter) == XS_MAP && iter->map &&
-               map_get(iter->map, "_chan_id") &&
-               VAL_TAG(map_get(iter->map, "_chan_id")) == XS_INT) {
+               map_get_lit(iter->map, "_chan_id") &&
+               VAL_TAG(map_get_lit(iter->map, "_chan_id")) == XS_INT) {
         /* Channel: drain the next buffered value -- ignore idx. */
         extern Value *xs_chan_try_recv(Value *);
         r = xs_chan_try_recv(iter);
@@ -8372,7 +8451,7 @@ int vm_method_call_fast(VM *vm, int argc) {
     /* match the slow-path keying: fold __type into the tag so two
        distinct types whose instance maps land in the same heap slot
        don't share a cache slot. */
-    Value *tn = map_get(obj->map, "__type");
+    Value *tn = map_get_lit(obj->map, "__type");
     if (tn && VAL_TAG(tn) == XS_STR && tn->s) {
         uint64_t h = 1469598103934665603ULL;
         for (const char *p = tn->s; *p; p++) {

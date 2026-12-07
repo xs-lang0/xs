@@ -12,8 +12,25 @@ void env_set_reactive_interp(Interp *interp) {
     g_reactive_interp = interp;
 }
 
+/* Scopes come and go on every block, loop iteration and call, so freed
+   ones (with their binding arrays) are kept for reuse instead of going
+   back to malloc. Per thread, since spawned interpreters run on their own. */
+#define ENV_POOL_MAX 64
+static __thread Env *g_env_pool[ENV_POOL_MAX];
+static __thread int  g_env_pool_len = 0;
+
 Env *env_new(Env *parent) {
-    Env *e = xs_calloc(1, sizeof(Env));
+    Env *e;
+    if (g_env_pool_len > 0) {
+        e = g_env_pool[--g_env_pool_len];
+        Binding *b = e->bindings;
+        int cap = e->cap;
+        memset(e, 0, sizeof(Env));
+        e->bindings = b;
+        e->cap = cap;
+    } else {
+        e = xs_calloc(1, sizeof(Env));
+    }
     e->parent   = parent ? env_incref(parent) : NULL;
     e->refcount = 1;
     return e;
@@ -31,7 +48,6 @@ void env_decref(Env *e) {
         free(e->bindings[i].name);
         value_decref(e->bindings[i].value);
     }
-    free(e->bindings);
     /* free reactive bindings */
     for (int i = 0; i < e->reactive_len; i++) {
         free(e->reactive_bindings[i].name);
@@ -40,13 +56,29 @@ void env_decref(Env *e) {
         free(e->reactive_bindings[i].deps);
     }
     free(e->reactive_bindings);
-    if (e->parent) env_decref(e->parent);
-    free(e);
+    Env *parent = e->parent;
+    if (g_env_pool_len < ENV_POOL_MAX && e->cap <= 32) {
+        e->len = 0;
+        g_env_pool[g_env_pool_len++] = e;
+    } else {
+        free(e->bindings);
+        free(e);
+    }
+    if (parent) env_decref(parent);
 }
 
+static inline uint32_t name_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
+    return h;
+}
+
+#define SAME_NAME(b, h, name) ((b).hash == (h) && strcmp((b).name, (name)) == 0)
+
 void env_define(Env *e, const char *name, Value *val, int mutable) {
+    uint32_t h = name_hash(name);
     for (int i = 0; i < e->len; i++) {
-        if (strcmp(e->bindings[i].name, name) == 0) {
+        if (SAME_NAME(e->bindings[i], h, name)) {
             Value *old = e->bindings[i].value;
             e->bindings[i].value   = value_incref(val); /* incref first */
             e->bindings[i].mutable = mutable;
@@ -61,13 +93,15 @@ void env_define(Env *e, const char *name, Value *val, int mutable) {
     e->bindings[e->len].name    = xs_strdup(name);
     e->bindings[e->len].value   = value_incref(val);
     e->bindings[e->len].mutable = mutable;
+    e->bindings[e->len].hash    = h;
     e->len++;
 }
 
 Value *env_get(Env *e, const char *name) {
+    uint32_t h = name_hash(name);
     for (Env *cur = e; cur; cur = cur->parent) {
         for (int i = 0; i < cur->len; i++) {
-            if (strcmp(cur->bindings[i].name, name) == 0)
+            if (SAME_NAME(cur->bindings[i], h, name))
                 return cur->bindings[i].value;
         }
     }
@@ -75,9 +109,10 @@ Value *env_get(Env *e, const char *name) {
 }
 
 int env_set(Env *e, const char *name, Value *val) {
+    uint32_t h = name_hash(name);
     for (Env *cur = e; cur; cur = cur->parent) {
         for (int i = 0; i < cur->len; i++) {
-            if (strcmp(cur->bindings[i].name, name) == 0) {
+            if (SAME_NAME(cur->bindings[i], h, name)) {
                 if (!cur->bindings[i].mutable) return -2; /* immutable */
                 value_decref(cur->bindings[i].value);
                 cur->bindings[i].value = value_incref(val);
@@ -90,8 +125,9 @@ int env_set(Env *e, const char *name, Value *val) {
 }
 
 int env_has_local(Env *e, const char *name) {
+    uint32_t h = name_hash(name);
     for (int i = 0; i < e->len; i++)
-        if (strcmp(e->bindings[i].name, name) == 0) return 1;
+        if (SAME_NAME(e->bindings[i], h, name)) return 1;
     return 0;
 }
 

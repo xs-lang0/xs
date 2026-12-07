@@ -88,6 +88,12 @@ static size_t process_rss_bytes(void) {
 #endif
 }
 
+__thread int g_xs_limits_on = 0;
+
+static void limits_update_on(void) {
+    g_xs_limits_on = g_instr_budget || g_wall_budget_ms || g_mem_budget;
+}
+
 void xs_limits_reset(void) {
     g_instr_used    = 0;
     g_wall_start_ns = (g_wall_budget_ms > 0) ? monotonic_ns() : 0;
@@ -99,20 +105,24 @@ void xs_limits_clear(void) {
     g_instr_budget   = 0;
     g_wall_budget_ms = 0;
     g_mem_budget     = 0;
+    limits_update_on();
     xs_limits_reset();
 }
 
 void xs_limits_set_instructions(uint64_t budget) {
     g_instr_budget = budget;
+    limits_update_on();
 }
 
 void xs_limits_set_wall_time_ms(uint64_t ms) {
     g_wall_budget_ms = ms;
     g_wall_start_ns  = (ms > 0) ? monotonic_ns() : 0;
+    limits_update_on();
 }
 
 void xs_limits_set_memory_bytes(size_t bytes) {
     g_mem_budget = bytes;
+    limits_update_on();
 }
 
 uint64_t xs_limits_get_instructions_budget(void) { return g_instr_budget; }

@@ -102,8 +102,11 @@ void value_free_singletons(void) {
 Value *xs_null(void) { return value_incref(XS_NULL_VAL); }
 Value *xs_bool(int b) { return value_incref(b ? XS_TRUE_VAL : XS_FALSE_VAL); }
 
-Value *xs_int(int64_t i) {
-    if (xs_fits_smi(i)) return xs_int_to_smi(i);
+Value *(xs_int)(int64_t i) {
+    return xs_int_inl(i);
+}
+
+Value *xs_int_boxed(int64_t i) {
     Value *v = val_alloc(XS_INT);
     v->i = i;
     return v;
@@ -124,6 +127,28 @@ Value *xs_duration(int64_t ns) {
 Value *xs_str(const char *s) {
     Value *v = val_alloc(XS_STR);
     v->s = xs_strdup(s ? s : "");
+    return v;
+}
+
+Value *xs_str_take(char *buf) {
+    Value *v = val_alloc(XS_STR);
+    v->s = buf;
+    return v;
+}
+
+/* a + b as a new string, one allocation and one copy. Non-strings are
+   formatted the way str() would. */
+Value *xs_str_cat(Value *a, Value *b) {
+    char *af = NULL, *bf = NULL;
+    const char *as = VAL_TAG(a) == XS_STR && a->s ? a->s : (af = value_str(a));
+    const char *bs = VAL_TAG(b) == XS_STR && b->s ? b->s : (bf = value_str(b));
+    size_t la = strlen(as), lb = strlen(bs);
+    char *buf = xs_malloc(la + lb + 1);
+    memcpy(buf, as, la);
+    memcpy(buf + la, bs, lb + 1);
+    free(af); free(bf);
+    Value *v = val_alloc(XS_STR);
+    v->s = buf;
     return v;
 }
 
@@ -207,9 +232,8 @@ Value *xs_regex(const char *pattern) {
 }
 
 // refcount
-Value *value_incref(Value *v) {
-    if (v && !xs_is_smi(v)) v->refcount++;
-    return v;
+Value *(value_incref)(Value *v) {
+    return value_incref_inl(v);
 }
 
 static void free_value(Value *v) {
@@ -354,10 +378,12 @@ static void free_value(Value *v) {
     val_free(v);
 }
 
-void value_decref(Value *v) {
-    if (!v || xs_is_smi(v)) return;
-    v->refcount--;
-    if (v->refcount <= 0) free_value(v);
+void (value_decref)(Value *v) {
+    value_decref_inl(v);
+}
+
+void value_free_slow(Value *v) {
+    free_value(v);
 }
 
 /* Tag-level "is this thing callable" predicate. Centralises the set of
@@ -1035,70 +1061,105 @@ void array_free(XSArray *a) {
     free(a);
 }
 
-/* map: open addressing, string keys */
-#define MAP_LOAD_MAX 0.7
+/* map: open addressing with linear probing over a power-of-two table,
+   string keys. Each bucket keeps its key's hash, so probing compares
+   hashes first and only then strings (and not even those when the
+   caller passes the same key pointer the map holds). */
+
+/* one zeroed block: keys[cap] vals[cap] hashes[cap] order[cap] (order
+   never needs more than cap entries since len stays under cap) */
+static void map_alloc_tables(XSMap *m, int cap) {
+    size_t ptrs = (size_t)cap * (sizeof(char*) + sizeof(Value*));
+    char *block = xs_calloc(1, ptrs + (size_t)cap * (sizeof(uint32_t) + sizeof(int)));
+    m->cap    = cap;
+    m->keys   = (char**)block;
+    m->vals   = (Value**)(m->keys + cap);
+    m->hashes = (uint32_t*)(block + ptrs);
+    m->order  = (int*)(m->hashes + cap);
+}
 
 XSMap *map_new(void) {
     XSMap *m = xs_calloc(1, sizeof(XSMap));
     m->refcount = 1;
-    m->cap  = 8;
-    m->keys = xs_calloc(m->cap, sizeof(char*));
-    m->vals = xs_calloc(m->cap, sizeof(Value*));
-    m->order_cap = 8;
-    m->order = xs_calloc(m->order_cap, sizeof(int));
+    map_alloc_tables(m, 8);
     return m;
 }
 
-static uint32_t hash_str(const char *s) {
+void map_free_storage(XSMap *m) {
+    if (!m) return;
+    free(m->keys);
+    free(m);
+}
+
+static inline uint32_t hash_str(const char *s) {
     uint32_t h = 5381;
     unsigned char c;
     while ((c = (unsigned char)*s++)) h = ((h << 5) + h) + c;
     return h;
 }
 
+static inline int key_eq(const char *a, const char *b) {
+    return a == b || strcmp(a, b) == 0;
+}
+
+/* bucket holding k, or -1 */
+static inline int map_find(XSMap *m, const char *k, uint32_t h) {
+    uint32_t mask = (uint32_t)m->cap - 1;
+    uint32_t idx = h & mask;
+    for (int tries = 0; tries < m->cap; tries++) {
+        const char *bk = m->keys[idx];
+        if (!bk) return -1;
+        if (m->hashes[idx] == h && key_eq(bk, k)) return (int)idx;
+        idx = (idx + 1) & mask;
+    }
+    return -1;
+}
+
+/* first empty bucket on k's probe path; the table always has room */
+static inline uint32_t map_free_slot(XSMap *m, uint32_t h) {
+    uint32_t mask = (uint32_t)m->cap - 1;
+    uint32_t idx = h & mask;
+    while (m->keys[idx]) idx = (idx + 1) & mask;
+    return idx;
+}
+
 static void map_grow(XSMap *m) {
     int   old_cap  = m->cap;
     char  **old_k  = m->keys;
     Value **old_v  = m->vals;
-    int   *old_order = m->order;
-    int    old_len = m->len;
-    m->cap  = old_cap * 2;
-    m->keys = xs_calloc(m->cap, sizeof(char*));
-    m->vals = xs_calloc(m->cap, sizeof(Value*));
-    m->len  = 0;
-    /* Reinsert in original insertion order so the new bucket indices
-       end up appended to m->order in the same sequence. The order[]
-       buffer itself can be reused -- map_set rebuilds it. */
-    m->order = xs_calloc(m->order_cap, sizeof(int));
-    for (int oi = 0; oi < old_len; oi++) {
-        int bi = old_order[oi];
-        if (!old_k[bi]) continue;
-        map_set(m, old_k[bi], old_v[bi]);
-        free(old_k[bi]);
-        value_decref(old_v[bi]);
+    uint32_t *old_h = m->hashes;
+    int   *old_o   = m->order;
+    map_alloc_tables(m, old_cap * 2);
+    /* move every entry over as it is (no copies, no rehashing), keeping
+       the insertion order: order[] just gets the new bucket numbers */
+    int n = 0;
+    for (int oi = 0; oi < m->len; oi++) {
+        int bi = old_o[oi];
+        if (bi < 0 || bi >= old_cap || !old_k[bi]) continue;
+        uint32_t ni = map_free_slot(m, old_h[bi]);
+        m->keys[ni] = old_k[bi];
+        m->vals[ni] = old_v[bi];
+        m->hashes[ni] = old_h[bi];
+        m->order[n++] = (int)ni;
     }
+    m->len = n;
     free(old_k);
-    free(old_v);
-    free(old_order);
 }
 
 void map_set(XSMap *m, const char *k, Value *v) {
-    if ((double)m->len / m->cap > MAP_LOAD_MAX) map_grow(m);
-    uint32_t idx = hash_str(k) % (uint32_t)m->cap;
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], k) == 0) {
-            value_decref(m->vals[idx]);
-            m->vals[idx] = value_incref(v);
-            return;
-        }
-        idx = (idx + 1) % (uint32_t)m->cap;
+    if ((m->len + 1) * 10 > m->cap * 7) map_grow(m);
+    uint32_t h = hash_str(k);
+    int at = map_find(m, k, h);
+    if (at >= 0) {
+        Value *old = m->vals[at];
+        m->vals[at] = value_incref(v);
+        value_decref(old);
+        return;
     }
+    uint32_t idx = map_free_slot(m, h);
     m->keys[idx] = xs_strdup(k);
     m->vals[idx] = value_incref(v);
-    if (m->len >= m->order_cap) {
-        m->order_cap = m->order_cap > 0 ? m->order_cap * 2 : 8;
-        m->order = xs_realloc(m->order, m->order_cap * sizeof(int));
-    }
+    m->hashes[idx] = h;
     m->order[m->len] = (int)idx;
     m->len++;
 }
@@ -1110,14 +1171,16 @@ void map_take(XSMap *m, const char *k, Value *v) {
 
 Value *map_get(XSMap *m, const char *k) {
     if (!m) return NULL;
-    uint32_t idx = hash_str(k) % (uint32_t)m->cap;
-    int tries = 0;
-    while (m->keys[idx] && tries < m->cap) {
-        if (strcmp(m->keys[idx], k) == 0) return m->vals[idx];
-        idx = (idx + 1) % (uint32_t)m->cap;
-        tries++;
-    }
-    return NULL;
+    int at = map_find(m, k, hash_str(k));
+    return at >= 0 ? m->vals[at] : NULL;
+}
+
+uint32_t map_hash_key(const char *k) { return hash_str(k); }
+
+Value *map_get_hashed(XSMap *m, const char *k, uint32_t h) {
+    if (!m) return NULL;
+    int at = map_find(m, k, h);
+    return at >= 0 ? m->vals[at] : NULL;
 }
 
 /* Same lookup as map_get, but also records the bucket index that held
@@ -1127,43 +1190,49 @@ Value *map_get(XSMap *m, const char *k) {
 Value *map_get_at(XSMap *m, const char *k, int *bucket_out) {
     if (bucket_out) *bucket_out = -1;
     if (!m) return NULL;
-    uint32_t idx = hash_str(k) % (uint32_t)m->cap;
-    int tries = 0;
-    while (m->keys[idx] && tries < m->cap) {
-        if (strcmp(m->keys[idx], k) == 0) {
-            if (bucket_out) *bucket_out = (int)idx;
-            return m->vals[idx];
-        }
-        idx = (idx + 1) % (uint32_t)m->cap;
-        tries++;
-    }
-    return NULL;
+    int at = map_find(m, k, hash_str(k));
+    if (at < 0) return NULL;
+    if (bucket_out) *bucket_out = at;
+    return m->vals[at];
 }
 
 int map_has(XSMap *m, const char *k) { return map_get(m, k) != NULL; }
 
 void map_del(XSMap *m, const char *k) {
     if (!m) return;
-    uint32_t idx = hash_str(k) % (uint32_t)m->cap;
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], k) == 0) {
-            free(m->keys[idx]);
-            value_decref(m->vals[idx]);
-            m->keys[idx] = NULL;
-            m->vals[idx] = NULL;
-            /* Drop this slot from order[]. Linear scan is fine for
-               typical map sizes; preserves the relative order of the
-               remaining keys. */
-            for (int oi = 0; oi < m->len; oi++) {
-                if (m->order[oi] == (int)idx) {
-                    for (int j = oi; j + 1 < m->len; j++) m->order[j] = m->order[j + 1];
-                    break;
-                }
-            }
-            m->len--;
-            return;
+    int at = map_find(m, k, hash_str(k));
+    if (at < 0) return;
+    free(m->keys[at]);
+    value_decref(m->vals[at]);
+    m->keys[at] = NULL;
+    m->vals[at] = NULL;
+    /* Drop this slot from order[]. Linear scan is fine for typical map
+       sizes; preserves the relative order of the remaining keys. */
+    for (int oi = 0; oi < m->len; oi++) {
+        if (m->order[oi] == at) {
+            for (int j = oi; j + 1 < m->len; j++) m->order[j] = m->order[j + 1];
+            break;
         }
-        idx = (idx + 1) % (uint32_t)m->cap;
+    }
+    m->len--;
+    /* The entries after the hole in the same run were placed past it;
+       move each one back to the first free bucket on its probe path,
+       or a lookup would stop at the hole and miss them. */
+    uint32_t mask = (uint32_t)m->cap - 1;
+    uint32_t j = ((uint32_t)at + 1) & mask;
+    while (m->keys[j]) {
+        uint32_t ni = m->hashes[j] & mask;
+        while (ni != j && m->keys[ni]) ni = (ni + 1) & mask;
+        if (ni != j) {
+            m->keys[ni] = m->keys[j];
+            m->vals[ni] = m->vals[j];
+            m->hashes[ni] = m->hashes[j];
+            m->keys[j] = NULL;
+            m->vals[j] = NULL;
+            for (int oi = 0; oi < m->len; oi++)
+                if (m->order[oi] == (int)j) { m->order[oi] = (int)ni; break; }
+        }
+        j = (j + 1) & mask;
     }
 }
 
@@ -1189,10 +1258,7 @@ void map_free(XSMap *m) {
         free(m->keys[i]);
         value_decref(m->vals[i]);
     }
-    free(m->keys);
-    free(m->vals);
-    free(m->order);
-    free(m);
+    map_free_storage(m);
 }
 
 /* func */
