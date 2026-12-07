@@ -39,6 +39,20 @@ bash tests/adversarial/run.sh
 Before you open a PR, `make test-asan` should be clean. CI will run it
 anyway, but catching sanitizer reports locally is faster.
 
+## Don't make it slower
+
+```
+make perf-gate   # needs valgrind
+```
+
+This counts the instructions each workload in `benchmarks/gate/` takes
+on all three backends, with your tree and with HEAD, and fails if
+anything got more than 1% more expensive or the backends stop agreeing.
+Counts are exact, so CI runs the same check against the previous commit
+and it blocks the merge. If your change has to cost something (a
+correctness fix, usually), say so in the PR. More in
+`benchmarks/README.md`.
+
 ## Fuzz the parser
 
 ```
@@ -102,7 +116,7 @@ Grep `TODO` and `FIXME` in `src/` for 60+ starting points.
 ## Opening a PR
 
 1. Fork, branch from `main`.
-2. `make test-asan` locally.
+2. `make test-asan` and `make perf-gate` locally.
 3. Open the PR against `main`. The CI pipeline runs the default suite
    on Linux / macOS / Windows plus an ASan + UBSan job; wait for it.
 4. If you're changing a backend, run `make test-diff` and paste the

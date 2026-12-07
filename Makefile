@@ -245,7 +245,7 @@ BUILD_DIR = build/obj
 OBJS = $(SRCS:%.c=$(BUILD_DIR)/%.o)
 
 # Targets
-.PHONY: all clean debug release test test-unit test-e2e test-negative test-property test-golden test-regression test-conformance test-all install wasm wasm-browser bench bench-compare ios ios-device ios-sim ios-sim-arm64 android android-clean android-print-triple esp32 esp32-component sync-version _sweep_root
+.PHONY: all clean debug release test test-unit test-e2e test-negative test-property test-golden test-regression test-conformance test-all install wasm wasm-browser bench perf-gate ios ios-device ios-sim ios-sim-arm64 android android-clean android-print-triple esp32 esp32-component sync-version _sweep_root
 
 all: _sweep_root $(TARGET)
 
@@ -311,16 +311,17 @@ test: $(TARGET)
 	@bash tests/run-all.sh
 
 # Cross-runtime benchmark: times each bench under xs (interp/vm/jit)
-# plus python3, node, and go (any missing runtime is skipped). Writes
-# results.json with the best-of-N wall times; CI uses it to guard
-# regressions against the committed baseline.
+# plus python3, node, and go (any missing runtime is skipped) and writes
+# results.json with the best-of-N wall times. For looking at, not gating.
 bench: $(TARGET)
 	@bash benchmarks/run.sh
 
-# Detect perf regressions against benchmarks/baseline.json. Exits non-zero
-# if any numeric shrinks or grows by more than $$TOLERANCE (default 25%).
-bench-compare: bench
-	@python3 benchmarks/compare.py benchmarks/baseline.json benchmarks/results.json
+# Instruction counts of benchmarks/gate/*.xs on every backend, this tree
+# against BASE (default HEAD, so: your uncommitted work). Fails on more
+# than TOLERANCE (default 0.01) extra work anywhere. Needs valgrind.
+BASE ?= HEAD
+perf-gate: $(TARGET)
+	@bash benchmarks/gate.sh $(BASE)
 
 # Unit tests: isolated C tests that exercise compiler internals (lexer,
 # parser, sema, vm) without going through the full `xs` binary. Each

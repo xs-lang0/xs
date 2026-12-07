@@ -1,23 +1,67 @@
 # XS benchmarks
 
-Cross-runtime benchmark suite comparing xs (interpreter, bytecode VM,
-tier-2 JIT) against CPython, Node.js, and Go on a fixed workload set.
+Two different things live here.
 
-## Running
+## The perf gate
+
+`make perf-gate` is what keeps xs from getting slower. It runs every
+workload in `gate/` on `--interp`, `--vm` and `--jit` under valgrind's
+cachegrind and counts the instructions each one takes, once with `./xs`
+and once with a binary built from a base commit. It fails if:
+
+- any workload on any backend takes more than 1% more instructions
+  than on the base, or
+- the three backends print different things for the same workload.
+
+Instruction counts are exact and come out the same on every run, so the
+gate can be strict where wall-clock timing can't (shared CI runners
+easily vary by 20%). CI runs it on every push and pull request against
+the commit before, and puts the table in the run summary.
 
 ```sh
-make bench            # run everything, write results.json
-make bench-compare    # run + diff against baseline, fail on regression
+make perf-gate                    # this tree vs HEAD (your uncommitted work)
+make perf-gate BASE=origin/main   # vs any commit
+TOLERANCE=0.005 make perf-gate    # stricter
+GATE_ONLY=maps make perf-gate     # one workload
+BASE_XS=../old/xs bash benchmarks/gate.sh   # vs a binary you already have
 ```
 
-Environment knobs:
+The base is built in `build/perf-base` (a throwaway git worktree). When
+the base prints something else for a workload, say because it had a bug
+that has since been fixed, that row is shown but not compared, since the
+two binaries did different work.
 
-- `REPS=N`       wall-time is best-of-N (default 5)
-- `WARMUP=N`    warmup iterations per bench (default 1)
-- `TOLERANCE=X` allowed slowdown before `bench-compare` fails
-                (default 0.25 = 25%)
+| workload    | leans on                                           |
+|-------------|----------------------------------------------------|
+| `calls`     | recursion, deep tail-ish recursion                 |
+| `loops`     | while / for-range integer loops                    |
+| `floats`    | float arithmetic                                   |
+| `arrays`    | push, index, nested loops over arrays              |
+| `strings`   | concatenation, interpolation, split, join          |
+| `text`      | one long string grown by `+`, split/join, sha256   |
+| `maps`      | insert, lookup, update, delete, iteration          |
+| `closures`  | captured variables, higher-order calls             |
+| `objects`   | structs, impl methods, field access                |
+| `control`   | match, try/catch, break/continue                   |
+| `startup`   | an almost empty program                            |
 
-## Benches
+If a change has to cost instructions (a correctness fix, say), the gate
+will flag it; say why in the PR. If you speed something up, the next
+change is measured against the faster number, so gains stick.
+
+When adding a workload, keep it small (it runs six times under
+valgrind), put the work inside functions, and make sure it prints the
+same thing on all three backends.
+
+## Cross-runtime timings
+
+`make bench` times the `bench_*` programs under xs (interp, vm, jit),
+CPython, Node.js and Go (any runtime missing from PATH is skipped) and
+writes a markdown table plus `results.json`. It's for seeing where xs
+stands, not for gating.
+
+- `REPS=N`    wall time is best-of-N (default 5)
+- `WARMUP=N`  warmup runs per bench (default 1)
 
 | file                  | what                                    |
 |-----------------------|-----------------------------------------|
@@ -29,18 +73,3 @@ Environment knobs:
 | `bench_strings.*`     | build, split, and upper-case 500 words  |
 | `bench_hash.*`        | sha-256 a 55 KB buffer 50 times         |
 | `bench_startup.*`     | process spawn + `println "hi"`          |
-
-Each bench has an `xs`, `py`, `js`, and `go` port that do the same
-work. Any runtime missing from PATH is skipped.
-
-## Baseline
-
-`baseline.json` holds the committed reference numbers. Update it with:
-
-```sh
-make bench
-cp benchmarks/results.json benchmarks/baseline.json
-git commit -m "bench: new baseline"
-```
-
-CI reads it to fail PRs that regress xs timings beyond `TOLERANCE`.

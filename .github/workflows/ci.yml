@@ -8,6 +8,33 @@ on:
     branches: [main]
 
 jobs:
+  # Counts instructions (cachegrind) rather than timing, so it is exact on
+  # shared runners and can block: more than 1% extra work on any gate
+  # workload or backend, compared with the commit before, fails the build.
+  perf:
+    if: "!startsWith(github.ref, 'refs/tags/')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install valgrind
+        run: sudo apt-get update -qq && sudo apt-get install -y valgrind
+
+      - name: Build
+        run: make -j4
+
+      - name: Perf gate
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            base=$(git merge-base HEAD origin/${{ github.base_ref }})
+          else
+            base=${{ github.event.before }}
+            git cat-file -e "$base" 2>/dev/null || base=HEAD~1
+          fi
+          make perf-gate BASE="$base"
+
   linux:
     if: "!startsWith(github.ref, 'refs/tags/')"
     runs-on: ubuntu-latest
@@ -32,16 +59,6 @@ jobs:
         with:
           node-version: 20
       - run: bash tests/test_transpiler_diff.sh
-
-      - name: Performance baseline guard
-        continue-on-error: true
-        run: |
-          # Re-run benches against benchmarks/baseline.json. Reports
-          # regressions but does not fail CI: shared runners are too
-          # noisy on the sub-millisecond startup bench to make this
-          # blocking. Local `make bench-compare` (with TOLERANCE=0.25)
-          # is the gate for actual regressions.
-          make bench-compare TOLERANCE=2.0 || true
 
       - name: Fuzz (short budget)
         id: fuzz

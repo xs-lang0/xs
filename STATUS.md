@@ -7,7 +7,7 @@ release number, check `git tag` or `xs --version`.
 
 The bytecode VM is the default backend. Bare `xs file.xs` runs on the
 VM; pass `--interp` to force the tree-walker, `--jit` to use the
-tier-2 JIT. The VM passes the full test suite and is ~4-9x faster
+tier-2 JIT. The VM passes the full test suite and is ~4-5x faster
 than the tree-walk interpreter on compute-heavy code. Programs that
 register `plugin.runtime.after_eval` hooks auto-fall back to the
 interpreter.
@@ -120,8 +120,14 @@ Recursive calls stay in native code through a small dispatcher
 `XSProto.jit_entry` cache.
 
 Supported opcodes (from `op_supported` in `src/jit/ra_lower.c`):
-the full bytecode set, modulo the `OP_STORE_GLOBAL` write of a local
-captured by an inner closure (shadow-model guard). Control-flow ops
+the full bytecode set. Locals live in registers, except the ones an
+inner closure captures: those stay in the frame and their loads and
+stores go through `vm_step_jit`, so the closure and the compiled code
+always see the same value. A function that contains `try`/`catch`
+still runs on the VM (the functions it calls compile as usual): an
+error raised inside a C helper that compiled code calls directly is
+only noticed at the next VM step, which is too late to enter the
+handler at the right point. Control-flow ops
 (`OP_YIELD`, `OP_THROW`, `OP_AWAIT`, `OP_SPAWN`, the `OP_EFFECT_*`
 family, a `try`'s `finally`) and the actor / module / kwarg / import
 set lower through the `vm_step_jit` deopt trampoline rather than full
@@ -151,16 +157,27 @@ Observed numbers on a Linux x86-64 box:
 
 | Workload              | `--vm`  | `--jit` | gcc -O2 | node  |
 |-----------------------|---------|---------|---------|-------|
-| fib(30)               |  210 ms |   20 ms |   <1 ms | 110 ms |
-| fib(35)               | 2320 ms |  520 ms |   80 ms | 210 ms |
-| 10M-iter `while` sum  |  640 ms |  110 ms |   20 ms | 110 ms |
-| 1M-iter `while` sum   |   60 ms |   10 ms |   <1 ms | 110 ms |
+| fib(30)               |  133 ms |   33 ms |    2 ms |  77 ms |
+| fib(35)               | 1489 ms |  358 ms |   14 ms | 139 ms |
+| 10M-iter `while` sum  |  293 ms |   74 ms |    4 ms |  79 ms |
+| 1M-iter `while` sum   |   32 ms |   10 ms |    1 ms |  72 ms |
 
-The JIT is 5-8x faster than `--vm`, beats Node on every loop, and
-matches or beats Node on short recursion; the V8 gap only opens up on
-heavy recursion where cross-call inlining pays off. `bash tests/run.sh`
+Wall time, best of five, process startup included. The JIT is 3-4x
+faster than `--vm`, edges out Node on loops and short recursion, and
+falls behind on deep recursion, where V8's cross-call inlining pays
+off. `bash tests/run.sh`
 runs every test through `--jit` alongside `--interp` and `--vm` and
 diffs the three outputs.
+
+## Performance tracking
+
+`make perf-gate` counts the instructions (valgrind's cachegrind) that a
+fixed set of workloads in `benchmarks/gate/` takes on `--interp`, `--vm`
+and `--jit`, for the working tree and for a base commit, and fails if
+anything needs more than 1% more or the backends print different
+things. CI runs it against the previous commit on every push and pull
+request, so a slowdown on any backend blocks the change the same way a
+failing test does. `benchmarks/README.md` has the details.
 
 ## C Transpiler
 

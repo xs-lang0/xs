@@ -5,6 +5,7 @@
 /xs_*
 *.wasm
 /core
+/build/
 /editors/vscode/node_modules
 /editors/vscode/.xs_history
 /fuzz_parser
