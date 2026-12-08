@@ -8204,6 +8204,63 @@ static void emit_rt_val_eq(WasmBuf *body) {
     buf_byte(body, OP_I32_EQ);
     buf_byte(body, OP_IF);
     buf_byte(body, WASM_TYPE_VOID);
+    /* Structs: [n_fields, name, field0, ...]. Same type name and the
+       same values, compared slot by slot from the name on. */
+    emit_local_get(body, atag);
+    emit_i32(body, TAG_STRUCT);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_I32);
+    emit_local_tee(body, aptr);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_set(body, alen);
+    emit_local_get(body, 1);
+    emit_call(body, RT_VAL_I32);
+    emit_local_tee(body, bptr);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_set(body, blen);
+    emit_local_get(body, alen);
+    emit_local_get(body, blen);
+    buf_byte(body, OP_I32_EQ);
+    emit_local_set(body, eq);
+    emit_i32(body, 0);
+    emit_local_set(body, i);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP);  buf_byte(body, WASM_TYPE_VOID);
+    /* done when a slot differed or all n_fields + 1 were compared */
+    emit_local_get(body, eq);
+    buf_byte(body, OP_I32_EQZ);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    emit_local_get(body, i);
+    emit_local_get(body, alen);
+    buf_byte(body, OP_I32_GT_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    for (int side = 0; side < 2; side++) {
+        emit_local_get(body, side ? bptr : aptr);
+        emit_i32(body, 4);
+        buf_byte(body, OP_I32_ADD);
+        emit_local_get(body, i);
+        emit_i32(body, 4);
+        buf_byte(body, OP_I32_MUL);
+        buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    }
+    emit_call(body, RT_VAL_EQ);
+    emit_call(body, RT_VAL_TRUTHY);
+    emit_local_set(body, eq);
+    emit_local_get(body, i);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, i);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    emit_i32(body, TAG_BOOL);
+    emit_local_get(body, eq);
+    emit_call(body, RT_VAL_NEW);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
     /* String / bigint: byte-walk on the length-prefixed payload. The
        value cell layout is identical (payload=data ptr, extra=len), so
        a single branch covers both. */
