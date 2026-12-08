@@ -1737,7 +1737,7 @@ println(d.speak())               -- Rex says woof
 println(d.fetch())               -- Rex fetches the ball
 ```
 
-Subclasses call `super.init(...)` to initialize parent fields. Methods can be overridden.
+Subclasses call `super.init(...)` to initialize parent fields. Methods can be overridden, and an override reaches the one it replaces with `super.method(...)`: `super` is the parent of the class the method is written in, so each level of a longer chain can pass a call on to the next. `.clone()` copies an instance: a new object of the same class whose fields start out with the same values.
 
 ### Fields with Defaults
 

@@ -4906,6 +4906,8 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    }\n");
     sb_add(&s, "    const f = o[m];\n");
     sb_add(&s, "    if (typeof f === 'function') return f.apply(o, args);\n");
+    sb_add(&s, "    if ((m === 'clone' || m === 'copy') && typeof o === 'object')\n"
+               "        return Object.assign(Object.create(Object.getPrototypeOf(o)), o);\n");
     sb_add(&s, "    throw new TypeError(\"no method '\" + m + \"' on \" + typeof o);\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_resume = (v) => v;\n");

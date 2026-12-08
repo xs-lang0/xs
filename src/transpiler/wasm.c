@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "core/xs_compat.h"
+#include "transpiler/classes.h"
 #include "transpiler/wasm.h"
 #include "core/lexer.h"
 #include "core/parser.h"
@@ -404,7 +405,8 @@ static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
 
 #define RT_MAP_DEL       (NUM_IMPORTS + 94)
 #define RT_ARR_REMOVE    (NUM_IMPORTS + 95)
-#define NUM_RT_FUNCS     96
+#define RT_CLONE         (NUM_IMPORTS + 96)
+#define NUM_RT_FUNCS     97
 #define USER_FUNC_BASE   (NUM_IMPORTS + NUM_RT_FUNCS)
 
 /* ========================================================================
@@ -1616,6 +1618,11 @@ static void emit_struct_field_access(WasmBuf *code, CompilerCtx *ctx, int obj_lo
 static char *g_wasm_class_names[WASM_MAX_CLASS_NAMES];
 static Node *g_wasm_class_decls[WASM_MAX_CLASS_NAMES];
 static int g_wasm_n_class_names = 0;
+static int wasm_is_class_name(const char *name) {
+    for (int i = 0; i < g_wasm_n_class_names; i++)
+        if (strcmp(g_wasm_class_names[i], name) == 0) return 1;
+    return 0;
+}
 
 /* "struct" / "class" / "enum" when `name` is a type declared in the
    program, else NULL */
@@ -1653,6 +1660,37 @@ static int wasm_method_takes_self(CompilerCtx *ctx, int fn_idx) {
     if (fn->fn_decl.params.len == 0) return 0;
     const char *p0 = fn->fn_decl.params.items[0].name;
     return p0 && strcmp(p0, "self") == 0;
+}
+
+/* Method names arrays, strings, maps or numbers have too. A type that
+   defines one of these doesn't take it over for everything else. */
+static int wasm_is_builtin_method(const char *m) {
+    static const char *names[] = {
+        "len", "size", "push", "pop", "append", "insert", "remove", "delete",
+        "keys", "values", "entries", "items", "contains", "has", "get", "set",
+        "map", "filter", "reduce", "fold", "each", "for_each", "find",
+        "find_index", "index_of", "any", "all", "join", "split", "trim",
+        "upper", "lower", "to_upper", "to_lower", "replace", "starts_with",
+        "ends_with", "slice", "first", "last", "sort", "sort_by", "reverse",
+        "sum", "min", "max", "concat", "extend", "clone", "copy", "is_empty",
+        "clear", "merge", "zip", "take", "skip", "flat", "flatten", "flat_map",
+        "unique", "count", "fill", "repeat", "chars", "bytes", "lines", "abs",
+        "floor", "ceil", "round", "sqrt", "pow", "send", "recv", "next",
+        "enumerate", "chunks", "partition", "group_by", "to_str", "to_int",
+        "to_float", "unwrap", "unwrap_or", "is_ok", "is_err", NULL
+    };
+    for (int i = 0; names[i]; i++) if (strcmp(names[i], m) == 0) return 1;
+    return 0;
+}
+
+/* set while compiling the built-in side of a method call whose user-type
+   side has been handled: the next METHOD_CALL skips user methods */
+static int g_wasm_builtin_call = 0;
+static int g_wasm_mcall_ctr = 0;
+
+/* the arguments on the stack: what the method takes, whatever was passed */
+static int wasm_method_args(CompilerCtx *ctx, MethodEntry *e) {
+    return e->n_params - (wasm_method_takes_self(ctx, e->fn_idx) ? 1 : 0);
 }
 
 /* Leave the function if an error is in flight (see compile_stmt). */
@@ -3261,9 +3299,23 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
            name need runtime dispatch by the receiver's struct tag (or
            class instance type, stored alongside the value). A single
            registered impl can call directly. */
-        if (ctx->methods) {
+        int builtin_call = g_wasm_builtin_call;
+        g_wasm_builtin_call = 0;
+        if (ctx->methods && !builtin_call) {
             int n_matches = method_table_count_for(ctx->methods, method);
-            if (n_matches == 1) {
+            /* one type has it, but so do arrays or strings or ...: look at
+               the receiver first (an enum's values can't be told apart) */
+            int look = 0;
+            if (wasm_is_builtin_method(method)) {
+                for (int k = 0; k < ctx->methods->count; k++) {
+                    MethodEntry *e = &ctx->methods->items[k];
+                    if (strcmp(e->method_name, method) == 0 && e->struct_name &&
+                        (wasm_is_class_name(e->struct_name) ||
+                         struct_layouts_find(ctx->structs, e->struct_name) >= 0))
+                        look = 1;
+                }
+            }
+            if (n_matches == 1 && !look) {
                 /* Find the one entry. */
                 MethodEntry *only = NULL;
                 for (int k = 0; k < ctx->methods->count; k++) {
@@ -3273,25 +3325,33 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 }
                 compile_expr(node->method_call.obj, code, locals, ctx);
                 if (!wasm_method_takes_self(ctx, only->fn_idx)) buf_byte(code, OP_DROP);
-                for (int i = 0; i < nargs; i++)
+                int want = wasm_method_args(ctx, only);
+                for (int i = 0; i < nargs; i++) {
                     compile_expr(node->method_call.args.items[i], code, locals, ctx);
+                    if (i >= want) buf_byte(code, OP_DROP);
+                }
+                for (int i = nargs; i < want; i++) emit_null(code);
                 emit_call(code, USER_FUNC_BASE + only->fn_idx);
                 break;
             }
-            if (n_matches > 1) {
+            if (n_matches > 1 || (n_matches == 1 && look)) {
                 /* Runtime dispatch: load the receiver, read its embedded
                    type-name string (data_ptr + 4 for struct values, or
                    "name" map field for class instances), then chain
                    string-equality checks against each impl's struct
                    name. The default-method branch (struct_name=NULL)
                    fires only when nothing else matches. */
-                int recv_local = locals_add(locals, "__mrecv");
+                int mid = g_wasm_mcall_ctr++;
+                char recv_name[40], arg_name[40];
+                snprintf(recv_name, sizeof recv_name, "__mrecv%d", mid);
+                int recv_local = locals_add(locals, recv_name);
                 compile_expr(node->method_call.obj, code, locals, ctx);
                 emit_local_set(code, recv_local);
                 /* Stash args in locals so each branch reuses them */
                 int arg_locals[16];
                 for (int i = 0; i < nargs && i < 16; i++) {
-                    arg_locals[i] = locals_add(locals, "__marg");
+                    snprintf(arg_name, sizeof arg_name, "__marg%d_%d", mid, i);
+                    arg_locals[i] = locals_add(locals, arg_name);
                     compile_expr(node->method_call.args.items[i], code, locals, ctx);
                     emit_local_set(code, arg_locals[i]);
                 }
@@ -3358,7 +3418,11 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     emit_call(code, RT_VAL_TRUTHY);
                     buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
                     if (wasm_method_takes_self(ctx, e->fn_idx)) emit_local_get(code, recv_local);
-                    for (int i = 0; i < nargs; i++) emit_local_get(code, arg_locals[i]);
+                    int want = wasm_method_args(ctx, e);
+                    for (int i = 0; i < want; i++) {
+                        if (i < nargs && i < 16) emit_local_get(code, arg_locals[i]);
+                        else emit_null(code);
+                    }
                     emit_call(code, USER_FUNC_BASE + e->fn_idx);
                     buf_byte(code, OP_ELSE);
                     open++;
@@ -3366,8 +3430,28 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 /* Default branch (trait default if any, else null) */
                 if (n_defaults > 0) {
                     if (wasm_method_takes_self(ctx, defaults[0]->fn_idx)) emit_local_get(code, recv_local);
-                    for (int i = 0; i < nargs; i++) emit_local_get(code, arg_locals[i]);
+                    int want = wasm_method_args(ctx, defaults[0]);
+                    for (int i = 0; i < want; i++) {
+                        if (i < nargs && i < 16) emit_local_get(code, arg_locals[i]);
+                        else emit_null(code);
+                    }
                     emit_call(code, USER_FUNC_BASE + defaults[0]->fn_idx);
+                } else if (look) {
+                    Node *call = node_new(NODE_METHOD_CALL, node->span);
+                    Node *id = node_new(NODE_IDENT, span_zero());
+                    id->ident.name = xs_strdup(recv_name);
+                    call->method_call.obj = id;
+                    call->method_call.method = xs_strdup(method);
+                    call->method_call.args = nodelist_new();
+                    for (int i = 0; i < nargs && i < 16; i++) {
+                        snprintf(arg_name, sizeof arg_name, "__marg%d_%d", mid, i);
+                        Node *a = node_new(NODE_IDENT, span_zero());
+                        a->ident.name = xs_strdup(arg_name);
+                        nodelist_push(&call->method_call.args, a);
+                    }
+                    g_wasm_builtin_call = 1;
+                    compile_expr(call, code, locals, ctx);
+                    g_wasm_builtin_call = 0;
                 } else {
                     emit_null(code);
                 }
@@ -4061,6 +4145,11 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         if ((strcmp(method, "keys") == 0) && nargs == 0) {
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_call(code, RT_MAP_KEYS);
+            break;
+        }
+        if ((strcmp(method, "clone") == 0 || strcmp(method, "copy") == 0) && nargs == 0) {
+            compile_expr(node->method_call.obj, code, locals, ctx);
+            emit_call(code, RT_CLONE);
             break;
         }
         /* m.remove(k) / m.delete(k) on a map; anything else (an array's
@@ -12141,6 +12230,74 @@ static void emit_rt_map_del(WasmBuf *body) {
     emit_call(body, RT_VAL_NEW);
 }
 
+/* $clone(v) -> a shallow copy of an array, tuple, map (so a class
+   instance too) or struct; anything else is returned as it is. All of
+   them are a block of words led by a count: the capacity in elements
+   (array, tuple) or pairs (map), or the number of fields (struct),
+   then one more word, then the contents. */
+static void emit_rt_clone(WasmBuf *body) {
+    /* local 0=v, 1=dp, 2=tag, 3=words, 4=nd, 5=i */
+    int dp = 1, tag = 2, words = 3, nd = 4, i = 5;
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_TAG);
+    emit_local_set(body, tag);
+    const int tags[4] = { TAG_ARRAY, TAG_TUPLE, TAG_MAP, TAG_STRUCT };
+    for (int k = 0; k < 4; k++) {
+        emit_local_get(body, tag);
+        emit_i32(body, tags[k]);
+        buf_byte(body, OP_I32_EQ);
+        if (k) buf_byte(body, OP_I32_OR);
+    }
+    buf_byte(body, OP_I32_EQZ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_I32);
+    emit_local_tee(body, dp);
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    /* a pair is two words */
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_MAP);
+    buf_byte(body, OP_I32_EQ);
+    emit_i32(body, 1);
+    buf_byte(body, OP_I32_ADD);
+    buf_byte(body, OP_I32_MUL);
+    emit_i32(body, 2);
+    buf_byte(body, OP_I32_ADD);
+    emit_local_tee(body, words);
+    emit_i32(body, 4);
+    buf_byte(body, OP_I32_MUL);
+    emit_call(body, RT_ALLOC);
+    emit_local_set(body, nd);
+    emit_i32(body, 0);
+    emit_local_set(body, i);
+    buf_byte(body, OP_BLOCK); buf_byte(body, WASM_TYPE_VOID);
+    buf_byte(body, OP_LOOP); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, i);
+    emit_local_get(body, words);
+    buf_byte(body, OP_I32_GE_S);
+    buf_byte(body, OP_BR_IF); buf_leb128_u(body, 1);
+    for (int side = 0; side < 2; side++) {
+        emit_local_get(body, side ? dp : nd);
+        emit_local_get(body, i);
+        emit_i32(body, 4); buf_byte(body, OP_I32_MUL);
+        buf_byte(body, OP_I32_ADD);
+    }
+    buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    buf_byte(body, OP_I32_STORE); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+    emit_local_get(body, i);
+    emit_i32(body, 1); buf_byte(body, OP_I32_ADD);
+    emit_local_set(body, i);
+    buf_byte(body, OP_BR); buf_leb128_u(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
+    emit_local_get(body, tag);
+    emit_local_get(body, nd);
+    emit_call(body, RT_VAL_NEW);
+}
+
 /* $arr_remove(arr, i) -> the element at i (negative counts from the
    end), taken out of the array; null when i is out of range */
 static void emit_rt_arr_remove(WasmBuf *body) {
@@ -15618,8 +15775,6 @@ static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
     }
 }
 
-typedef void (*WvFn)(Node **slot, void *ud);
-static void wv_children(Node *n, WvFn f, void *ud);
 typedef struct { FuncInfo *out; int max; FuncMap *funcs; int count; } CollectNestedCtx;
 static void collect_nested_cb(Node **slot, void *ud) {
     CollectNestedCtx *c = ud;
@@ -16104,6 +16259,8 @@ static WasmUseMod *wasm_load_use_module(const char *resolved) {
         free(src); free(path_owned);
         return NULL;
     }
+    { const char *ce = lower_classes(prog);
+      if (ce) fprintf(stderr, "xs --emit wasm: %s: %s not supported on this target\n", resolved, ce); }
     int slot = g_n_wasm_use_mods++;
     g_wasm_use_mods[slot].path       = path_owned;
     g_wasm_use_mods[slot].prog       = prog;
@@ -21531,7 +21688,7 @@ static void wv_arms(MatchArmList *l, WvFn f, void *ud) {
     }
 }
 
-static void wv_children(Node *n, WvFn f, void *ud) {
+void wv_children(Node *n, WvFn f, void *ud) {
 #define WV(x) do { if (x) f(&(x), ud); } while (0)
     if (!n) return;
     switch (VAL_TAG(n)) {
@@ -22130,6 +22287,12 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
        tree as written first; purity_reanalyze afterwards keeps those
        verdicts where lowering hid an effect. */
     purity_analyze(program);
+    const char *cls_err = lower_classes(program);
+    if (cls_err) {
+        fprintf(stderr, "xs --emit wasm: %s not supported on this target. "
+                "Use --vm or --emit js.\n", cls_err);
+        return 1;
+    }
     wasm_pre_lower_collections(program);
     /* Hoist nested actor decls out into top-level classes, boxing the
        upvalues each method references so both directions of the
@@ -22719,6 +22882,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         buf_leb128_u(&sec, 3);
         /* RT_ARR_REMOVE: (i32, i32) -> i32 = type 3 */
         buf_leb128_u(&sec, 3);
+        /* RT_CLONE: (i32) -> i32 = type 2 */
+        buf_leb128_u(&sec, 2);
 
         /* User function type indices - use arity-based types.
            collect_nested already folds the implicit __env parameter into
@@ -23123,6 +23288,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         build_rt_func(&sec, 2, 4, emit_rt_map_del);
         /* 95: RT_ARR_REMOVE (2 params, 5 extras) */
         build_rt_func(&sec, 2, 5, emit_rt_arr_remove);
+        /* 96: RT_CLONE (1 param, 5 extras) */
+        build_rt_func(&sec, 1, 5, emit_rt_clone);
 
         /* User function bodies */
         for (int i = 0; i < total_user_funcs; i++) {

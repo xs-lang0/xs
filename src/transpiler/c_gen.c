@@ -1,3 +1,4 @@
+#include "transpiler/classes.h"
 #include "transpiler/c_gen.h"
 
 #include <stdio.h>
@@ -203,6 +204,12 @@ static const char *find_unsupported_for_c(Node *n) {
             if (r) return r;
         }
         return NULL;
+    case NODE_CLASS_DECL:
+        for (int i = 0; i < n->class_decl.members.len; i++) {
+            const char *r = find_unsupported_for_c(n->class_decl.members.items[i]);
+            if (r) return r;
+        }
+        return NULL;
     case NODE_ACTOR_DECL:
         for (int i = 0; i < n->actor_decl.methods.len; i++) {
             const char *r = find_unsupported_for_c(n->actor_decl.methods.items[i]);
@@ -390,8 +397,8 @@ static int class_has_init(const char *name) {
 }
 
 /* struct impl tracking (like actor tracking) */
-#define MAX_IMPL_TYPES 32
-#define MAX_IMPL_METHODS 32
+#define MAX_IMPL_TYPES 128
+#define MAX_IMPL_METHODS 128
 static struct {
     const char *type_name;
     const char *methods[MAX_IMPL_METHODS];
@@ -629,6 +636,33 @@ static const char *current_class_name = NULL;
  * the caller passed at the call site. */
 static int in_tag_body = 0;
 static Node *program_root = NULL;
+
+/* how many arguments a type's method takes after self, or -1 */
+static int impl_method_params(const char *type_name, const char *method) {
+    if (!program_root || VAL_TAG(program_root) != NODE_PROGRAM) return -1;
+    for (int i = 0; i < program_root->program.stmts.len; i++) {
+        Node *st = program_root->program.stmts.items[i];
+        NodeList *ms = NULL;
+        if (!st) continue;
+        if (VAL_TAG(st) == NODE_CLASS_DECL && st->class_decl.name &&
+            strcmp(st->class_decl.name, type_name) == 0) ms = &st->class_decl.members;
+        else if (VAL_TAG(st) == NODE_IMPL_DECL && st->impl_decl.type_name &&
+                 strcmp(st->impl_decl.type_name, type_name) == 0) ms = &st->impl_decl.members;
+        for (int j = 0; ms && j < ms->len; j++) {
+            Node *m = ms->items[j];
+            if (!m || VAL_TAG(m) != NODE_FN_DECL || !m->fn_decl.name ||
+                strcmp(m->fn_decl.name, method) != 0) continue;
+            int n = 0;
+            for (int p = 0; p < m->fn_decl.params.len; p++) {
+                const char *pn = m->fn_decl.params.items[p].name;
+                if (!pn || strcmp(pn, "self") != 0) n++;
+            }
+            return n;
+        }
+    }
+    return -1;
+}
+
 
 /* track which lambda we're currently emitting (for capture access) */
 static LambdaInfo *current_lambda = NULL;
@@ -1229,6 +1263,10 @@ static void scan_lambdas(Node *n) {
         for (int i=0;i<n->impl_decl.members.len;i++) scan_lambdas(n->impl_decl.members.items[i]);
         break;
     }
+    case NODE_CLASS_DECL: {
+        for (int i=0;i<n->class_decl.members.len;i++) scan_lambdas(n->class_decl.members.items[i]);
+        break;
+    }
     case NODE_ACTOR_DECL: {
         for (int i=0;i<n->actor_decl.methods.len;i++) scan_lambdas(n->actor_decl.methods.items[i]);
         break;
@@ -1362,6 +1400,13 @@ static void prescan_stmts(Node *program) {
                     has_init = 1;
             }
             register_class(st->class_decl.name, has_init);
+            /* so a call on a receiver of unknown type finds its methods */
+            register_impl_type(st->class_decl.name);
+            for (int j = 0; j < st->class_decl.members.len; j++) {
+                Node *m = st->class_decl.members.items[j];
+                if (m && VAL_TAG(m) == NODE_FN_DECL && m->fn_decl.name)
+                    impl_record_method(st->class_decl.name, m->fn_decl.name);
+            }
         }
         /* register tagged-block signatures; treat them like fns so call
          * sites and bare references resolve to the C function symbol. */
@@ -2404,8 +2449,13 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 sb_indent(s, depth + 1);
                 sb_printf(s, "if (__md_t%d.tag == 2 && __md_t%d.s && strcmp(__md_t%d.s, \"%s\") == 0) __md_r%d = %s_%s(__md_o%d",
                           mid, mid, mid, impl_types[t].type_name, mid, impl_types[t].type_name, meth, mid);
-                for (int i = 0; i < n->method_call.args.len; i++)
-                    sb_printf(s, ", __md_a%d_%d", mid, i);
+                /* as many as that type's method takes */
+                int want = impl_method_params(impl_types[t].type_name, meth);
+                if (want < 0) want = n->method_call.args.len;
+                for (int i = 0; i < want; i++) {
+                    if (i < n->method_call.args.len) sb_printf(s, ", __md_a%d_%d", mid, i);
+                    else sb_add(s, ", XS_NULL");
+                }
                 sb_add(s, ");\n");
                 sb_indent(s, depth + 1);
                 sb_add(s, "else ");
@@ -2913,7 +2963,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, "xs_arr_reverse(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
-        } else if (strcmp(meth, "clone") == 0) {
+        } else if (strcmp(meth, "clone") == 0 || strcmp(meth, "copy") == 0) {
             sb_add(s, "xs_arr_clone(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
@@ -5895,6 +5945,10 @@ static void c_rename_refs(Node *n) {
         for (int i = 0; i < n->impl_decl.members.len; i++)
             c_rename_refs(n->impl_decl.members.items[i]);
         return;
+    case NODE_CLASS_DECL:
+        for (int i = 0; i < n->class_decl.members.len; i++)
+            c_rename_refs(n->class_decl.members.items[i]);
+        return;
     case NODE_STRUCT_INIT:
         for (int r = 0; n->struct_init.path && r < g_n_renames; r++) {
             if (strcmp(n->struct_init.path, g_rename_from[r]) == 0) {
@@ -6210,7 +6264,7 @@ static Node *c_lower_node(Node *n) {
 /* Shallow alias copy via the parser. We re-emit the body to source and
  * re-parse it -- robust against AST shape variations and ownership
  * concerns. The trait body is small so the cost is negligible. */
-static Node *c_clone_node(Node *src);
+int c_clone_failures = 0;
 
 static NodeList c_clone_nodelist(NodeList src) {
     NodeList r = nodelist_new();
@@ -6243,7 +6297,7 @@ static ParamList c_clone_paramlist(ParamList src) {
     return r;
 }
 
-static Node *c_clone_node(Node *src) {
+Node *c_clone_node(Node *src) {
     if (!src) return NULL;
     Node *n = node_new(VAL_TAG(src), src->span);
     switch (VAL_TAG(src)) {
@@ -6310,6 +6364,7 @@ static Node *c_clone_node(Node *src) {
     case NODE_WHILE:
         n->while_loop.cond = c_clone_node(src->while_loop.cond);
         n->while_loop.body = c_clone_node(src->while_loop.body);
+        n->while_loop.label = src->while_loop.label ? xs_strdup(src->while_loop.label) : NULL;
         break;
     case NODE_FOR:
         n->for_loop.pattern = c_clone_node(src->for_loop.pattern);
@@ -6324,7 +6379,103 @@ static Node *c_clone_node(Node *src) {
     case NODE_RETURN:
         n->ret.value = c_clone_node(src->ret.value);
         break;
-    case NODE_BREAK: case NODE_CONTINUE: break;
+    case NODE_BREAK:
+        n->brk.label = src->brk.label ? xs_strdup(src->brk.label) : NULL;
+        n->brk.value = c_clone_node(src->brk.value);
+        break;
+    case NODE_CONTINUE:
+        n->cont.label = src->cont.label ? xs_strdup(src->cont.label) : NULL;
+        break;
+#define DUP(f) n->f = src->f ? xs_strdup(src->f) : NULL
+#define CLONE(f) n->f = c_clone_node(src->f)
+#define CLONE_LIST(f) n->f = c_clone_nodelist(src->f)
+    case NODE_LIT_BIGINT: DUP(lit_bigint.bigint_str); break;
+    case NODE_LIT_CHAR:   n->lit_char.cval = src->lit_char.cval; break;
+    case NODE_LIT_REGEX:  DUP(lit_regex.pattern); break;
+    case NODE_LIT_DURATION: n->lit_duration.ns = src->lit_duration.ns; break;
+    case NODE_SCOPE:
+        n->scope.nparts = src->scope.nparts;
+        n->scope.parts = xs_calloc((size_t)src->scope.nparts + 1, sizeof(char *));
+        for (int i = 0; i < src->scope.nparts; i++)
+            n->scope.parts[i] = xs_strdup(src->scope.parts[i]);
+        break;
+    case NODE_MATCH:
+        CLONE(match.subject);
+        n->match.arms = (MatchArmList){0};
+        for (int i = 0; i < src->match.arms.len; i++) {
+            MatchArm *from = &src->match.arms.items[i], a = {0};
+            a.pattern = c_clone_node(from->pattern);
+            a.guard = c_clone_node(from->guard);
+            a.body = c_clone_node(from->body);
+            a.span = from->span;
+            matcharmlist_push(&n->match.arms, a);
+        }
+        break;
+    case NODE_CAST: CLONE(cast.expr); DUP(cast.type_name); break;
+    case NODE_STRUCT_INIT:
+        DUP(struct_init.path);
+        n->struct_init.fields = c_clone_nodepairlist(src->struct_init.fields);
+        CLONE(struct_init.rest);
+        break;
+    case NODE_SPREAD: CLONE(spread.expr); break;
+    case NODE_LIST_COMP:
+        CLONE(list_comp.element);
+        CLONE_LIST(list_comp.clause_pats);
+        CLONE_LIST(list_comp.clause_iters);
+        CLONE_LIST(list_comp.clause_conds);
+        break;
+    case NODE_MAP_COMP:
+        CLONE(map_comp.key); CLONE(map_comp.value);
+        CLONE_LIST(map_comp.clause_pats);
+        CLONE_LIST(map_comp.clause_iters);
+        CLONE_LIST(map_comp.clause_conds);
+        break;
+    case NODE_NURSERY: CLONE(nursery_.body); break;
+    case NODE_PAUSE:   CLONE(pause_.duration); break;
+    case NODE_DEL:     DUP(del_.name); break;
+    case NODE_DO_EXPR: CLONE(do_expr.body); break;
+    case NODE_WITH: CLONE(with_.expr); DUP(with_.name); CLONE(with_.body); break;
+    case NODE_PAT_WILD: break;
+    case NODE_PAT_IDENT:
+        DUP(pat_ident.name);
+        n->pat_ident.mutable = src->pat_ident.mutable;
+        break;
+    case NODE_PAT_LIT:
+        n->pat_lit = src->pat_lit;
+        DUP(pat_lit.sval);
+        break;
+    case NODE_PAT_TUPLE: CLONE_LIST(pat_tuple.elems); break;
+    case NODE_PAT_STRUCT:
+        DUP(pat_struct.path);
+        n->pat_struct.fields = c_clone_nodepairlist(src->pat_struct.fields);
+        CLONE_LIST(pat_struct.defaults);
+        n->pat_struct.rest = src->pat_struct.rest;
+        break;
+    case NODE_PAT_ENUM: DUP(pat_enum.path); CLONE_LIST(pat_enum.args); break;
+    case NODE_PAT_OR: CLONE(pat_or.left); CLONE(pat_or.right); break;
+    case NODE_PAT_RANGE:
+        CLONE(pat_range.start); CLONE(pat_range.end);
+        n->pat_range.inclusive = src->pat_range.inclusive;
+        break;
+    case NODE_PAT_SLICE: CLONE_LIST(pat_slice.elems); DUP(pat_slice.rest); break;
+    case NODE_PAT_GUARD: CLONE(pat_guard.pattern); CLONE(pat_guard.guard); break;
+    case NODE_PAT_EXPR: CLONE(pat_expr.expr); break;
+    case NODE_PAT_CAPTURE: DUP(pat_capture.name); CLONE(pat_capture.pattern); break;
+    case NODE_PAT_STRING_CONCAT: DUP(pat_str_concat.prefix); CLONE(pat_str_concat.rest); break;
+    case NODE_PAT_REGEX: DUP(pat_regex.pattern); break;
+    case NODE_PAT_MAP:
+        n->pat_map.nfields = src->pat_map.nfields;
+        n->pat_map.rest = src->pat_map.rest;
+        n->pat_map.keys = xs_calloc((size_t)src->pat_map.nfields + 1, sizeof(char *));
+        n->pat_map.sub = xs_calloc((size_t)src->pat_map.nfields + 1, sizeof(Node *));
+        for (int i = 0; i < src->pat_map.nfields; i++) {
+            n->pat_map.keys[i] = xs_strdup(src->pat_map.keys[i]);
+            n->pat_map.sub[i] = c_clone_node(src->pat_map.sub[i]);
+        }
+        break;
+#undef DUP
+#undef CLONE
+#undef CLONE_LIST
     case NODE_LET: case NODE_VAR:
         n->let.name = src->let.name ? xs_strdup(src->let.name) : NULL;
         n->let.pattern = c_clone_node(src->let.pattern);
@@ -6431,6 +6582,7 @@ static Node *c_clone_node(Node *src) {
          * single expressions (string lit, arithmetic, method call), so
          * hitting this case is rare in practice. */
         node_free(n);
+        c_clone_failures++;
         return mkc_null_lit();
     }
     return n;
@@ -7242,6 +7394,8 @@ static Node *c_load_use_module(const char *resolved) {
         free(path_owned);
         return NULL;
     }
+    { const char *ce = lower_classes(prog);
+      if (ce) fprintf(stderr, "xs --emit c: %s: %s not supported on this target\n", resolved, ce); }
     g_c_use_mods[g_n_c_use_mods].path = xs_strdup(resolved);
     g_c_use_mods[g_n_c_use_mods].prog = prog;
     g_c_use_mods[g_n_c_use_mods].src = src;
@@ -7961,6 +8115,12 @@ char *transpile_c(Node *program, const char *filename) {
      * already handles: no async markers, no NODE_AWAIT/SPAWN/NURSERY
      * wrappers, no generator fns, no `use` imports. */
     purity_analyze(program);
+    const char *cls_err = lower_classes(program);
+    if (cls_err) {
+        fprintf(stderr, "xs --emit c: %s not supported on this target. "
+                "Use --vm or --emit js.\n", cls_err);
+        return NULL;
+    }
     c_lower_program(program, filename);
     purity_reanalyze(program);
 

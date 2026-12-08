@@ -190,6 +190,8 @@ failing test does. `benchmarks/README.md` has the details.
 | Strings, interpolation, string methods | works |
 | Arrays, maps, higher-order array methods | works |
 | Structs with impl methods, trait default methods | works |
+| Classes with inheritance and super | works |
+| Types declared inside functions | works, unless they use the function's variables (reported as an error) |
 | Enums with constructors and matching | works |
 | Pattern matching (struct shorthand, slice rest, guards) | works |
 | Match by struct type name (`Point { x, y }`) | works (instances tagged with `__type__`) |
@@ -217,6 +219,8 @@ Conformance suite: **18 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT 
 | Closures, arrow lambdas | works |
 | Arrays, maps | works |
 | Structs / classes / trait dispatch (incl. trait default methods) | works |
+| Class inheritance and super | works |
+| Types declared inside functions | works, unless they use the function's variables (reported as an error) |
 | Match patterns (struct, tuple, slice with rest, OR, guards) | works |
 | `assert_eq` (float comparisons use the same tolerance as the runtime) | works |
 | Cross-file `use "./mod.xs"` (namespace, alias, selective destructure) | works |
