@@ -109,6 +109,7 @@ struct XSFunc {
     char   **param_type_names;
     char    *ret_type_name;
     Node   **param_contracts; /* where clause per param, may be NULL */
+    XSClass *owner;          /* class whose body this was written in (for super) */
     int      refcount;
 };
 

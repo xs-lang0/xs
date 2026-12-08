@@ -270,17 +270,23 @@ static void compile_name_load(Compiler *c, const char *name) {
     if (slot >= 0) { emit_a(c, OP_LOAD_LOCAL,   slot); return; }
     int uv = upvalue_resolve(c->current, name);
     if (uv   >= 0) { emit_a(c, OP_LOAD_UPVALUE, uv);   return; }
-    /* `super` inside a method body resolves to self.super (the parent
-       proxy that OP_INHERIT installed on the instance). Without this,
-       the lookup falls through to OP_LOAD_GLOBAL super -> null. */
-    if (strcmp(name, "super") == 0) {
-        int self_slot = local_resolve(c->current, "self");
-        if (self_slot >= 0) {
-            emit_a(c, OP_LOAD_LOCAL, self_slot);
-            int ni = emit_global_name(c, "super");
-            emit_a(c, OP_LOAD_FIELD, ni);
-            return;
-        }
+    /* `super` is the base of the class the method is written in, not of
+       the instance's class: __super_of(self, bases), where bases is the
+       class's own list, which NODE_CLASS_DECL keeps in a "__super" slot
+       for its methods to capture. Outside a class body (an impl block)
+       it's null and the instance's class decides. */
+    if (strcmp(name, "super") == 0 &&
+        (local_resolve(c->current, "self") >= 0 ||
+         upvalue_resolve(c->current, "self") >= 0)) {
+        emit_a(c, OP_LOAD_GLOBAL, emit_global_name(c, "__super_of"));
+        compile_name_load(c, "self");
+        if (local_resolve(c->current, "__super") >= 0 ||
+            upvalue_resolve(c->current, "__super") >= 0)
+            compile_name_load(c, "__super");
+        else
+            emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+        emit(c, MAKE_B(OP_CALL, 0, 0, 2));
+        return;
     }
     emit_a(c, OP_LOAD_GLOBAL, emit_global_name(c, name));
 }
@@ -2370,7 +2376,9 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
 
         int fields_slot = local_add_hidden(c);
         int methods_slot = local_add_hidden(c);
-        int bases_slot = local_add_hidden(c);
+        /* "__super": see compile_name_load */
+        int bases_slot = local_add(c->current, "__super");
+        int bases_local = c->current->n_locals - 1;
         for (int mi = 0; mi < n->class_decl.members.len; mi++) {
             Node *mem = n->class_decl.members.items[mi];
             if (VAL_TAG(mem) == NODE_LET || VAL_TAG(mem) == NODE_VAR) {
@@ -2393,6 +2401,8 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         }
         emit(c, MAKE_B(OP_MAKE_MAP, 0, 0, (uint8_t)(unsigned)method_count));
         emit_a(c, OP_STORE_LOCAL, methods_slot);
+        /* only this class's methods may see it */
+        strcpy(c->current->locals[bases_local].name, "__bases");
 
         for (int bi = 0; bi < nbases; bi++)
             compile_name_load(c, n->class_decl.bases[bi]);

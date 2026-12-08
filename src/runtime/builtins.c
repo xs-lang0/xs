@@ -116,11 +116,11 @@ static char *inst_to_str(Interp *interp, Value *v, int repr_mode) {
     }
     if (VAL_TAG(v) == XS_INST && v->inst) {
         const char *mname = repr_mode ? "__repr__" : "__str__";
-        Value *fn = map_get(v->inst->methods, mname);
+        Value *fn = inst_method(v->inst, mname);
         if (!fn && v->inst->class_ && v->inst->class_->methods)
             fn = map_get(v->inst->class_->methods, mname);
         if (!fn && !repr_mode) {
-            fn = map_get(v->inst->methods, "to_string");
+            fn = inst_method(v->inst, "to_string");
             if (!fn && v->inst->class_ && v->inst->class_->methods)
                 fn = map_get(v->inst->class_->methods, "to_string");
         }
@@ -868,7 +868,7 @@ static Value *builtin_len(Interp *i, Value **args, int argc) {
     }
     /* __len__ dunder method on instances */
     if (VAL_TAG(v)==XS_INST && v->inst) {
-        Value *fn = map_get(v->inst->methods, "__len__");
+        Value *fn = inst_method(v->inst, "__len__");
         if (!fn && v->inst->class_ && v->inst->class_->methods)
             fn = map_get(v->inst->class_->methods, "__len__");
         if (fn && (VAL_TAG(fn) == XS_FUNC || VAL_TAG(fn) == XS_NATIVE)) {

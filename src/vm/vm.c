@@ -1118,6 +1118,25 @@ static Value *vm_load_user_module_file(const char *filepath) {
 }
 
 /* `[value; count]`: the compiler hands both, evaluated once, to here */
+/* `super` in a method: the base class's methods with the instance as
+   their self. args: self, and the bases of the class the method was
+   written in (null when the compiler can't tell: an impl block). */
+static Value *vm_super_of(Interp *interp, Value **args, int argc) {
+    (void)interp;
+    if (argc < 2 || VAL_TAG(args[0]) != XS_MAP) return value_incref(XS_NULL_VAL);
+    Value *bases = args[1];
+    if (VAL_TAG(bases) != XS_ARRAY) bases = map_get_lit(args[0]->map, "__bases");
+    if (!bases || VAL_TAG(bases) != XS_ARRAY || bases->arr->len == 0)
+        return value_incref(XS_NULL_VAL);
+    Value *base = bases->arr->items[0];
+    if (VAL_TAG(base) != XS_MAP && VAL_TAG(base) != XS_MODULE)
+        return value_incref(XS_NULL_VAL);
+    Value *sup = xs_map_new();
+    map_set_proto(sup->map, map_get_lit(base->map, "__methods"));
+    map_set(sup->map, "__self", args[0]);
+    return sup;
+}
+
 static Value *vm_array_repeat(Interp *interp, Value **args, int argc) {
     (void)interp;
     Value *arr = xs_array_new();
@@ -1536,6 +1555,7 @@ static void vm_register_stdlib(VM *vm) {
     REG("__load_plugin", vm_load_plugin);
     REG("__use_file",    vm_use_file);
     REG("__array_repeat", vm_array_repeat);
+    REG("__super_of", vm_super_of);
     REG("is_int",      vm_is_int);
     REG("is_float",    vm_is_float);
     REG("is_str",      vm_is_str);
@@ -3229,17 +3249,6 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *bases = map_get_lit(callee->map, "__bases");
                     if (bases) {
                         map_set(inst->map, "__bases", bases);
-                        if (VAL_TAG(bases) == XS_ARRAY && bases->arr->len > 0) {
-                            Value *super_inst = xs_map_new();
-                            Value *base_cls = bases->arr->items[0];
-                            if (VAL_TAG(base_cls) == XS_MAP) {
-                                Value *bm = map_get_lit(base_cls->map, "__methods");
-                                if (bm) map_set_proto(super_inst->map, bm);
-                            }
-                            map_set(super_inst->map, "__self", inst);
-                            map_set(inst->map, "super", super_inst);
-                            value_decref(super_inst);
-                        }
                     }
                     /* Positional arg -> field binding only happens when
                      * the class has no init method. With an init defined,

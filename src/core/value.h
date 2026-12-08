@@ -93,6 +93,8 @@ void    map_free(XSMap *m);
    uses it once it has dealt with those itself) */
 void    map_free_storage(XSMap *m);
 void    map_set_proto(XSMap *m, Value *proto);
+/* an interpreter instance's method: its own if it has any, else its class's */
+Value  *inst_method(XSInst *inst, const char *name);
 Value  *map_get_at(XSMap *m, const char *k, int *bucket_out);
 
 XSFunc *func_new(const char *name, Node **params, int nparams, Node *body, Env *closure);

@@ -83,6 +83,8 @@ static Value *native_reflect_methods(Interp *ig, Value **a, int n) {
     XSMap *m = NULL;
     if (VAL_TAG(a[0]) == XS_INST && a[0]->inst->methods)
         m = a[0]->inst->methods;
+    else if (VAL_TAG(a[0]) == XS_INST && a[0]->inst->class_)
+        m = a[0]->inst->class_->methods;
     else if (VAL_TAG(a[0]) == XS_CLASS_VAL && a[0]->cls->methods)
         m = a[0]->cls->methods;
     if (!m) return xs_array_new();

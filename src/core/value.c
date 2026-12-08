@@ -1172,6 +1172,9 @@ void map_take(XSMap *m, const char *k, Value *v) {
 
 Value *map_get(XSMap *m, const char *k) {
     if (!m) return NULL;
+    /* nothing in it: no need to hash the key (an interpreter instance's
+       own method map is nearly always empty) */
+    if (m->len == 0 && !m->proto) return NULL;
     return map_get_hashed(m, k, hash_str(k));
 }
 
@@ -1186,6 +1189,12 @@ Value *map_get_hashed(XSMap *m, const char *k, uint32_t h) {
         if (at >= 0) return m->proto->map->vals[at];
     }
     return NULL;
+}
+
+Value *inst_method(XSInst *inst, const char *name) {
+    Value *m = map_get(inst->methods, name);
+    if (!m && inst->class_) m = map_get(inst->class_->methods, name);
+    return m;
 }
 
 void map_set_proto(XSMap *m, Value *proto) {

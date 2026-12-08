@@ -1226,33 +1226,25 @@ tail_call_entry: ;
             }
         }
 
-        /* wire up 'super' proxy so subclass methods can call base */
+        /* wire up 'super' proxy so subclass methods can call base: the
+           base of the class the method is written in, or of the
+           instance's class for a method from an impl block */
         {
             Value **cur_args2 = owns_args ? tc_args : args;
             int     cur_argc2 = owns_args ? tc_argc : argc;
+            XSClass *super_cls = NULL;
             if (fn->nparams > 0 && cur_argc2 > 0 &&
                 VAL_TAG(fn->params[0]) == NODE_PAT_IDENT &&
                 strcmp(fn->params[0]->pat_ident.name, "self") == 0 &&
                 VAL_TAG(cur_args2[0]) == XS_INST &&
-                cur_args2[0]->inst->class_ &&
-                cur_args2[0]->inst->class_->nbases > 0 &&
-                cur_args2[0]->inst->class_->bases[0]) {
-                XSClass *base = cur_args2[0]->inst->class_->bases[0];
+                (super_cls = fn->owner ? fn->owner : cur_args2[0]->inst->class_) &&
+                super_cls->nbases > 0 && super_cls->bases[0]) {
+                XSClass *base = super_cls->bases[0];
                 XSInst *si = xs_calloc(1, sizeof(XSInst));
                 si->class_  = base;
                 base->refcount++;
                 si->fields  = map_new(); /* own empty fields map */
-                si->methods = map_new();
-                if (base->methods) {
-                    int nk = 0; char **ks = map_keys(base->methods, &nk);
-                    for (int sk = 0; sk < nk; sk++) {
-                        Value *mv = map_get(base->methods, ks[sk]);
-                        if (mv) map_set(si->methods, ks[sk], value_incref(mv));
-                        free(ks[sk]);
-                    }
-                    free(ks);
-                }
-                map_set(si->fields, "__super_self__", value_incref(cur_args2[0]));
+                map_set(si->fields, "__super_self__", cur_args2[0]);
                 si->refcount = 1;
                 Value *super_val = xs_calloc(1, sizeof(Value));
                 super_val->tag = XS_INST; super_val->refcount = 1;
@@ -1514,7 +1506,7 @@ tail_call_entry: ;
         XSInst  *inst = xs_calloc(1, sizeof(XSInst));
         inst->class_  = cls; cls->refcount++;
         inst->fields  = map_new();
-        inst->methods = map_new();
+        inst->methods = NULL;   /* its class's, see inst_method */
         inst->refcount = 1;
 
         if (cls->fields) {
@@ -1526,32 +1518,24 @@ tail_call_entry: ;
                     /* Class-level field defaults are templates; mutable
                        defaults (arrays, maps) must be cloned per instance
                        so two instances don't accidentally share state. */
-                    Value *cv = (VAL_TAG(fv) == XS_ARRAY ||
-                                 VAL_TAG(fv) == XS_MAP) ? value_copy(fv) : value_incref(fv);
-                    map_set(inst->fields, keys[j], cv);
-                    if (VAL_TAG(fv) == XS_ARRAY || VAL_TAG(fv) == XS_MAP) value_decref(cv);
+                    if (VAL_TAG(fv) == XS_ARRAY || VAL_TAG(fv) == XS_MAP) {
+                        Value *cv = value_copy(fv);
+                        map_set(inst->fields, keys[j], cv);
+                        value_decref(cv);
+                    } else {
+                        map_set(inst->fields, keys[j], fv);
+                    }
                 }
                 free(keys[j]);
             }
             free(keys);
         }
-        if (cls->methods) {
-            int nkeys = 0;
-            char **keys = map_keys(cls->methods, &nkeys);
-            for (int j = 0; j < nkeys; j++) {
-                Value *mv = map_get(cls->methods, keys[j]);
-                if (mv) map_set(inst->methods, keys[j], value_incref(mv));
-                free(keys[j]);
-            }
-            free(keys);
-        }
-
         Value *inst_val = xs_calloc(1, sizeof(Value));
         inst_val->tag = XS_INST; inst_val->refcount = 1;
         inst_val->inst = inst;
 
-        Value *init_fn = map_get_lit(inst->methods, "__init__");
-        if (!init_fn) init_fn = map_get_lit(inst->methods, "init");
+        Value *init_fn = inst_method(inst, "__init__");
+        if (!init_fn) init_fn = inst_method(inst, "init");
         if (init_fn && VAL_TAG(init_fn) == XS_FUNC) {
             XSFunc *ifn = init_fn->fn;
             int expected = ifn->nparams > 0 ? ifn->nparams - 1 : 0;
@@ -1730,9 +1714,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             }
             return value_incref(XS_FALSE_VAL);
         }
-        Value *fn = map_get(obj->inst->methods, method);
-        if (!fn && obj->inst->class_ && obj->inst->class_->methods)
-            fn = map_get(obj->inst->class_->methods, method);
+        Value *fn = inst_method(obj->inst, method);
         if (fn) {
             int has_self_param = 0;
             if (VAL_TAG(fn) == XS_FUNC && fn->fn->nparams > 0) {
@@ -1795,6 +1777,23 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         }
         Value *fv = map_get(obj->inst->fields, method);
         if (fv) return call_value(i, fv, args, argc, method);
+        if (argc == 0 && (strcmp(method, "clone") == 0 || strcmp(method, "copy") == 0)) {
+            /* shallow: same class, own fields, the values shared */
+            XSInst *ci = xs_calloc(1, sizeof(XSInst));
+            ci->class_ = obj->inst->class_;
+            if (ci->class_) ci->class_->refcount++;
+            ci->fields = map_new();
+            ci->refcount = 1;
+            XSMap *from = obj->inst->fields;
+            for (int oi = 0; from && oi < from->len; oi++) {
+                int b = from->order[oi];
+                map_set(ci->fields, from->keys[b], from->vals[b]);
+            }
+            Value *cv = xs_calloc(1, sizeof(Value));
+            cv->tag = XS_INST; cv->refcount = 1;
+            cv->inst = ci;
+            return cv;
+        }
     }
 
     if (VAL_TAG(obj) == XS_ACTOR && obj->actor) {
@@ -5185,14 +5184,14 @@ static Value *eval_binop(Interp *i, Node *n) {
         else if (op[0]=='>' && op[1]=='=') dunder = "__ge__";
 
         Value *op_fn = NULL;
-        if (dunder) op_fn = map_get(left->inst->methods, dunder);
-        if (!op_fn) op_fn = map_get(left->inst->methods, op);
+        if (dunder) op_fn = inst_method(left->inst, dunder);
+        if (!op_fn) op_fn = inst_method(left->inst, op);
         if (!op_fn && left->inst->class_) {
             if (dunder) op_fn = map_get(left->inst->class_->methods, dunder);
             if (!op_fn) op_fn = map_get(left->inst->class_->methods, op);
         }
         if (!op_fn && op[0]=='!' && op[1]=='=') {
-            op_fn = map_get_lit(left->inst->methods, "__eq__");
+            op_fn = inst_method(left->inst, "__eq__");
             if (!op_fn && left->inst->class_)
                 op_fn = map_get_lit(left->inst->class_->methods, "__eq__");
             if (op_fn && (VAL_TAG(op_fn) == XS_FUNC || VAL_TAG(op_fn) == XS_NATIVE)) {
@@ -5213,7 +5212,7 @@ static Value *eval_binop(Interp *i, Node *n) {
             op_fn = NULL;
         }
         if (!op_fn && op[0]=='>' && op[1]=='\0') {
-            op_fn = map_get_lit(left->inst->methods, "__lt__");
+            op_fn = inst_method(left->inst, "__lt__");
             if (!op_fn && left->inst->class_)
                 op_fn = map_get_lit(left->inst->class_->methods, "__lt__");
             if (op_fn && VAL_TAG(right) == XS_INST) {
@@ -6168,7 +6167,7 @@ do_call: ;
             } else result = value_incref(XS_NULL_VAL);
         } else if (VAL_TAG(obj) == XS_INST && obj->inst) {
             /* __index__ dunder method on instances */
-            Value *fn = map_get_lit(obj->inst->methods, "__index__");
+            Value *fn = inst_method(obj->inst, "__index__");
             if (!fn && obj->inst->class_ && obj->inst->class_->methods)
                 fn = map_get_lit(obj->inst->class_->methods, "__index__");
             if (fn && (VAL_TAG(fn) == XS_FUNC || VAL_TAG(fn) == XS_NATIVE)) {
@@ -6232,7 +6231,7 @@ do_call: ;
         const char *name = n->field.name;
         if (VAL_TAG(obj) == XS_INST) {
             Value *v = map_get(obj->inst->fields, name);
-            if (!v) v = map_get(obj->inst->methods, name);
+            if (!v) v = inst_method(obj->inst, name);
             if (v) result = value_incref(v);
         }
         if (!result && (VAL_TAG(obj) == XS_MAP || VAL_TAG(obj) == XS_MODULE)) {
@@ -6521,7 +6520,7 @@ do_call: ;
                 FOR_BREAK_CHECK
             }
         } else if ((VAL_TAG(iter) == XS_INST &&
-                    (map_has(iter->inst->methods, "next") ||
+                    (inst_method(iter->inst, "next") ||
                      map_has(iter->inst->fields, "next"))) ||
                    (VAL_TAG(iter) == XS_MAP && map_has(iter->map, "next"))) {
             /* Iterator protocol: call .iter() if present, then loop .next() */
@@ -6529,7 +6528,7 @@ do_call: ;
             /* Check for .iter() method first */
             int has_iter = 0;
             if (VAL_TAG(iter) == XS_INST)
-                has_iter = map_has(iter->inst->methods, "iter") ||
+                has_iter = inst_method(iter->inst, "iter") ||
                             map_has(iter->inst->fields, "iter");
             else if (VAL_TAG(iter) == XS_MAP)
                 has_iter = map_has(iter->map, "iter");
@@ -9778,6 +9777,7 @@ void interp_exec(Interp *i, Node *stmt) {
                 }
                 XSFunc *fn = func_new(mem->fn_decl.name, params, np,
                                        mem->fn_decl.body, i->env);
+                fn->owner = cls;
                 Value *fv = xs_func_new(fn);
                 if (mem->fn_decl.name) {
                     if (mem->fn_decl.is_static)
