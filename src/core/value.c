@@ -1025,6 +1025,7 @@ Value *value_copy(Value *v) {
                 int j = v->map->order ? v->map->order[i] : i;
                 map_set(r->map, v->map->keys[j], v->map->vals[j]);
             }
+            map_set_proto(r->map, v->map->proto);
         }
         return r;
     }
@@ -1171,8 +1172,7 @@ void map_take(XSMap *m, const char *k, Value *v) {
 
 Value *map_get(XSMap *m, const char *k) {
     if (!m) return NULL;
-    int at = map_find(m, k, hash_str(k));
-    return at >= 0 ? m->vals[at] : NULL;
+    return map_get_hashed(m, k, hash_str(k));
 }
 
 uint32_t map_hash_key(const char *k) { return hash_str(k); }
@@ -1180,7 +1180,19 @@ uint32_t map_hash_key(const char *k) { return hash_str(k); }
 Value *map_get_hashed(XSMap *m, const char *k, uint32_t h) {
     if (!m) return NULL;
     int at = map_find(m, k, h);
-    return at >= 0 ? m->vals[at] : NULL;
+    if (at >= 0) return m->vals[at];
+    if (m->proto) {
+        at = map_find(m->proto->map, k, h);
+        if (at >= 0) return m->proto->map->vals[at];
+    }
+    return NULL;
+}
+
+void map_set_proto(XSMap *m, Value *proto) {
+    if (proto && VAL_TAG(proto) != XS_MAP) proto = NULL;
+    if (proto) value_incref(proto);
+    if (m->proto) value_decref(m->proto);
+    m->proto = proto;
 }
 
 /* Same lookup as map_get, but also records the bucket index that held
@@ -1253,6 +1265,7 @@ char **map_keys(XSMap *m, int *len_out) {
 
 void map_free(XSMap *m) {
     if (!m) return;
+    if (m->proto) { value_decref(m->proto); m->proto = NULL; }
     for (int i = 0; i < m->cap; i++) {
         if (!m->keys[i]) continue;
         free(m->keys[i]);

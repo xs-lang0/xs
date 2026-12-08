@@ -65,12 +65,12 @@ Linux x86-64 (i7-13700F), release build, best of five runs. Times in millisecond
 
 | program      | `--interp` | `--vm` | `--jit` | python 3.12 | node 18 |
 | ------------ | ---------: | -----: | ------: | ----------: | ------: |
-| startup      |          2 |      1 |       1 |          12 |      76 |
-| `fib(30)`    |        740 |    137 |      32 |          82 |      83 |
-| mandelbrot   |       1694 |    721 |     261 |         237 |      90 |
-| nbody        |         29 |     12 |       9 |          18 |      77 |
-| sort         |          9 |      4 |       3 |          15 |      82 |
-| json parse   |          4 |      3 |       3 |          21 |      78 |
+| startup      |          2 |      1 |       1 |          10 |      54 |
+| `fib(30)`    |        549 |    101 |      25 |          65 |      63 |
+| mandelbrot   |       1227 |    452 |     195 |         187 |      67 |
+| nbody        |         23 |      9 |       8 |          14 |      56 |
+| sort         |          7 |      3 |       2 |          11 |      58 |
+| json parse   |          3 |      2 |       2 |          14 |      54 |
 
 Run them yourself with `make bench`; the programs are in [benchmarks/](benchmarks). Wall times move around from run to run, so they're for getting a feel. What keeps xs from getting slower is `make perf-gate`, which counts instructions instead and runs in CI on every change.
 

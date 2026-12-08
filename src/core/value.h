@@ -92,6 +92,7 @@ void    map_free(XSMap *m);
 /* frees the map and its tables but not the keys/values in them (the GC
    uses it once it has dealt with those itself) */
 void    map_free_storage(XSMap *m);
+void    map_set_proto(XSMap *m, Value *proto);
 Value  *map_get_at(XSMap *m, const char *k, int *bucket_out);
 
 XSFunc *func_new(const char *name, Node **params, int nparams, Node *body, Env *closure);

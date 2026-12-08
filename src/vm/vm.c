@@ -26,6 +26,19 @@
 #define POP()    (*--vm->sp)
 #define PEEK(n)  (vm->sp[-(n)-1])
 
+/* End of an op that can't raise, call or switch frames (vm_dispatch only):
+   fetch the next one right here instead of going round the loop, whose
+   checks (limits, a pending throw, single-stepping) can't have anything
+   to say. `fast` is off when the loop has to see every op. */
+#define NEXT_FAST() do {                    \
+        if (fast) {                         \
+            instr = *frame->ip++;           \
+            op = INSTR_OPCODE(instr);       \
+            goto dispatch;                  \
+        }                                   \
+        goto next_op;                       \
+    } while (0)
+
 /* Both operands small ints: the common case for arithmetic and compares.
    Tagged ints carry no refcount, so the fast paths just overwrite the
    stack slots; anything that overflows the tag range, or isn't two small
@@ -35,7 +48,7 @@
         if (SMI_PAIR()) {                                                \
             int64_t _x = xs_smi_to_int(vm->sp[-2]), _y = xs_smi_to_int(vm->sp[-1]), _z; \
             if (!builtin(_x, _y, &_z) && xs_fits_smi(_z)) {             \
-                vm->sp--; vm->sp[-1] = xs_int_to_smi(_z); goto next_op; \
+                vm->sp--; vm->sp[-1] = xs_int_to_smi(_z); NEXT_FAST(); \
             }                                                            \
         }                                                                \
     } while (0)
@@ -43,7 +56,7 @@
         if (SMI_PAIR()) {                                                \
             int64_t _x = xs_smi_to_int(vm->sp[-2]), _y = xs_smi_to_int(vm->sp[-1]); \
             vm->sp--; vm->sp[-1] = value_incref((_x cmp _y) ? XS_TRUE_VAL : XS_FALSE_VAL); \
-            goto next_op;                                                \
+            NEXT_FAST();                                                 \
         }                                                                \
     } while (0)
 #define FRAME    (&vm->frames[vm->frame_count - 1])
@@ -2115,6 +2128,33 @@ int vm_run(VM *vm, XSProto *proto) {
     }                                                               \
 } while (0)
 
+/* A new instance of a struct or class: the fields with their defaults, in
+   declaration order (so it prints like the interpreter's), and the
+   type's methods behind them. */
+static Value *vm_new_instance(Value *cls) {
+    Value *inst = xs_map_new();
+    Value *fields = map_get_lit(cls->map, "__fields");
+    if (fields && VAL_TAG(fields) == XS_MAP) {
+        XSMap *fm = fields->map;
+        for (int oi = 0; oi < fm->len; oi++) {
+            int j = fm->order[oi];
+            if (j < 0 || j >= fm->cap || !fm->keys[j]) continue;
+            Value *fv = fm->vals[j];
+            /* mutable defaults are templates: cloned, so two instances
+               don't share the same array or map */
+            if (fv && (VAL_TAG(fv) == XS_ARRAY || VAL_TAG(fv) == XS_MAP)) {
+                Value *cv = value_copy(fv);
+                map_set(inst->map, fm->keys[j], cv);
+                value_decref(cv);
+            } else {
+                map_set(inst->map, fm->keys[j], fv);
+            }
+        }
+    }
+    map_set_proto(inst->map, map_get_lit(cls->map, "__methods"));
+    return inst;
+}
+
 /* A throw queued by xs_runtime_error (from an arithmetic op, a builtin,
    a resource limit) is drained before the next opcode is fetched, with
    the same unwind OP_THROW does. Kept out of vm_dispatch: it is rare,
@@ -2202,6 +2242,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
     XSProto     *cur_proto  = NULL;
     XSChunk     *cur_chunk  = NULL;
     Value      **cur_consts = NULL;
+    Instruction  instr;
+    Opcode       op;
+    const int    fast = !vm->single_step && !g_xs_limits_on && g_opcounts_enabled <= 0;
     VM_REFRESH_PROTO_LOCALS();
     for (;;) {
         /* Per-opcode resource-limit tick. Bails out through the same
@@ -2220,29 +2263,31 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             if (ur == 2) return 0;
             continue; /* re-enter loop at the handler */
         }
-        Instruction instr = *frame->ip++;
-        Opcode op = INSTR_OPCODE(instr);
+        instr = *frame->ip++;
+        op = INSTR_OPCODE(instr);
 
         if (g_opcounts_enabled > 0) {
             g_opcounts[op]++;
             if (vm->single_step) g_opcounts_jit_step[op]++;
         }
 
+    dispatch:
         switch (op) {
 
         case OP_NOP: break;
 
         case OP_PUSH_CONST:
             PUSH(value_incref(cur_consts[INSTR_Bx(instr)]));
-            break;
-        case OP_PUSH_NULL:  PUSH(value_incref(XS_NULL_VAL));  break;
-        case OP_PUSH_TRUE:  PUSH(value_incref(XS_TRUE_VAL));  break;
-        case OP_PUSH_FALSE: PUSH(value_incref(XS_FALSE_VAL)); break;
-        case OP_POP:  value_decref(POP()); break;
-        case OP_DUP:  { Value *_top = PEEK(0); PUSH(value_incref(_top)); break; }
+            NEXT_FAST();
+        case OP_PUSH_NULL:  PUSH(value_incref(XS_NULL_VAL));  NEXT_FAST();
+        case OP_PUSH_TRUE:  PUSH(value_incref(XS_TRUE_VAL));  NEXT_FAST();
+        case OP_PUSH_FALSE: PUSH(value_incref(XS_FALSE_VAL)); NEXT_FAST();
+        case OP_POP:  value_decref(POP()); NEXT_FAST();
+        case OP_DUP:  { Value *_top = PEEK(0); PUSH(value_incref(_top)); NEXT_FAST(); }
 
         case OP_LOAD_LOCAL: {
             Value *v = frame->base[INSTR_Bx(instr)];
+            if (xs_is_smi(v)) { PUSH(v); NEXT_FAST(); }
             if (v == XS_DELETED_VAL) {
                 xs_runtime_error(vm_current_span(vm), "NameError", NULL,
                                  "variable was deleted from this scope");
@@ -2256,14 +2301,15 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 break;
             }
             PUSH(value_incref(v ? v : XS_NULL_VAL));
-            break;
+            NEXT_FAST();
         }
         case OP_STORE_LOCAL: {
             int slot   = (int)INSTR_Bx(instr);
             Value *old = frame->base[slot];
             frame->base[slot] = POP();
+            if (xs_is_smi(old)) NEXT_FAST();
             if (old && old != XS_DELETED_VAL && old != XS_UNSET_VAL) value_decref(old);
-            break;
+            NEXT_FAST();
         }
         case OP_DEL_LOCAL: {
             /* A = 1 marks a top-level slot reserved ahead of its
@@ -2285,7 +2331,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 break;
             }
             PUSH(value_incref(uvv));
-            break;
+            NEXT_FAST();
         }
         case OP_STORE_UPVALUE: {
             Upvalue *uv = CL->upvalues[INSTR_Bx(instr)];
@@ -2524,7 +2570,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (y != 0) {
                     vm->sp--;
                     vm->sp[-1] = xs_int_to_smi(y == -1 ? 0 : x % y);
-                    break;
+                    NEXT_FAST();
                 }
             }
             Value *b=POP(), *a=POP();
@@ -3004,7 +3050,29 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             const char *name = cur_consts[INSTR_Bx(instr)]->s;
             Value *val = POP(), *obj = POP();
             if (VAL_TAG(obj) == XS_MAP || VAL_TAG(obj) == XS_MODULE) {
-                map_set(obj->map, name, val);
+                /* same bucket cache as LOAD_FIELD: a bucket whose key is
+                   still `name` is the entry */
+                XSMap *om = obj->map;
+                XSChunk *chk = cur_chunk;
+                int ip_idx = (int)(frame->ip - chk->code) - 1;
+                uint64_t packed = chk->ic_version ? chk->ic_version[ip_idx] : 0;
+                int cb = (int)(packed & 0xFFFFFFFFu);
+                const char *bk = (int)(packed >> 32) == om->cap && cb < om->cap
+                                 ? om->keys[cb] : NULL;
+                if (bk && strcmp(bk, name) == 0) {
+                    Value *old = om->vals[cb];
+                    om->vals[cb] = value_incref(val);
+                    value_decref(old);
+                } else {
+                    map_set(om, name, val);
+                    int at = -1;
+                    map_get_at(om, name, &at);
+                    if (!chk->ic_version)
+                        chk->ic_version = xs_calloc((size_t)chk->len, sizeof(uint64_t));
+                    if (at >= 0)
+                        chk->ic_version[ip_idx] =
+                            ((uint64_t)(uint32_t)om->cap << 32) | (uint64_t)(uint32_t)at;
+                }
             } else if (VAL_TAG(obj) == XS_TUPLE) {
                 value_decref(val); value_decref(obj);
                 xs_runtime_error(vm_current_span(vm), "TypeError", NULL,
@@ -3028,18 +3096,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
 
         case OP_JUMP:
-            frame->ip += INSTR_sBx(instr); break;
+            frame->ip += INSTR_sBx(instr); NEXT_FAST();
         case OP_JUMP_IF_FALSE: {
             Value *cond = POP();
             int t = cond == XS_TRUE_VAL ? 1 : cond == XS_FALSE_VAL ? 0 : value_truthy(cond);
             if (!t) frame->ip += INSTR_sBx(instr);
-            value_decref(cond); break;
+            value_decref(cond); NEXT_FAST();
         }
         case OP_JUMP_IF_TRUE: {
             Value *cond = POP();
             int t = cond == XS_TRUE_VAL ? 1 : cond == XS_FALSE_VAL ? 0 : value_truthy(cond);
             if (t) frame->ip += INSTR_sBx(instr);
-            value_decref(cond); break;
+            value_decref(cond); NEXT_FAST();
         }
 
         case OP_MAKE_CLOSURE: {
@@ -3155,44 +3223,20 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             } else if (VAL_TAG(callee) == XS_MAP || VAL_TAG(callee) == XS_MODULE) {
                 Value *fields = map_get_lit(callee->map, "__fields");
                 if (fields && VAL_TAG(fields) == XS_MAP) {
-                    Value *inst = xs_map_new();
-                    for (int oi = 0; oi < fields->map->len; oi++) {
-                        int j = fields->map->order[oi];
-                        if (j >= 0 && j < fields->map->cap && fields->map->keys[j]) {
-                            Value *fv = fields->map->vals[j];
-                            /* mutable defaults are templates; clone per
-                               instance so two instances don't share. */
-                            Value *cv = (fv && (VAL_TAG(fv) == XS_ARRAY ||
-                                                VAL_TAG(fv) == XS_MAP))
-                                ? value_copy(fv) : value_incref(fv);
-                            map_set(inst->map, fields->map->keys[j], cv);
-                            if (fv && (VAL_TAG(fv) == XS_ARRAY || VAL_TAG(fv) == XS_MAP))
-                                value_decref(cv);
-                        }
-                    }
-                    Value *methods = map_get_lit(callee->map, "__methods");
-                    if (methods && VAL_TAG(methods) == XS_MAP)
-                        for (int j = 0; j < methods->map->cap; j++)
-                            if (methods->map->keys[j])
-                                map_set(inst->map, methods->map->keys[j],
-                                        value_incref(methods->map->vals[j]));
+                    Value *inst = vm_new_instance(callee);
                     Value *cls_name = map_get_lit(callee->map, "__name");
-                    if (cls_name) map_set(inst->map, "__type", value_incref(cls_name));
+                    if (cls_name) map_set(inst->map, "__type", cls_name);
                     Value *bases = map_get_lit(callee->map, "__bases");
                     if (bases) {
-                        map_set(inst->map, "__bases", value_incref(bases));
+                        map_set(inst->map, "__bases", bases);
                         if (VAL_TAG(bases) == XS_ARRAY && bases->arr->len > 0) {
                             Value *super_inst = xs_map_new();
                             Value *base_cls = bases->arr->items[0];
                             if (VAL_TAG(base_cls) == XS_MAP) {
                                 Value *bm = map_get_lit(base_cls->map, "__methods");
-                                if (bm && VAL_TAG(bm) == XS_MAP)
-                                    for (int bj = 0; bj < bm->map->cap; bj++)
-                                        if (bm->map->keys[bj])
-                                            map_set(super_inst->map, bm->map->keys[bj],
-                                                    value_incref(bm->map->vals[bj]));
+                                if (bm) map_set_proto(super_inst->map, bm);
                             }
-                            map_set(super_inst->map, "__self", value_incref(inst));
+                            map_set(super_inst->map, "__self", inst);
                             map_set(inst->map, "super", super_inst);
                             value_decref(super_inst);
                         }
@@ -3208,7 +3252,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             int j = fields->map->order ? fields->map->order[oi] : oi;
                             if (j < fields->map->cap && fields->map->keys[j])
                                 map_set(inst->map, fields->map->keys[j],
-                                        value_incref(vm->sp[-argc + fi++]));
+                                        vm->sp[-argc + fi++]);
                         }
                     } else if (argc > 0 && fields->map->len > 0) {
                         /* class has methods (incl. init?) — only do positional
@@ -3221,7 +3265,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                 int j = fields->map->order ? fields->map->order[oi] : oi;
                                 if (j < fields->map->cap && fields->map->keys[j])
                                     map_set(inst->map, fields->map->keys[j],
-                                            value_incref(vm->sp[-argc + fi++]));
+                                            vm->sp[-argc + fi++]);
                             }
                         }
                     }
@@ -3753,7 +3797,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                through to the generic map-method machinery and rejected
                .push/.contains/etc with "no method". Mirror the most
                common methods here. */
-            if (VAL_TAG(mc_obj) == XS_MAP && mc_obj->map) {
+            if (VAL_TAG(mc_obj) == XS_MAP && mc_obj->map && !mc_obj->map->proto) {
                 Value *_ct = map_get_lit(mc_obj->map, "_type");
                 if (_ct && VAL_TAG(_ct) == XS_STR && _ct->s) {
                     const char *ct = _ct->s;
@@ -4092,7 +4136,17 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                    (the classic short-lived `greet(A()); greet(B())`
                    shape) don't share a cache slot and dispatch the
                    first type's method to the second. */
-                {
+                if (mc_obj->map->proto) {
+                    /* an instance: its method table is one lookup away,
+                       and caching by map address would miss for every
+                       new instance */
+                    Value *m = map_get(mc_obj->map, mc_name);
+                    if (m && (VAL_TAG(m) == XS_CLOSURE || VAL_TAG(m) == XS_NATIVE ||
+                              VAL_TAG(m) == XS_FUNC)) {
+                        mc_cached_fn = m;
+                        goto map_generic_method;
+                    }
+                } else {
                     int64_t type_tag = (int64_t)(intptr_t)mc_obj->map;
                     Value *type_name = map_get_lit(mc_obj->map, "__type");
                     if (type_name && VAL_TAG(type_name) == XS_STR && type_name->s) {
@@ -4353,8 +4407,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *m=xs_map_new();
                     for(int j=0;j<mc_obj->map->cap;j++){
                         if(mc_obj->map->keys[j])
-                            map_set(m->map,mc_obj->map->keys[j],value_incref(mc_obj->map->vals[j]));
+                            map_set(m->map,mc_obj->map->keys[j],mc_obj->map->vals[j]);
                     }
+                    map_set_proto(m->map, mc_obj->map->proto);
                     mc_result=m;
                 } else if (strcmp(mc_name,"items")==0) {
                     /* alias for entries */
@@ -4536,7 +4591,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             needs_self     = mc_cached_needs_self;
                         } else {
                             is_module_call = (VAL_TAG(mc_obj) == XS_MODULE) ||
-                                (VAL_TAG(mc_obj) == XS_MAP && !map_get_lit(mc_obj->map, "__type") &&
+                                (VAL_TAG(mc_obj) == XS_MAP && !mc_obj->map->proto && !map_get_lit(mc_obj->map, "__type") &&
                                  !map_get_lit(mc_obj->map, "__methods") && !map_get_lit(mc_obj->map, "__fields") &&
                                  !map_get_lit(mc_obj->map, "__self"));
                             /* async.channel() / async.signal() return an
@@ -4562,6 +4617,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                the same receiver + method name hits fast and
                                can skip the probes above. Match the lookup
                                keying above: fold __type into the tag. */
+                            if (!mc_obj->map->proto) {
                             int64_t upd_tag = (int64_t)(intptr_t)mc_obj->map;
                             Value *tn = map_get_lit(mc_obj->map, "__type");
                             if (tn && VAL_TAG(tn) == XS_STR && tn->s) {
@@ -4576,6 +4632,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                          mc_name, fn,
                                          (uint8_t)is_module_call,
                                          (uint8_t)needs_self);
+                            }
                         }
                         if (VAL_TAG(fn) == XS_CLOSURE && needs_self && !is_module_call) {
                             /* super proxy: replace self with __self */
@@ -4636,37 +4693,20 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         Value *methods = map_get_lit(cls->map, "__methods");
                         Value *init_fn = (methods && VAL_TAG(methods) == XS_MAP)
                                          ? map_get_lit(methods->map, "init") : NULL;
-                        Value *inst = xs_map_new();
+                        Value *inst = vm_new_instance(cls);
                         if (fields && VAL_TAG(fields) == XS_MAP) {
-                            for (int oi = 0; oi < fields->map->len; oi++) {
-                                int j = fields->map->order[oi];
-                                if (j < 0 || j >= fields->map->cap || !fields->map->keys[j]) continue;
-                                Value *fv = fields->map->vals[j];
-                                Value *cv = (fv && (VAL_TAG(fv) == XS_ARRAY ||
-                                                    VAL_TAG(fv) == XS_MAP))
-                                            ? value_copy(fv) : value_incref(fv);
-                                map_set(inst->map, fields->map->keys[j], cv);
-                                if (fv && (VAL_TAG(fv) == XS_ARRAY || VAL_TAG(fv) == XS_MAP))
-                                    value_decref(cv);
-                            }
                             if (!init_fn && mc_argc > 0) {
                                 int fi = 0;
                                 for (int oi = 0; oi < fields->map->len && fi < mc_argc; oi++) {
                                     int j = fields->map->order ? fields->map->order[oi] : oi;
                                     if (j < fields->map->cap && fields->map->keys[j])
                                         map_set(inst->map, fields->map->keys[j],
-                                                value_incref(mc_args[fi++]));
+                                                mc_args[fi++]);
                                 }
                             }
                         }
-                        if (methods && VAL_TAG(methods) == XS_MAP) {
-                            for (int j = 0; j < methods->map->cap; j++)
-                                if (methods->map->keys[j])
-                                    map_set(inst->map, methods->map->keys[j],
-                                            value_incref(methods->map->vals[j]));
-                        }
                         Value *cls_name = map_get_lit(cls->map, "__name");
-                        if (cls_name) map_set(inst->map, "__type", value_incref(cls_name));
+                        if (cls_name) map_set(inst->map, "__type", cls_name);
                         for (int j = 0; j < mc_argc; j++) value_decref(POP());
                         value_decref(POP());
                         PUSH(inst);
@@ -6595,7 +6635,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
 
         case OP_LOOP:
             frame->ip += INSTR_sBx(instr);
-            break;
+            NEXT_FAST();
 
         // --- effects
         case OP_EFFECT_HANDLE: {
@@ -7488,43 +7528,19 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             Value *ia_s[256], **inst_args = nargs <= 256 ? ia_s : malloc(nargs * sizeof(Value*));
             for (int i = nargs - 1; i >= 0; i--) inst_args[i] = POP();
             Value *cls_val = POP();
-            Value *inst = xs_map_new();
+            Value *inst = NULL, *type_val = NULL;
             if (VAL_TAG(cls_val) == XS_MAP || VAL_TAG(cls_val) == XS_MODULE) {
                 /* the type's own name, not the spelling at the literal:
                    `P { ... }` after `let P = Point` is a Point */
                 Value *own = map_get_lit(cls_val->map, "__type");
                 if (!own || VAL_TAG(own) != XS_STR) own = map_get_lit(cls_val->map, "__name");
-                if (own && VAL_TAG(own) == XS_STR && own->s && own->s[0]) cls_name = own->s;
-                Value *fields = map_get_lit(cls_val->map, "__fields");
-                if (fields && VAL_TAG(fields) == XS_MAP) {
-                    /* declaration order, so instances print like the
-                       interpreter's: `Pet { name: rex, age: 3 }` */
-                    for (int oi = 0; oi < fields->map->len; oi++) {
-                        int j = fields->map->order[oi];
-                        if (j >= 0 && j < fields->map->cap && fields->map->keys[j]) {
-                            Value *fv = fields->map->vals[j];
-                            /* Mutable defaults must be cloned per instance
-                               so two instances don't share the same array
-                               or map. */
-                            Value *cv = (fv && (VAL_TAG(fv) == XS_ARRAY ||
-                                                VAL_TAG(fv) == XS_MAP))
-                                ? value_copy(fv) : value_incref(fv);
-                            map_set(inst->map, fields->map->keys[j], cv);
-                            if (fv && (VAL_TAG(fv) == XS_ARRAY || VAL_TAG(fv) == XS_MAP))
-                                value_decref(cv);
-                        }
-                    }
-                }
-                Value *methods = map_get_lit(cls_val->map, "__methods");
-                if (methods && VAL_TAG(methods) == XS_MAP) {
-                    for (int j = 0; j < methods->map->cap; j++) {
-                        if (methods->map->keys[j])
-                            map_set(inst->map, methods->map->keys[j],
-                                    value_incref(methods->map->vals[j]));
-                    }
-                }
+                if (own && VAL_TAG(own) == XS_STR && own->s && own->s[0]) type_val = own;
+                inst = vm_new_instance(cls_val);
+            } else {
+                inst = xs_map_new();
             }
-            { Value *nv = xs_str(cls_name); map_set(inst->map, "__type", nv); value_decref(nv); }
+            if (type_val) map_set(inst->map, "__type", type_val);
+            else { Value *nv = xs_str(cls_name); map_set(inst->map, "__type", nv); value_decref(nv); }
             {
                 Value *mi_init = map_get_lit(inst->map, "init");
                 if (mi_init && VAL_TAG(mi_init) == XS_NATIVE && nargs > 0) {
@@ -7902,6 +7918,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     free(keys[i]);
                 }
                 free(keys);
+                if (src->map->proto && !dst->map->proto)
+                    map_set_proto(dst->map, src->map->proto);
             }
             value_decref(src);
             PUSH(dst);
@@ -8472,6 +8490,7 @@ int vm_method_call_fast(VM *vm, int argc) {
 
     /* ---- Map / module IC route ---- */
     if (VAL_TAG(obj) != XS_MAP && VAL_TAG(obj) != XS_MODULE) return 1;
+    if (obj->map->proto) return 1;   /* instances aren't cached */
     /* The slow-path OP_METHOD_CALL keys its IC slot off the IP that
        has already been advanced past this opcode (the dispatch loop
        does `*frame->ip++`). We're called BEFORE that bump, so add 1

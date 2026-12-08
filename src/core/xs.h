@@ -88,6 +88,10 @@ struct XSMap {
     uint32_t *hashes;
     /* keys, vals, hashes and order are one allocation, owned by keys:
        free it with map_free / map_free_storage, never piece by piece */
+    /* an instance's methods: the type's method map, looked up when a key
+       isn't in this map. Not part of the map otherwise (keys, len,
+       iteration and equality don't see it). Owned reference or NULL. */
+    Value   *proto;
 };
 
 struct XSFunc {

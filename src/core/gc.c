@@ -343,6 +343,7 @@ static void visit_refs(Value *v, visit_fn visitor, void *ctx) {
                     if (v->map->keys[i] && v->map->vals[i])
                         visitor(v->map->vals[i], ctx);
                 }
+                if (v->map->proto) visitor(v->map->proto, ctx);
             }
             break;
         case XS_STRUCT_VAL:
@@ -621,6 +622,7 @@ Value **gc_get_referrers(Value *obj, int *count_out) {
                     if (v->map) {
                         for (int i = 0; i < v->map->cap && !found; i++)
                             if (v->map->keys[i] && v->map->vals[i] == obj) found = 1;
+                        if (v->map->proto == obj) found = 1;
                     }
                     break;
                 case XS_STRUCT_VAL:
@@ -833,6 +835,13 @@ int gc_collect_gen(int generation) {
             case XS_MAP:
             case XS_MODULE:
                 if (v->map) {
+                    if (v->map->proto) {
+                        int in_garbage = 0;
+                        for (int k = 0; k < garbage_len; k++)
+                            if (garbage[k]->value == v->map->proto) { in_garbage = 1; break; }
+                        if (!in_garbage) value_decref(v->map->proto);
+                        v->map->proto = NULL;
+                    }
                     for (int j = 0; j < v->map->cap; j++) {
                         if (v->map->keys[j]) {
                             Value *child = v->map->vals[j];
