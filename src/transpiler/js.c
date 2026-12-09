@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <inttypes.h>
+#include <math.h>
 
 #include "core/strbuf.h"
 #include "core/lexer.h"
@@ -12,6 +13,7 @@
 #include "core/ast.h"
 #include "semantic/purity.h"
 #include "core/value.h"
+#include "transpiler/classes.h"
 
 /* forward declarations */
 static void emit_node(SB *s, Node *n, int depth);
@@ -77,6 +79,28 @@ static const char *js_declare(const char *name, int depth) {
     return d->js;
 }
 
+/* a function's parameters are declarations of its body: they hide
+   whatever an outer scope renamed, and a `let` of the same name in the
+   body is a redeclaration */
+static void js_push_decl(const char *name, int depth) {
+    if (g_js_n_decls == g_js_cap_decls) {
+        g_js_cap_decls = g_js_cap_decls ? g_js_cap_decls * 2 : 64;
+        g_js_decls = xs_realloc(g_js_decls, (size_t)g_js_cap_decls * sizeof(JsDecl));
+    }
+    JsDecl *d = &g_js_decls[g_js_n_decls++];
+    d->name = xs_strdup(name);
+    d->js = xs_strdup(name);
+    d->scope = depth;
+}
+
+static void js_bind_params(ParamList *pl, int skip_self, int depth) {
+    for (int i = 0; i < pl->len; i++) {
+        const char *nm = pl->items[i].name;
+        if (!nm || (skip_self && strcmp(nm, "self") == 0)) continue;
+        js_push_decl(nm, depth);
+    }
+}
+
 /* `let name = value;` with the value emitted before the name is
    declared, so `let a = a + 1` still reads the outer `a` */
 static void emit_js_let(SB *s, const char *name, Node *pattern, Node *value,
@@ -104,6 +128,208 @@ static void emit_js_let(SB *s, const char *name, Node *pattern, Node *value,
    wrapper. g_js_fn_defers is -1 outside any function, where a defer
    runs right away. */
 static int g_js_fn_defers = -1;
+
+/* Functions that perform an effect, directly or through a call to
+   another such function. They become generators, and a call to one
+   from generator code is a `yield*`, so a handle sees its performs. */
+static Node **g_js_fns;
+static char  *g_js_fn_eff;
+static int    g_js_nfns, g_js_capfns;
+static int    g_js_in_gen;
+static int    g_js_call_plain;
+
+static void js_collect_fns(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (!n) return;
+    if (VAL_TAG(n) == NODE_FN_DECL && n->fn_decl.name && n->fn_decl.body) {
+        if (g_js_nfns == g_js_capfns) {
+            g_js_capfns = g_js_capfns ? g_js_capfns * 2 : 32;
+            g_js_fns = xs_realloc(g_js_fns, (size_t)g_js_capfns * sizeof(Node *));
+        }
+        g_js_fns[g_js_nfns++] = n;
+    }
+    wv_children(n, js_collect_fns, ud);
+}
+
+static int js_is_effectful(const char *name) {
+    if (!name) return 0;
+    for (int i = 0; i < g_js_nfns; i++)
+        if (g_js_fn_eff[i] && strcmp(g_js_fns[i]->fn_decl.name, name) == 0) return 1;
+    return 0;
+}
+
+/* The effects (Effect.op) each function can let out: its performs and
+   those of the functions it calls, less what a handle around them in
+   the function catches. A function that lets one out is a generator. */
+typedef struct { char **v; int n, cap; } JsEffs;
+static JsEffs *g_js_fn_effs;
+static Node **g_js_ew_handles;
+static int g_js_ew_n, g_js_ew_cap;
+
+static int js_effs_add(JsEffs *s, const char *e) {
+    for (int k = 0; k < s->n; k++) if (strcmp(s->v[k], e) == 0) return 0;
+    if (s->n == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 4;
+        s->v = xs_realloc(s->v, (size_t)s->cap * sizeof(char *));
+    }
+    s->v[s->n++] = xs_strdup(e);
+    return 1;
+}
+
+static int js_effect_caught(const char *e) {
+    for (int k = g_js_ew_n - 1; k >= 0; k--) {
+        Node *h = g_js_ew_handles[k];
+        for (int a = 0; a < h->handle.arms.len; a++) {
+            EffectArm *arm = &h->handle.arms.items[a];
+            if (!arm->effect_name || !arm->op_name) continue;
+            size_t el = strlen(arm->effect_name);
+            if (strncmp(e, arm->effect_name, el) == 0 && e[el] == '.' &&
+                strcmp(e + el + 1, arm->op_name) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static int js_fn_index(const char *name) {
+    for (int i = 0; name && i < g_js_nfns; i++)
+        if (strcmp(g_js_fns[i]->fn_decl.name, name) == 0) return i;
+    return -1;
+}
+
+static void js_effect_walk(Node **slot, void *ud) {
+    Node *n = *slot;
+    JsEffs *out = ud;
+    if (!n) return;
+    if (VAL_TAG(n) == NODE_FN_DECL || VAL_TAG(n) == NODE_LAMBDA) return;
+    if (VAL_TAG(n) == NODE_PERFORM && n->perform.effect_name && n->perform.op_name) {
+        char e[256];
+        snprintf(e, sizeof e, "%s.%s", n->perform.effect_name, n->perform.op_name);
+        if (!js_effect_caught(e)) js_effs_add(out, e);
+    }
+    if (VAL_TAG(n) == NODE_CALL && n->call.callee && VAL_TAG(n->call.callee) == NODE_IDENT) {
+        int g = js_fn_index(n->call.callee->ident.name);
+        if (g >= 0)
+            for (int k = 0; k < g_js_fn_effs[g].n; k++)
+                if (!js_effect_caught(g_js_fn_effs[g].v[k])) js_effs_add(out, g_js_fn_effs[g].v[k]);
+    }
+    if (VAL_TAG(n) == NODE_HANDLE) {
+        if (g_js_ew_n == g_js_ew_cap) {
+            g_js_ew_cap = g_js_ew_cap ? g_js_ew_cap * 2 : 8;
+            g_js_ew_handles = xs_realloc(g_js_ew_handles, (size_t)g_js_ew_cap * sizeof(Node *));
+        }
+        g_js_ew_handles[g_js_ew_n++] = n;
+        js_effect_walk(&n->handle.expr, ud);
+        g_js_ew_n--;
+        for (int a = 0; a < n->handle.arms.len; a++)
+            js_effect_walk(&n->handle.arms.items[a].body, ud);
+        return;
+    }
+    wv_children(n, js_effect_walk, ud);
+}
+
+static void js_find_effectful(Node *program) {
+    if (g_js_fn_effs) {
+        for (int i = 0; i < g_js_nfns; i++) {
+            for (int k = 0; k < g_js_fn_effs[i].n; k++) free(g_js_fn_effs[i].v[k]);
+            free(g_js_fn_effs[i].v);
+        }
+        free(g_js_fn_effs);
+    }
+    g_js_nfns = 0;
+    js_collect_fns(&program, NULL);
+    g_js_fn_effs = xs_calloc((size_t)(g_js_nfns ? g_js_nfns : 1), sizeof(JsEffs));
+    for (int changed = 1; changed; ) {
+        changed = 0;
+        for (int i = 0; i < g_js_nfns; i++) {
+            int before = g_js_fn_effs[i].n;
+            g_js_ew_n = 0;
+            js_effect_walk(&g_js_fns[i]->fn_decl.body, &g_js_fn_effs[i]);
+            if (g_js_fn_effs[i].n != before) changed = 1;
+        }
+    }
+    free(g_js_fn_eff);
+    g_js_fn_eff = xs_calloc((size_t)(g_js_nfns ? g_js_nfns : 1), 1);
+    for (int i = 0; i < g_js_nfns; i++) g_js_fn_eff[i] = g_js_fn_effs[i].n > 0;
+}
+
+/* resume calls in a handler arm (not counting nested handles' arms) */
+static void js_count_resumes(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (!n) return;
+    if (VAL_TAG(n) == NODE_RESUME) (*(int *)ud)++;
+    if (VAL_TAG(n) == NODE_HANDLE) { js_count_resumes(&n->handle.expr, ud); return; }
+    if (VAL_TAG(n) == NODE_FN_DECL || VAL_TAG(n) == NODE_LAMBDA) return;
+    wv_children(n, js_count_resumes, ud);
+}
+
+/* an arm whose one resume is its last expression: resuming is just
+   carrying on with the body, which the driver does in a loop */
+static int js_arm_tail_resumes(Node *body) {
+    int k = 0;
+    js_count_resumes(&body, &k);
+    if (k != 1 || !body) return 0;
+    Node *last = VAL_TAG(body) == NODE_BLOCK ? body->block.expr : body;
+    return last && VAL_TAG(last) == NODE_RESUME;
+}
+
+/* Loops being emitted, innermost last: the variable a `break v` sets
+   (a loop used as a value returns it), or NULL for a statement loop */
+static const char *g_js_bv[128];
+static const char *g_js_bv_label[128];
+/* how deep in value forms (which JS emits as functions) the loop is,
+   and whether a jump from deeper (a throw) needs catching at it */
+static int g_js_bv_level[128], g_js_bv_id[128], g_js_bv_catch[128];
+static int g_js_bv_n = 0;
+static int g_js_bv_seq = 0;
+static int g_js_xlevel = 0;
+static void js_bv_push(const char *var, const char *label) {
+    if (g_js_bv_n < 128) {
+        g_js_bv[g_js_bv_n] = var; g_js_bv_label[g_js_bv_n] = label;
+        g_js_bv_level[g_js_bv_n] = g_js_xlevel;
+        g_js_bv_id[g_js_bv_n] = g_js_bv_seq++;
+        g_js_bv_catch[g_js_bv_n] = 0;
+    }
+    g_js_bv_n++;
+}
+static void js_bv_pop(void) { if (g_js_bv_n > 0) g_js_bv_n--; }
+static int js_bv_index(const char *label) {
+    for (int k = (g_js_bv_n < 128 ? g_js_bv_n : 128) - 1; k >= 0; k--) {
+        if (!label || (g_js_bv_label[k] && strcmp(g_js_bv_label[k], label) == 0))
+            return k;
+    }
+    return -1;
+}
+static const char *js_bv_target(const char *label) {
+    int k = js_bv_index(label);
+    return k >= 0 ? g_js_bv[k] : NULL;
+}
+/* After a loop's body: if a jump reached it from inside a value form,
+   it came as a throw; catch it around the body (from body_at on) and
+   turn it into the loop's own break / continue. */
+static void js_loop_catch_jumps(SB *s, int body_at, int depth) {
+    int k = g_js_bv_n - 1;
+    if (k < 0 || k >= 128 || !g_js_bv_catch[k]) return;
+    const char *open = "try {\n";
+    int ol = (int)strlen(open);
+    sb_ensure(s, ol);
+    memmove(s->data + body_at + ol, s->data + body_at, (size_t)(s->len - body_at));
+    memcpy(s->data + body_at, open, (size_t)ol);
+    s->len += ol;
+    s->data[s->len] = 0;
+    sb_indent(s, depth);
+    sb_printf(s, "} catch (__j) {\n");
+    sb_indent(s, depth + 1);
+    sb_printf(s, "if (!(__j instanceof __XsJump) || __j.id !== %d) throw __j;\n", g_js_bv_id[k]);
+    sb_indent(s, depth + 1);
+    if (g_js_bv[k])
+        sb_printf(s, "if (__j.kind === 'break') { %s = __j.v; break; }\n", g_js_bv[k]);
+    else
+        sb_add(s, "if (__j.kind === 'break') break;\n");
+    sb_indent(s, depth + 1);
+    sb_add(s, "continue;\n");
+    sb_indent(s, depth);
+    sb_add(s, "}\n");
+}
 
 typedef struct { SB *out; SB buf; int saved; int decls; } DeferScope;
 
@@ -484,6 +710,65 @@ static void emit_params(SB *s, ParamList *pl) {
     emit_params_ex(s, pl, 0);
 }
 
+/* `a + b + c + ...` nests one call per operator, and JS engines can't
+   parse past a thousand or two of those. A long run of one operator
+   instead goes step by step on a temporary, in the same order. */
+static int g_js_chain_seq;
+static void js_has_suspend_cb(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (!n || *(int *)ud) return;
+    if (VAL_TAG(n) == NODE_YIELD || VAL_TAG(n) == NODE_AWAIT || VAL_TAG(n) == NODE_PERFORM) {
+        *(int *)ud = 1;
+        return;
+    }
+    wv_children(n, js_has_suspend_cb, ud);
+}
+
+static int js_emit_long_chain(SB *s, Node *n, int depth) {
+    static const char *const ops[] = { "+", "-", "*", "/", "%", "++", "//", "&", "|", "^",
+                                       "<<", ">>", NULL };
+    const char *op = n->binop.op;
+    int ok = 0;
+    for (int k = 0; ops[k]; k++) if (strcmp(op, ops[k]) == 0) ok = 1;
+    if (!ok) return 0;
+    int len = 0;
+    Node *c = n;
+    while (VAL_TAG(c) == NODE_BINOP && strcmp(c->binop.op, op) == 0) { len++; c = c->binop.left; }
+    if (len < 256) return 0;
+    int suspends = 0;
+    Node *base = n;
+    Node **rights = xs_malloc(sizeof(Node *) * (size_t)len);
+    for (int k = len - 1; k >= 0; k--) {
+        rights[k] = base->binop.right;
+        js_has_suspend_cb(&rights[k], &suspends);
+        base = base->binop.left;
+    }
+    js_has_suspend_cb(&base, &suspends);
+    if (suspends) { free(rights); return 0; }
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, "__ch%d", g_js_chain_seq++);
+    Node id;
+    memset(&id, 0, sizeof id);
+    id.tag = NODE_IDENT;
+    id.ident.name = tmp;
+    sb_printf(s, "(() => { let %s = ", tmp);
+    emit_expr(s, base, depth);
+    sb_add(s, ";\n");
+    for (int k = 0; k < len; k++) {
+        Node step = *n;
+        step.binop.left = &id;
+        step.binop.right = rights[k];
+        sb_indent(s, depth + 1);
+        sb_printf(s, "%s = ", tmp);
+        emit_expr(s, &step, depth + 1);
+        sb_add(s, ";\n");
+    }
+    sb_indent(s, depth);
+    sb_printf(s, "return %s; })()", tmp);
+    free(rights);
+    return 1;
+}
+
 /* expression emitter */
 /* `t op= v` is emitted as `t = t op v`, so every operator goes through
    the same path (and the same type checks) as the plain binop. The
@@ -509,7 +794,20 @@ static void free_compound(Node *as) {
     free(as);
 }
 
+static void emit_expr_raw(SB *s, Node *n, int depth);
+/* forms JS emits as a function called in place: a break / continue in
+   one can't reach a loop outside it directly */
 static void emit_expr(SB *s, Node *n, int depth) {
+    int fn_form = n && (VAL_TAG(n) == NODE_IF || VAL_TAG(n) == NODE_MATCH ||
+                        VAL_TAG(n) == NODE_BLOCK || VAL_TAG(n) == NODE_TRY ||
+                        VAL_TAG(n) == NODE_DO_EXPR || VAL_TAG(n) == NODE_WHILE ||
+                        VAL_TAG(n) == NODE_FOR || VAL_TAG(n) == NODE_LOOP);
+    if (fn_form) g_js_xlevel++;
+    emit_expr_raw(s, n, depth);
+    if (fn_form) g_js_xlevel--;
+}
+
+static void emit_expr_raw(SB *s, Node *n, int depth) {
     if (!n) { sb_add(s, "undefined"); return; }
     switch (VAL_TAG(n)) {
     case NODE_LIT_INT:
@@ -535,7 +833,16 @@ static void emit_expr(SB *s, Node *n, int depth) {
             snprintf(buf, sizeof buf, "%.*g", prec, n->lit_float.fval);
             double back; if (sscanf(buf, "%lf", &back) == 1 && back == n->lit_float.fval) break;
         }
-        sb_add(s, buf);
+        /* a float with a whole value is boxed, so it stays a float */
+        double fv = n->lit_float.fval;
+        if (fv != fv)
+            sb_add(s, "NaN");
+        else if (fv - fv != 0.0)
+            sb_add(s, fv < 0 ? "-Infinity" : "Infinity");
+        else if (fv == floor(fv))
+            sb_printf(s, "__xs_F(%s)", buf);
+        else
+            sb_add(s, buf);
         break;
     }
     case NODE_LIT_DURATION:
@@ -668,6 +975,12 @@ static void emit_expr(SB *s, Node *n, int depth) {
         break;
     }
     case NODE_IDENT: {
+        /* a parameter a named-argument call left out: JS's own default
+           parameters apply to undefined (and not to an explicit null) */
+        if (n->ident.name && strcmp(n->ident.name, XS_MISSING_ARG) == 0) {
+            sb_add(s, "undefined");
+            break;
+        }
         int wrap_del = js_is_deleted_var(n->ident.name);
         if (wrap_del) sb_add(s, "__xs_check_deleted(");
         if (in_class_method && n->ident.name && strcmp(n->ident.name, "self") == 0)
@@ -681,6 +994,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
     }
     case NODE_BINOP: {
         const char *op = n->binop.op;
+        if (js_emit_long_chain(s, n, depth)) break;
         if (strcmp(op, "++") == 0) {
             /* ++ in XS is concat: array + array -> array, string +
                string -> string, map + map -> merge. JS's bare `+`
@@ -755,11 +1069,11 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 (n->binop.left  && VAL_TAG(n->binop.left)  == NODE_LIT_FLOAT) ||
                 (n->binop.right && VAL_TAG(n->binop.right) == NODE_LIT_FLOAT);
             if (either_float) {
-                sb_addc(s, '(');
+                sb_add(s, "__xs_F(__xs_num(");
                 emit_expr(s, n->binop.left, depth);
-                sb_add(s, " / ");
+                sb_add(s, ") / __xs_num(");
                 emit_expr(s, n->binop.right, depth);
-                sb_addc(s, ')');
+                sb_add(s, "))");
             } else {
                 sb_add(s, "__xs_div(");
                 emit_expr(s, n->binop.left, depth);
@@ -798,11 +1112,12 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 if (n->binop.right->lit_string.sval) sb_add(s, n->binop.right->lit_string.sval);
             }
             sb_add(s, "\")");
-        } else if (strcmp(op, "in") == 0) {
+        } else if (strcmp(op, "in") == 0 || strcmp(op, "not in") == 0) {
             /* x in collection -> __xs_contains(collection, x) */
-            sb_add(s, "__xs_contains(");
+            /* the left side runs first, as everywhere else */
+            sb_add(s, op[0] == 'n' ? "((__x) => !__xs_contains(" : "((__x) => __xs_contains(");
             emit_expr(s, n->binop.right, depth);
-            sb_add(s, ", ");
+            sb_add(s, ", __x))(");
             emit_expr(s, n->binop.left, depth);
             sb_addc(s, ')');
         } else if (strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0 ||
@@ -844,8 +1159,13 @@ static void emit_expr(SB *s, Node *n, int depth) {
             emit_expr(s, n->unary.expr, depth);
             sb_addc(s, ')');
         } else if (n->unary.prefix && strcmp(op, "-") == 0 && n->unary.expr &&
-                   VAL_TAG(n->unary.expr) != NODE_LIT_INT &&
-                   VAL_TAG(n->unary.expr) != NODE_LIT_FLOAT) {
+                   VAL_TAG(n->unary.expr) == NODE_LIT_FLOAT) {
+            /* a float literal is boxed; JS's own minus would unbox it */
+            Node lit = *n->unary.expr;
+            lit.lit_float.fval = -lit.lit_float.fval;
+            emit_expr(s, &lit, depth);
+        } else if (n->unary.prefix && strcmp(op, "-") == 0 && n->unary.expr &&
+                   VAL_TAG(n->unary.expr) != NODE_LIT_INT) {
             sb_add(s, "__xs_neg(");
             emit_expr(s, n->unary.expr, depth);
             sb_addc(s, ')');
@@ -859,6 +1179,41 @@ static void emit_expr(SB *s, Node *n, int depth) {
         break;
     }
     case NODE_CALL: {
+        /* the C library's floating point, from methods.c: Math's own */
+        if (n->call.callee && VAL_TAG(n->call.callee) == NODE_IDENT &&
+            strcmp(n->call.callee->ident.name, "__xs_libm") == 0 && n->call.args.len >= 2 &&
+            VAL_TAG(n->call.args.items[0]) == NODE_LIT_STRING) {
+            const char *fn = n->call.args.items[0]->lit_string.sval;
+            if (strcmp(fn, "fmod") == 0) {
+                sb_add(s, "__xs_F(Number(");
+                emit_expr(s, n->call.args.items[1], depth);
+                sb_add(s, ") % Number(");
+                if (n->call.args.len > 2) emit_expr(s, n->call.args.items[2], depth);
+                sb_add(s, "))");
+                break;
+            }
+            sb_printf(s, "__xs_F(Math.%s(", fn);
+            for (int i = 1; i < n->call.args.len; i++) {
+                if (i > 1) sb_add(s, ", ");
+                sb_add(s, "Number(");
+                emit_expr(s, n->call.args.items[i], depth);
+                sb_addc(s, ')');
+            }
+            sb_add(s, "))");
+            break;
+        }
+        /* a call that performs, from generator code: delegate to it */
+        if (!g_js_call_plain && g_js_in_gen && n->call.callee &&
+            VAL_TAG(n->call.callee) == NODE_IDENT &&
+            js_is_effectful(n->call.callee->ident.name)) {
+            sb_add(s, "(yield* ");
+            g_js_call_plain = 1;
+            emit_expr(s, n, depth);
+            g_js_call_plain = 0;
+            sb_addc(s, ')');
+            break;
+        }
+        g_js_call_plain = 0;
         /* special builtins */
         if (is_callee_name(n->call.callee, "println")) {
             sb_add(s, "__xs_print(");
@@ -869,9 +1224,9 @@ static void emit_expr(SB *s, Node *n, int depth) {
         } else if (is_callee_name(n->call.callee, "bool")) {
             sb_add(s, "__xs_truthy(");
         } else if (is_callee_name(n->call.callee, "int")) {
-            sb_add(s, "__xs_to_int((");
+            sb_add(s, "__xs_to_int(");
         } else if (is_callee_name(n->call.callee, "float")) {
-            sb_add(s, "__xs_to_float((");
+            sb_add(s, "__xs_to_float(");
         } else if (is_callee_name(n->call.callee, "type")) {
             /* XS type names differ from JS typeof: int / float / str /
                array / map / null / bool. Route through __xs_type. */
@@ -967,14 +1322,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             }
             sb_addc(s, '}');
         }
-        /* int() / float() wrap the args in an extra paren that the
-           helper unwraps; everything else closes a single paren. */
-        if (is_callee_name(n->call.callee, "int") ||
-            is_callee_name(n->call.callee, "float")) {
-            sb_add(s, "))");
-        } else {
-            sb_addc(s, ')');
-        }
+        sb_addc(s, ')');
         break;
     }
     case NODE_METHOD_CALL: {
@@ -1007,7 +1355,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             break;
         }
         if (m && strcmp(m, "len") == 0 && nargs == 0) {
-            sb_add(s, "__xs_len(");
+            sb_add(s, "__xs_len_m(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
             break;
@@ -1422,9 +1770,9 @@ static void emit_expr(SB *s, Node *n, int depth) {
            materialised range Array (which then index-fails). */
         if (n->index.index && VAL_TAG(n->index.index) == NODE_RANGE) {
             Node *r = n->index.index;
-            sb_add(s, "(");
+            sb_add(s, "__xs_rslice(");
             emit_expr(s, n->index.obj, depth);
-            sb_add(s, ").slice(");
+            sb_add(s, ", ");
             if (r->range.start) emit_expr(s, r->range.start, depth);
             else sb_add(s, "0");
             sb_add(s, ", ");
@@ -1507,6 +1855,8 @@ static void emit_expr(SB *s, Node *n, int depth) {
     case NODE_LAMBDA: {
         int lam_is_gen = n->lambda.is_generator ||
                           node_has_perform(n->lambda.body);
+        int lam_saved_gen = g_js_in_gen;
+        g_js_in_gen = lam_is_gen;
         if (n->lambda.inferred_pure) sb_add(s, "__xs_mark_pure");
         sb_addc(s, '(');
         if (lam_is_gen) {
@@ -1515,6 +1865,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, " {\n");
             DeferScope ds;
             s = defer_scope_begin(&ds, s);
+            js_bind_params(&n->lambda.params, 0, depth + 1);
             if (n->lambda.body && VAL_TAG(n->lambda.body) == NODE_BLOCK) {
                 emit_block_body(s, n->lambda.body, depth + 1);
                 if (n->lambda.body->block.expr) {
@@ -1539,6 +1890,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 sb_add(s, "{\n");
                 DeferScope ds;
                 s = defer_scope_begin(&ds, s);
+                js_bind_params(&n->lambda.params, 0, depth + 1);
                 emit_block_body(s, n->lambda.body, depth + 1);
                 if (n->lambda.body->block.expr) {
                     sb_indent(s, depth + 1);
@@ -1550,12 +1902,16 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 sb_indent(s, depth);
                 sb_addc(s, '}');
             } else {
+                int lam_mark = g_js_n_decls;
+                js_bind_params(&n->lambda.params, 0, depth + 1);
                 sb_add(s, "{ return ");
-                emit_expr(s, n->lambda.body, depth);
+                emit_expr(s, n->lambda.body, depth + 1);
                 sb_add(s, "; }");
+                js_decls_pop_to(lam_mark);
             }
         }
         sb_addc(s, ')');
+        g_js_in_gen = lam_saved_gen;
         break;
     }
     case NODE_IF: {
@@ -1700,16 +2056,16 @@ static void emit_expr(SB *s, Node *n, int depth) {
     case NODE_STRUCT_INIT:
         sb_printf(s, "new %s(", n->struct_init.path ? n->struct_init.path : "Object");
         sb_addc(s, '{');
+        /* `...base` first, so the fields given override it */
+        if (n->struct_init.rest) {
+            sb_add(s, "...");
+            emit_expr(s, n->struct_init.rest, depth);
+        }
         for (int i = 0; i < n->struct_init.fields.len; i++) {
-            if (i) sb_add(s, ", ");
+            if (i || n->struct_init.rest) sb_add(s, ", ");
             sb_add(s, n->struct_init.fields.items[i].key);
             sb_add(s, ": ");
             emit_expr(s, n->struct_init.fields.items[i].val, depth);
-        }
-        if (n->struct_init.rest) {
-            if (n->struct_init.fields.len > 0) sb_add(s, ", ");
-            sb_add(s, "...");
-            emit_expr(s, n->struct_init.rest, depth);
         }
         sb_add(s, "})");
         break;
@@ -1724,9 +2080,13 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_indent(s, depth + 1 + i);
             sb_add(s, "for (const ");
             emit_expr(s, n->list_comp.clause_pats.items[i], depth);
-            sb_add(s, " of ");
+            /* as a for loop walks it: a map gives its keys, or its
+               (key, value) pairs to a tuple pattern */
+            sb_add(s, n->list_comp.clause_pats.items[i] &&
+                      VAL_TAG(n->list_comp.clause_pats.items[i]) == NODE_PAT_TUPLE
+                      ? " of __xs_iter_pairs(" : " of __xs_iter(");
             emit_expr(s, n->list_comp.clause_iters.items[i], depth);
-            sb_add(s, ") {\n");
+            sb_add(s, ")) {\n");
             if (i < n->list_comp.clause_conds.len && n->list_comp.clause_conds.items[i]) {
                 sb_indent(s, depth + 2 + i);
                 sb_add(s, "if (");
@@ -1758,9 +2118,13 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_indent(s, depth + 1 + i);
             sb_add(s, "for (const ");
             emit_expr(s, n->map_comp.clause_pats.items[i], depth);
-            sb_add(s, " of ");
+            /* as a for loop walks it: a map gives its keys, or its
+               (key, value) pairs to a tuple pattern */
+            sb_add(s, n->map_comp.clause_pats.items[i] &&
+                      VAL_TAG(n->map_comp.clause_pats.items[i]) == NODE_PAT_TUPLE
+                      ? " of __xs_iter_pairs(" : " of __xs_iter(");
             emit_expr(s, n->map_comp.clause_iters.items[i], depth);
-            sb_add(s, ") {\n");
+            sb_add(s, ")) {\n");
             if (i < n->map_comp.clause_conds.len && n->map_comp.clause_conds.items[i]) {
                 sb_indent(s, depth + 2 + i);
                 sb_add(s, "if (");
@@ -1915,6 +2279,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             in_class_method = 1;
             DeferScope ds;
             s = defer_scope_begin(&ds, s);
+            js_bind_params(&m->fn_decl.params, 0, depth + 3);
             if (m->fn_decl.body && VAL_TAG(m->fn_decl.body) == NODE_BLOCK) {
                 emit_block_body(s, m->fn_decl.body, depth + 3);
                 /* trailing block expr -> return value (matches XS semantics
@@ -2079,7 +2444,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
         if (n->try_.catch_arms.len > 0) {
             sb_add(s, " catch (__e) {\n");
             sb_indent(s, depth + 1);
-            sb_add(s, "if (__e instanceof __XsTryErr) throw __e;\n");
+            sb_add(s, "if (__e instanceof __XsTryErr || __e instanceof __XsJump) throw __e;\n");
             for (int i = 0; i < n->try_.catch_arms.len; i++) {
                 MatchArm *arm = &n->try_.catch_arms.items[i];
                 emit_pattern_bindings(s, arm->pattern, "__e", depth + 1);
@@ -2109,11 +2474,8 @@ static void emit_expr(SB *s, Node *n, int depth) {
                that are a single expression (like `println("done")`)
                came out as empty {}. */
             if (VAL_TAG(n->try_.finally_block) == NODE_BLOCK &&
-                n->try_.finally_block->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, n->try_.finally_block->block.expr, depth + 1);
-                sb_add(s, ";\n");
-            }
+                n->try_.finally_block->block.expr)
+                emit_stmt(s, n->try_.finally_block->block.expr, depth + 1);
             sb_indent(s, depth);
             sb_addc(s, '}');
         }
@@ -2142,11 +2504,13 @@ static void emit_expr(SB *s, Node *n, int depth) {
            live directly inside the function*(). For non-block bodies
            we still wrap with the gen-call check so a helper that itself
            performs gets `yield*`'d. */
-        sb_add(s, "(() => {\n");
-        sb_indent(s, depth + 1);
         Node *body = n->handle.expr;
+        int handle_saved_gen = g_js_in_gen;
+        sb_add(s, handle_saved_gen ? "(yield* (function*() {\n" : "(() => {\n");
+        sb_indent(s, depth + 1);
         if (body && VAL_TAG(body) == NODE_BLOCK) {
             sb_add(s, "const __body = (function*() {\n");
+            g_js_in_gen = 1;
             emit_block_body(s, body, depth + 2);
             if (body->block.expr) {
                 sb_indent(s, depth + 2);
@@ -2156,37 +2520,23 @@ static void emit_expr(SB *s, Node *n, int depth) {
             }
             sb_indent(s, depth + 1);
             sb_add(s, "});\n");
+            g_js_in_gen = handle_saved_gen;
         } else {
             sb_add(s, "const __body = (function*() { const __r = ");
             emit_expr(s, n->handle.expr, depth + 1);
             sb_add(s, "; if (__r && typeof __r.next === \"function\") return yield* __r; return __r; });\n");
         }
+        /* __xs_handle drives the body; each arm is a branch of one
+           function that gets the effect and the resume to use */
         sb_indent(s, depth + 1);
-        sb_add(s, "const __gen = __body();\n");
-        sb_indent(s, depth + 1);
-        sb_add(s, "let __result = __gen.next();\n");
-        sb_indent(s, depth + 1);
-        sb_add(s, "while (!__result.done) {\n");
-        sb_indent(s, depth + 2);
-        sb_add(s, "const __eff = __result.value;\n");
-        sb_indent(s, depth + 2);
-        sb_add(s, "let __resumed = false;\n");
-        sb_indent(s, depth + 2);
-        sb_add(s, "let __arm_value = undefined;\n");
-        sb_indent(s, depth + 2);
-        sb_add(s, "let __matched = false;\n");
+        sb_add(s, handle_saved_gen ? "return yield* __xs_handle_g(__body, (__eff, __deep, __tail) => {\n"
+                                   : "return __xs_handle(__body, (__eff, __deep, __tail) => {\n");
         for (int i = 0; i < n->handle.arms.len; i++) {
             EffectArm *earm = &n->handle.arms.items[i];
             sb_indent(s, depth + 2);
-            if (i == 0) sb_add(s, "if (");
-            else sb_add(s, "else if (");
-            sb_printf(s, "__eff && __eff.__effect === \"%s\" && __eff.__op === \"%s\"",
+            sb_printf(s, "if (__eff && __eff.__effect === \"%s\" && __eff.__op === \"%s\") {\n",
                       earm->effect_name ? earm->effect_name : "",
                       earm->op_name ? earm->op_name : "");
-            sb_add(s, ") {\n");
-            sb_indent(s, depth + 3);
-            sb_add(s, "__matched = true;\n");
-            /* bind handler parameters from __eff.__args */
             for (int p = 0; p < earm->params.len; p++) {
                 sb_indent(s, depth + 3);
                 sb_add(s, "const ");
@@ -2195,37 +2545,47 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 sb_printf(s, " = __eff.__args[%d];\n", p);
             }
             sb_indent(s, depth + 3);
-            sb_add(s, "const __xs_resume = (v) => { __resumed = true; __result = __gen.next(v); };\n");
+            sb_printf(s, "const __xs_resume = %s;\n",
+                      js_arm_tail_resumes(earm->body) ? "__tail" : "__deep");
             if (earm->body && VAL_TAG(earm->body) == NODE_BLOCK) {
                 emit_block_body(s, earm->body, depth + 3);
-                /* trailing block expr becomes the arm's value */
+                sb_indent(s, depth + 3);
                 if (earm->body->block.expr) {
-                    sb_indent(s, depth + 3);
-                    sb_add(s, "__arm_value = ");
+                    sb_add(s, "return ");
                     emit_expr(s, earm->body->block.expr, depth + 3);
                     sb_add(s, ";\n");
+                } else {
+                    sb_add(s, "return null;\n");
                 }
             } else if (earm->body) {
                 sb_indent(s, depth + 3);
-                sb_add(s, "__arm_value = ");
+                sb_add(s, "return ");
                 emit_expr(s, earm->body, depth + 3);
                 sb_add(s, ";\n");
             }
             sb_indent(s, depth + 2);
             sb_add(s, "}\n");
         }
-        /* Unmatched effect: terminate to avoid infinite spin. */
         sb_indent(s, depth + 2);
-        sb_add(s, "if (!__matched) { return __arm_value; }\n");
-        /* Handler that didn't call resume returns its own value. */
-        sb_indent(s, depth + 2);
-        sb_add(s, "if (!__resumed) { return __arm_value; }\n");
+        sb_add(s, "return __xs_unhandled;\n");
         sb_indent(s, depth + 1);
-        sb_add(s, "}\n");
-        sb_indent(s, depth + 1);
-        sb_add(s, "return __result.value;\n");
-        sb_indent(s, depth);
-        sb_add(s, "})()");
+        if (handle_saved_gen) {
+            /* which effects the arms take */
+            sb_add(s, "}, (__e) => __e && (");
+            for (int i = 0; i < n->handle.arms.len; i++) {
+                EffectArm *earm = &n->handle.arms.items[i];
+                sb_printf(s, "%s(__e.__effect === \"%s\" && __e.__op === \"%s\")", i ? " || " : "",
+                          earm->effect_name ? earm->effect_name : "", earm->op_name ? earm->op_name : "");
+            }
+            if (!n->handle.arms.len) sb_add(s, "false");
+            sb_add(s, "));\n");
+            sb_indent(s, depth);
+            sb_add(s, "})())");
+        } else {
+            sb_add(s, "});\n");
+            sb_indent(s, depth);
+            sb_add(s, "})()");
+        }
         break;
     }
     /* declaration nodes used in expression context emit their names,
@@ -2243,7 +2603,13 @@ static void emit_expr(SB *s, Node *n, int depth) {
         sb_add(s, fn_is_gen ? "(function*" : "(function");
         emit_params(s, &n->fn_decl.params);
         sb_add(s, " {\n");
+        int saved_gen = g_js_in_gen;
+        g_js_in_gen = fn_is_gen;
+        int fx_mark = g_js_n_decls;
+        js_bind_params(&n->fn_decl.params, 0, depth + 1);
         if (n->fn_decl.body) emit_stmt(s, n->fn_decl.body, depth + 1);
+        js_decls_pop_to(fx_mark);
+        g_js_in_gen = saved_gen;
         sb_indent(s, depth);
         sb_add(s, "})");
         break;
@@ -2296,74 +2662,89 @@ static void emit_expr(SB *s, Node *n, int depth) {
         emit_expr(s, n->expr_stmt.expr, depth);
         break;
     case NODE_WHILE:
-        /* while-as-expression -> IIFE (arrow preserves enclosing this) */
-        sb_add(s, "(() => { ");
+        /* while-as-expression -> IIFE (arrow preserves enclosing this);
+           a `break v` sets the value it returns */
+        {
+        char bv[32]; snprintf(bv, sizeof bv, "__bv%d", g_js_bv_seq++);
+        sb_printf(s, "(() => { let %s = null; ", bv);
+        js_bv_push(bv, n->while_loop.label);
         if (n->while_loop.label) sb_printf(s, "%s: ", n->while_loop.label);
         sb_add(s, "while (");
         sb_add(s, "__xs_truthy("); emit_expr(s, n->while_loop.cond, depth); sb_addc(s, ')');
         sb_add(s, ") {\n");
         if (n->while_loop.body) {
+            int body_at = s->len;
             emit_block_body(s, n->while_loop.body, depth + 1);
             if (VAL_TAG(n->while_loop.body) == NODE_BLOCK && n->while_loop.body->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, n->while_loop.body->block.expr, depth + 1);
-                sb_add(s, ";\n");
+                emit_stmt(s, n->while_loop.body->block.expr, depth + 1);
             }
+            js_loop_catch_jumps(s, body_at, depth + 1);
         }
+        js_bv_pop();
         sb_indent(s, depth);
-        sb_add(s, "} })()");
+        sb_printf(s, "} return %s; })()", bv);
+        }
         break;
     case NODE_FOR:
         /* for-as-expression -> IIFE. Use arrow so `this` is preserved
            in class methods and so super.method() can still resolve. */
-        sb_add(s, "(() => { ");
+        {
+        char bv[32]; snprintf(bv, sizeof bv, "__bv%d", g_js_bv_seq++);
+        sb_printf(s, "(() => { let %s = null; ", bv);
+        js_bv_push(bv, n->for_loop.label);
         if (n->for_loop.label) sb_printf(s, "%s: ", n->for_loop.label);
         sb_add(s, "for (const ");
         if (n->for_loop.pattern) emit_expr(s, n->for_loop.pattern, depth);
         else sb_add(s, "_");
-        sb_add(s, " of __xs_iter(");
+        /* `for k, v in m` over a map takes its (key, value) pairs */
+        sb_add(s, n->for_loop.pattern && VAL_TAG(n->for_loop.pattern) == NODE_PAT_TUPLE &&
+                  n->for_loop.pattern->pat_tuple.elems.len == 2 ? " of __xs_iter_pairs(" : " of __xs_iter(");
         emit_expr(s, n->for_loop.iter, depth);
         sb_add(s, ")) {\n");
         if (n->for_loop.body) {
+            int body_at = s->len;
             emit_block_body(s, n->for_loop.body, depth + 1);
             if (VAL_TAG(n->for_loop.body) == NODE_BLOCK && n->for_loop.body->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, n->for_loop.body->block.expr, depth + 1);
-                sb_add(s, ";\n");
+                emit_stmt(s, n->for_loop.body->block.expr, depth + 1);
             }
+            js_loop_catch_jumps(s, body_at, depth + 1);
         }
+        js_bv_pop();
         sb_indent(s, depth);
-        sb_add(s, "} })()");
+        sb_printf(s, "} return %s; })()", bv);
+        }
         break;
     case NODE_LOOP:
         /* loop-as-expression -> IIFE (arrow preserves this) */
-        sb_add(s, "(() => { ");
+        {
+        char bv[32]; snprintf(bv, sizeof bv, "__bv%d", g_js_bv_seq++);
+        sb_printf(s, "(() => { let %s = null; ", bv);
+        js_bv_push(bv, n->loop.label);
         if (n->loop.label) sb_printf(s, "%s: ", n->loop.label);
         sb_add(s, "while (true) {\n");
         if (n->loop.body) {
+            int body_at = s->len;
             emit_block_body(s, n->loop.body, depth + 1);
             if (VAL_TAG(n->loop.body) == NODE_BLOCK && n->loop.body->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, n->loop.body->block.expr, depth + 1);
-                sb_add(s, ";\n");
+                emit_stmt(s, n->loop.body->block.expr, depth + 1);
             }
+            js_loop_catch_jumps(s, body_at, depth + 1);
         }
+        js_bv_pop();
         sb_indent(s, depth);
-        sb_add(s, "} })()");
+        sb_printf(s, "} return %s; })()", bv);
+        }
         break;
     case NODE_BREAK:
-        /* break-as-expression -> return from IIFE */
-        sb_add(s, "(function() { ");
-        if (n->brk.value) {
-            sb_add(s, "return ");
-            emit_expr(s, n->brk.value, depth);
-        } else {
-            sb_add(s, "return undefined");
-        }
-        sb_add(s, "; })()");
-        break;
     case NODE_CONTINUE:
-        sb_add(s, "undefined");
+        /* a jump where a value goes: the statement, in a function (so
+           it leaves by the throw its loop catches) */
+        sb_add(s, "(() => {\n");
+        g_js_xlevel++;
+        emit_stmt(s, n, depth + 1);
+        g_js_xlevel--;
+        sb_indent(s, depth);
+        sb_add(s, "})()");
         break;
     }
 }
@@ -2380,10 +2761,24 @@ static void emit_pattern_cond(SB *s, Node *pat, const char *subject, int depth) 
         sb_add(s, "true");
         break;
     case NODE_PAT_LIT:
+        /* a literal takes only its own kind of value: 1 isn't 1.0 */
         switch (pat->pat_lit.tag) {
-        case 0: sb_printf(s, "(%s === %" PRId64 ")", subject, pat->pat_lit.ival); break;
-        case 1: sb_printf(s, "(%s === %g)", subject, pat->pat_lit.fval); break;
-        case 2: sb_printf(s, "(%s === \"%s\")", subject, pat->pat_lit.sval ? pat->pat_lit.sval : ""); break;
+        case 0: case 2: {
+            Node lit;
+            memset(&lit, 0, sizeof lit);
+            if (pat->pat_lit.tag == 0) {
+                lit.tag = NODE_LIT_INT;
+                lit.lit_int.ival = pat->pat_lit.ival;
+            } else {
+                lit.tag = NODE_LIT_STRING;
+                lit.lit_string.sval = pat->pat_lit.sval ? pat->pat_lit.sval : "";
+            }
+            sb_printf(s, "(%s === ", subject);
+            emit_expr(s, &lit, depth);
+            sb_addc(s, ')');
+            break;
+        }
+        case 1: sb_printf(s, "(__xs_isF(%s) && __xs_num(%s) === %.17g)", subject, subject, pat->pat_lit.fval); break;
         case 3: sb_printf(s, "(%s === %s)", subject, pat->pat_lit.bval ? "true" : "false"); break;
         case 4: sb_printf(s, "(%s === null)", subject); break;
         default: sb_add(s, "true"); break;
@@ -2618,9 +3013,34 @@ static int is_stmt_only_expr(Node *n) {
    effect handlers can intercept performs via yield. We do NOT descend
    into nested NODE_FN_DECL / NODE_LAMBDA bodies because those get their
    own generator decision. */
+/* the handles node_has_perform is inside of: a perform one of them
+   catches doesn't make the function around them a generator */
+static Node **g_js_hp_handles;
+static int g_js_hp_n, g_js_hp_cap;
+static int js_perform_caught(Node *perf) {
+    for (int k = g_js_hp_n - 1; k >= 0; k--) {
+        Node *h = g_js_hp_handles[k];
+        for (int a = 0; a < h->handle.arms.len; a++) {
+            EffectArm *arm = &h->handle.arms.items[a];
+            if (arm->effect_name && arm->op_name && perf->perform.effect_name &&
+                perf->perform.op_name &&
+                strcmp(arm->effect_name, perf->perform.effect_name) == 0 &&
+                strcmp(arm->op_name, perf->perform.op_name) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
 static int node_has_perform(Node *n) {
     if (!n) return 0;
-    if (VAL_TAG(n) == NODE_PERFORM) return 1;
+    if (VAL_TAG(n) == NODE_PERFORM) {
+        if (js_perform_caught(n)) {
+            for (int j = 0; j < n->perform.args.len; j++)
+                if (node_has_perform(n->perform.args.items[j])) return 1;
+            return 0;
+        }
+        return 1;
+    }
     switch (VAL_TAG(n)) {
     case NODE_FN_DECL: case NODE_LAMBDA: return 0;
     case NODE_BLOCK:
@@ -2663,8 +3083,18 @@ static int node_has_perform(Node *n) {
         if (node_has_perform(n->try_.body)) return 1;
         if (node_has_perform(n->try_.finally_block)) return 1;
         return 0;
-    case NODE_HANDLE:
-        return node_has_perform(n->handle.expr);
+    case NODE_HANDLE: {
+        if (g_js_hp_n == g_js_hp_cap) {
+            g_js_hp_cap = g_js_hp_cap ? g_js_hp_cap * 2 : 8;
+            g_js_hp_handles = xs_realloc(g_js_hp_handles, (size_t)g_js_hp_cap * sizeof(Node *));
+        }
+        g_js_hp_handles[g_js_hp_n++] = n;
+        int r = node_has_perform(n->handle.expr);
+        g_js_hp_n--;
+        for (int a = 0; !r && a < n->handle.arms.len; a++)
+            r = node_has_perform(n->handle.arms.items[a].body);
+        return r;
+    }
     default:
         return 0;
     }
@@ -2676,7 +3106,7 @@ static int node_has_perform(Node *n) {
    of the surrounding statement context. */
 static int node_has_tryop(Node *n) {
     if (!n) return 0;
-    if (VAL_TAG(n) == NODE_UNARY && n->unary.op && n->unary.op[0] == '?')
+    if (VAL_TAG(n) == NODE_UNARY && n->unary.op[0] == '?')
         return 1;
     switch (VAL_TAG(n)) {
     case NODE_FN_DECL: case NODE_LAMBDA: return 0;
@@ -2716,6 +3146,28 @@ static int node_has_tryop(Node *n) {
         if (node_has_tryop(n->method_call.obj)) return 1;
         for (int j = 0; j < n->method_call.args.len; j++)
             if (node_has_tryop(n->method_call.args.items[j])) return 1;
+        return 0;
+    case NODE_LOOP:       return node_has_tryop(n->loop.body);
+    case NODE_TRY:
+        if (node_has_tryop(n->try_.body) || node_has_tryop(n->try_.finally_block)) return 1;
+        for (int j = 0; j < n->try_.catch_arms.len; j++)
+            if (node_has_tryop(n->try_.catch_arms.items[j].body)) return 1;
+        return 0;
+    case NODE_MATCH:
+        if (node_has_tryop(n->match.subject)) return 1;
+        for (int j = 0; j < n->match.arms.len; j++)
+            if (node_has_tryop(n->match.arms.items[j].guard) ||
+                node_has_tryop(n->match.arms.items[j].body)) return 1;
+        return 0;
+    case NODE_INDEX:      return node_has_tryop(n->index.obj) || node_has_tryop(n->index.index);
+    case NODE_FIELD:      return node_has_tryop(n->field.obj);
+    case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
+        for (int j = 0; j < n->lit_array.elems.len; j++)
+            if (node_has_tryop(n->lit_array.elems.items[j])) return 1;
+        return 0;
+    case NODE_LIT_MAP:
+        for (int j = 0; j < n->lit_map.vals.len; j++)
+            if (node_has_tryop(n->lit_map.vals.items[j])) return 1;
         return 0;
     default: return 0;
     }
@@ -2841,7 +3293,10 @@ static void emit_stmt(SB *s, Node *n, int depth) {
            That lets a handle-block IIFE iterate the generator and
            dispatch effects at any call depth, not just inline ones. */
         int fn_is_gen = n->fn_decl.is_generator ||
-                        node_has_perform(n->fn_decl.body);
+                        node_has_perform(n->fn_decl.body) ||
+                        js_is_effectful(n->fn_decl.name);
+        int saved_gen = g_js_in_gen;
+        g_js_in_gen = fn_is_gen;
         /* An anonymous fn() reaching stmt context is almost always the
            last expression of a block body (the interp treats
            trailing expressions as implicit returns). JS has no such
@@ -2879,10 +3334,14 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         if (n->fn_decl.body) {
             DeferScope ds;
             s = defer_scope_begin(&ds, s);
+            js_bind_params(&n->fn_decl.params, 0, body_depth);
             if (VAL_TAG(n->fn_decl.body) == NODE_BLOCK) {
                 emit_block_body(s, n->fn_decl.body, body_depth);
                 if (n->fn_decl.body->block.expr) {
-                    if (is_stmt_only_expr(n->fn_decl.body->block.expr)) {
+                    /* a fn*'s own return value isn't seen, and an
+                       expression form would put its yields in a function */
+                    if (is_stmt_only_expr(n->fn_decl.body->block.expr) ||
+                        n->fn_decl.is_generator) {
                         emit_stmt(s, n->fn_decl.body->block.expr, body_depth);
                     } else {
                         sb_indent(s, body_depth);
@@ -3001,6 +3460,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             }
         }
         js_n_deleted_vars = __saved_n_deleted; /* unwind del scope on fn exit */
+        g_js_in_gen = saved_gen;
         break;
     }
     case NODE_RETURN:
@@ -3012,18 +3472,48 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         }
         sb_add(s, ";\n");
         break;
-    case NODE_BREAK:
+    case NODE_BREAK: {
+        int k = js_bv_index(n->brk.label);
+        if (k >= 0 && k < 128 && g_js_xlevel > g_js_bv_level[k]) {
+            /* inside a value form (a function in JS): leave by a throw
+               the loop catches */
+            g_js_bv_catch[k] = 1;
+            sb_indent(s, depth);
+            sb_printf(s, "throw new __XsJump('break', %d, ", g_js_bv_id[k]);
+            if (n->brk.value) emit_expr(s, n->brk.value, depth);
+            else sb_add(s, "null");
+            sb_add(s, ");\n");
+            break;
+        }
+        if (n->brk.value) {
+            /* `break v`: the value of the loop it leaves, if that loop
+               is used as one */
+            const char *bv = js_bv_target(n->brk.label);
+            sb_indent(s, depth);
+            if (bv) sb_printf(s, "%s = ", bv);
+            emit_expr(s, n->brk.value, depth);
+            sb_add(s, ";\n");
+        }
         sb_indent(s, depth);
         sb_add(s, "break");
         if (n->brk.label) sb_printf(s, " %s", n->brk.label);
         sb_add(s, ";\n");
         break;
-    case NODE_CONTINUE:
+    }
+    case NODE_CONTINUE: {
+        int k = js_bv_index(n->cont.label);
+        if (k >= 0 && k < 128 && g_js_xlevel > g_js_bv_level[k]) {
+            g_js_bv_catch[k] = 1;
+            sb_indent(s, depth);
+            sb_printf(s, "throw new __XsJump('continue', %d, null);\n", g_js_bv_id[k]);
+            break;
+        }
         sb_indent(s, depth);
         sb_add(s, "continue");
         if (n->cont.label) sb_printf(s, " %s", n->cont.label);
         sb_add(s, ";\n");
         break;
+    }
     case NODE_IF: {
         sb_indent(s, depth);
         sb_add(s, "if (");
@@ -3032,9 +3522,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         if (n->if_expr.then) {
             emit_block_body(s, n->if_expr.then, depth + 1);
             if (VAL_TAG(n->if_expr.then) == NODE_BLOCK && n->if_expr.then->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, n->if_expr.then->block.expr, depth + 1);
-                sb_add(s, ";\n");
+                emit_stmt(s, n->if_expr.then->block.expr, depth + 1);
             }
         }
         sb_indent(s, depth);
@@ -3046,9 +3534,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             Node *et = n->if_expr.elif_thens.items[i];
             emit_block_body(s, et, depth + 1);
             if (et && VAL_TAG(et) == NODE_BLOCK && et->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, et->block.expr, depth + 1);
-                sb_add(s, ";\n");
+                emit_stmt(s, et->block.expr, depth + 1);
             }
             sb_indent(s, depth);
             sb_addc(s, '}');
@@ -3058,9 +3544,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             Node *eb = n->if_expr.else_branch;
             emit_block_body(s, eb, depth + 1);
             if (VAL_TAG(eb) == NODE_BLOCK && eb->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, eb->block.expr, depth + 1);
-                sb_add(s, ";\n");
+                emit_stmt(s, eb->block.expr, depth + 1);
             }
             sb_indent(s, depth);
             sb_addc(s, '}');
@@ -3074,6 +3558,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_add(s, "while (");
         sb_add(s, "__xs_truthy("); emit_expr(s, n->while_loop.cond, depth); sb_addc(s, ')');
         sb_add(s, ") {\n");
+        js_bv_push(NULL, n->while_loop.label);
+        int wbody_at = s->len;
         if (n->while_loop.body) {
             emit_block_body(s, n->while_loop.body, depth + 1);
             if (VAL_TAG(n->while_loop.body) == NODE_BLOCK && n->while_loop.body->block.expr) {
@@ -3094,6 +3580,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 }
             }
         }
+        js_loop_catch_jumps(s, wbody_at, depth + 1);
+        js_bv_pop();
         sb_indent(s, depth);
         sb_add(s, "}\n");
         break;
@@ -3103,9 +3591,13 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_add(s, "for (const ");
         if (n->for_loop.pattern) emit_expr(s, n->for_loop.pattern, depth);
         else sb_add(s, "_");
-        sb_add(s, " of __xs_iter(");
+        /* `for k, v in m` over a map takes its (key, value) pairs */
+        sb_add(s, n->for_loop.pattern && VAL_TAG(n->for_loop.pattern) == NODE_PAT_TUPLE &&
+                  n->for_loop.pattern->pat_tuple.elems.len == 2 ? " of __xs_iter_pairs(" : " of __xs_iter(");
         emit_expr(s, n->for_loop.iter, depth);
         sb_add(s, ")) {\n");
+        js_bv_push(NULL, n->for_loop.label);
+        int fbody_at = s->len;
         if (n->for_loop.body) {
             emit_block_body(s, n->for_loop.body, depth + 1);
             if (VAL_TAG(n->for_loop.body) == NODE_BLOCK && n->for_loop.body->block.expr) {
@@ -3126,6 +3618,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 }
             }
         }
+        js_loop_catch_jumps(s, fbody_at, depth + 1);
+        js_bv_pop();
         sb_indent(s, depth);
         sb_add(s, "}\n");
         break;
@@ -3133,6 +3627,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_indent(s, depth);
         if (n->loop.label) sb_printf(s, "%s: ", n->loop.label);
         sb_add(s, "while (true) {\n");
+        js_bv_push(NULL, n->loop.label);
+        int lbody_at = s->len;
         if (n->loop.body) {
             emit_block_body(s, n->loop.body, depth + 1);
             if (VAL_TAG(n->loop.body) == NODE_BLOCK && n->loop.body->block.expr) {
@@ -3158,6 +3654,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 }
             }
         }
+        js_loop_catch_jumps(s, lbody_at, depth + 1);
+        js_bv_pop();
         sb_indent(s, depth);
         sb_add(s, "}\n");
         break;
@@ -3215,37 +3713,32 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         break;
     }
     case NODE_TRY: {
+        /* a statement: each block's last expression is a statement too
+           (an `if` there must not become a function, which would cut it
+           off from the loop labels and the generator around it) */
         sb_indent(s, depth);
         sb_add(s, "try {\n");
         if (n->try_.body) {
             emit_block_body(s, n->try_.body, depth + 1);
-            if (VAL_TAG(n->try_.body) == NODE_BLOCK && n->try_.body->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, n->try_.body->block.expr, depth + 1);
-                sb_add(s, ";\n");
-            }
+            if (VAL_TAG(n->try_.body) == NODE_BLOCK && n->try_.body->block.expr)
+                emit_stmt(s, n->try_.body->block.expr, depth + 1);
         }
         sb_indent(s, depth);
         sb_addc(s, '}');
         if (n->try_.catch_arms.len > 0) {
             sb_add(s, " catch (__e) {\n");
             sb_indent(s, depth + 1);
-            sb_add(s, "if (__e instanceof __XsTryErr) throw __e;\n");
+            sb_add(s, "if (__e instanceof __XsTryErr || __e instanceof __XsJump) throw __e;\n");
             for (int i = 0; i < n->try_.catch_arms.len; i++) {
                 MatchArm *arm = &n->try_.catch_arms.items[i];
                 /* emit pattern bindings for catch */
                 emit_pattern_bindings(s, arm->pattern, "__e", depth + 1);
                 if (arm->body && VAL_TAG(arm->body) == NODE_BLOCK) {
                     emit_block_body(s, arm->body, depth + 1);
-                    if (arm->body->block.expr) {
-                        sb_indent(s, depth + 1);
-                        emit_expr(s, arm->body->block.expr, depth + 1);
-                        sb_add(s, ";\n");
-                    }
+                    if (arm->body->block.expr)
+                        emit_stmt(s, arm->body->block.expr, depth + 1);
                 } else if (arm->body) {
-                    sb_indent(s, depth + 1);
-                    emit_expr(s, arm->body, depth + 1);
-                    sb_add(s, ";\n");
+                    emit_stmt(s, arm->body, depth + 1);
                 }
             }
             sb_indent(s, depth);
@@ -3259,11 +3752,8 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                that are a single expression (like `println("done")`)
                came out as empty {}. */
             if (VAL_TAG(n->try_.finally_block) == NODE_BLOCK &&
-                n->try_.finally_block->block.expr) {
-                sb_indent(s, depth + 1);
-                emit_expr(s, n->try_.finally_block->block.expr, depth + 1);
-                sb_add(s, ";\n");
-            }
+                n->try_.finally_block->block.expr)
+                emit_stmt(s, n->try_.finally_block->block.expr, depth + 1);
             sb_indent(s, depth);
             sb_addc(s, '}');
         }
@@ -3318,6 +3808,11 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             for (int i = 0; i < n->struct_decl.fields.len; i++) {
                 if (i) sb_add(s, ", ");
                 sb_add(s, n->struct_decl.fields.items[i].key);
+                /* a field left out gets its default, worked out then */
+                if (n->struct_decl.fields.items[i].val) {
+                    sb_add(s, " = ");
+                    emit_expr(s, n->struct_decl.fields.items[i].val, depth + 1);
+                }
             }
             sb_add(s, "} = {}) {\n");
         }
@@ -3395,6 +3890,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 in_class_method = 1;
                 DeferScope ds;
                 s = defer_scope_begin(&ds, s);
+                js_bind_params(&m->fn_decl.params, 1, depth + 1);
                 if (m->fn_decl.body && VAL_TAG(m->fn_decl.body) == NODE_BLOCK) {
                     emit_block_body(s, m->fn_decl.body, depth + 1);
                     if (m->fn_decl.body->block.expr) {
@@ -3408,6 +3904,13 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 in_class_method = save_cm;
                 sb_indent(s, depth);
                 sb_add(s, "};\n");
+                /* no self: a function of the type, P::f / P.f */
+                ParamList *pl = &m->fn_decl.params;
+                if (pl->len == 0 || !pl->items[0].name || strcmp(pl->items[0].name, "self") != 0) {
+                    sb_indent(s, depth);
+                    sb_printf(s, "%s.%s = %s.prototype.%s;\n", n->impl_decl.type_name,
+                              m->fn_decl.name, n->impl_decl.type_name, m->fn_decl.name);
+                }
             } else if (m) {
                 emit_stmt(s, m, depth);
             }
@@ -3441,6 +3944,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                     in_class_method = 1;
                     DeferScope ds;
                     s = defer_scope_begin(&ds, s);
+                    js_bind_params(&defm->fn_decl.params, 1, depth + 1);
                     if (VAL_TAG(defm->fn_decl.body) == NODE_BLOCK) {
                         emit_block_body(s, defm->fn_decl.body, depth + 1);
                         if (defm->fn_decl.body->block.expr) {
@@ -3610,6 +4114,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 in_class_method = 1;
                 DeferScope ds;
                 s = defer_scope_begin(&ds, s);
+                js_bind_params(&m->fn_decl.params, 1, depth + 2);
                 if (m->fn_decl.body && VAL_TAG(m->fn_decl.body) == NODE_BLOCK) {
                     emit_block_body(s, m->fn_decl.body, depth + 2);
                     if (m->fn_decl.body->block.expr) {
@@ -3693,12 +4198,9 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         break;
     }
     case NODE_ASSIGN:
+        /* the expression form knows index and field targets */
         sb_indent(s, depth);
-        emit_expr(s, n->assign.target, depth);
-        sb_addc(s, ' ');
-        sb_add(s, n->assign.op);
-        sb_addc(s, ' ');
-        emit_expr(s, n->assign.value, depth);
+        emit_expr(s, n, depth);
         sb_add(s, ";\n");
         break;
     case NODE_EXPR_STMT: {
@@ -3725,9 +4227,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_add(s, "{\n");
         emit_block_body(s, n, depth + 1);
         if (n->block.expr) {
-            sb_indent(s, depth + 1);
-            emit_expr(s, n->block.expr, depth + 1);
-            sb_add(s, ";\n");
+            emit_stmt(s, n->block.expr, depth + 1);
         }
         sb_indent(s, depth);
         sb_add(s, "}\n");
@@ -3909,6 +4409,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         in_tag_body = 1;
         DeferScope ds;
         s = defer_scope_begin(&ds, s);
+        js_bind_params(&n->tag_decl.params, 0, depth + 1);
         if (n->tag_decl.body) {
             if (VAL_TAG(n->tag_decl.body) == NODE_BLOCK) {
                 emit_block_body(s, n->tag_decl.body, depth + 1);
@@ -4068,6 +4569,29 @@ static char *js_compact_emitted(const char *src) {
     return out;
 }
 
+/* JavaScript's Math (fmod is %); erf and gamma come from methods.c */
+static const char *const g_js_libm[] = {
+    "exp", "expm1", "log", "log2", "log10", "log1p", "sin", "cos", "tan", "asin", "acos",
+    "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "cbrt", "hypot",
+    "fmod", "pow", "sqrt", NULL
+};
+/* the builtin methods this target does itself; methods.c has the rest */
+static const char *const g_js_native_methods[] = {
+    "abs", "all", "any", "bytes", "capitalize", "ceil", "center", "char_at", "chars", "chunks",
+    "clamp", "clone", "concat", "contains", "contains_key", "copy", "count", "delete", "drop",
+    "drop_while", "each", "end", "ends_with", "entries", "filter", "find", "find_index",
+    "first", "flat", "flat_map", "flatten", "floor", "fold", "for_each", "get_or",
+    "group_by", "has", "has_key", "head", "index_of", "init", "intersperse", "is_a",
+    "is_alnum", "is_alpha", "is_ascii", "is_digit", "is_empty", "is_lower", "is_numeric",
+    "is_space", "is_upper", "is_whitespace", "items", "keys", "last", "len", "lines",
+    "map", "merge", "pad_left", "pad_right", "pop", "product", "push", "reduce", "remove",
+    "remove_prefix", "remove_suffix", "repeat", "replace", "replace_all", "replace_first",
+    "replace_one", "reverse", "rfind", "round", "scan", "size", "slice", "sort", "sort_by",
+    "start", "starts_with", "step", "stride", "substring", "sum", "swap_case", "tail",
+    "take", "take_while", "title", "to_str", "to_string", "trim_left", "trim_right",
+    "unique", "values", "windows", "zip", NULL
+};
+
 char *transpile_js(Node *program, const char *filename) {
     const char *unsupported = find_unsupported_for_js(program);
     if (unsupported) {
@@ -4077,6 +4601,13 @@ char *transpile_js(Node *program, const char *filename) {
     }
 
     purity_analyze(program);
+    lower_operators(program);
+    /* {v:spec} the way printf does it (methods.c) */
+    rename_calls(program, "__xs_fmt", "__xs_p_fmt");
+    lower_methods(program, g_js_native_methods, g_js_libm);
+    lower_calls(program, 0);
+    js_find_effectful(program);
+    g_js_in_gen = 0;
     js_n_deleted_vars = 0;
 
     /* Pre-scan for multi-arity overloads at the program top level. */
@@ -4130,11 +4661,15 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "const __xs_repr = (v) => {\n");
     sb_add(&s, "    if (v === null || v === undefined) return \"null\";\n");
     sb_add(&s, "    if (typeof v === \"string\") return v;\n");
-    sb_add(&s, "    if (typeof v === \"number\" || typeof v === \"bigint\" || typeof v === \"boolean\") return String(v);\n");
+    /* an exponent has two digits at least, as C's printf writes it */
+    sb_add(&s, "    if (v instanceof __XsF) { const x = v.v; if (Object.is(x, -0)) return '-0.0'; const t = String(x); return /e/.test(t) ? t.replace(/e([+-])(\\d)$/, 'e$10$2') : t + '.0'; }\n");
+    sb_add(&s, "    if (typeof v === \"number\") return String(v).replace(/e([+-])(\\d)$/, 'e$10$2');\n");
+    sb_add(&s, "    if (typeof v === \"bigint\" || typeof v === \"boolean\") return String(v);\n");
     sb_add(&s, "    if (v && v._xs_kind === 'duration') return __xs_dur_repr(v);\n");
     sb_add(&s, "    if (typeof v === 'function' && v.__xs_kind) return '<' + v.__xs_kind + ' ' + v.name + '>';\n");
     sb_add(&s, "    if (typeof v === 'function' && v.__xs_native) return '<native fn>';\n");
     sb_add(&s, "    if (v && typeof v === 'object' && v.__xs_enum) return '<enum ' + v.__xs_enum + '>';\n");
+    sb_add(&s, "    if (Array.isArray(v) && v.__xs_range_start !== undefined) return v.__xs_range_start + (v.__xs_range_inclusive ? '..=' : '..') + v.__xs_range_end;\n");
     sb_add(&s, "    if (Array.isArray(v)) {\n");
     sb_add(&s, "        const open = v.__xs_is_tuple ? \"(\" : \"[\";\n");
     sb_add(&s, "        const close = v.__xs_is_tuple ? \")\" : \"]\";\n");
@@ -4272,10 +4807,12 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    if (v == null) return [];\n");
     sb_add(&s, "    return v;\n");
     sb_add(&s, "};\n");
+    sb_add(&s, "const __xs_iter_pairs = (v) => v instanceof Map ? v.entries() : __xs_iter(v);\n");
     /* try operator (`x?`). Unwraps Result::Ok(v) to v, propagates
        Result::Err via a sentinel exception caught by the enclosing
        fn so the early-return semantics match the interp. */
     sb_add(&s, "class __XsTryErr { constructor(v) { this.value = v; } }\n");
+    sb_add(&s, "class __XsJump { constructor(kind, id, v) { this.kind = kind; this.id = id; this.v = v; } }\n");
     sb_add(&s, "const __xs_result = (tag, v) => Object.freeze({tag: tag, data: [v === undefined ? null : v]});\n");
     sb_add(&s, "globalThis.Ok ?\?= function (v) { return __xs_result('Ok', v); };\n");
     sb_add(&s, "globalThis.Err ?\?= function (v) { return __xs_result('Err', v); };\n");
@@ -4320,15 +4857,26 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    }\n");
     sb_add(&s, "    return v;\n");
     sb_add(&s, "};\n");
+    /* XS floats: JS has one kind of number, so a float with a whole
+       value (1.0) is a __XsF box (other floats are plain numbers, which
+       can't be ints). __xs_F makes a float of a JS number, __xs_num
+       reads any number back, __xs_isF tells a float. */
+    sb_add(&s, "class __XsF { constructor(v) { this.v = v; } valueOf() { return this.v; } toString() { return String(this.v); } toJSON() { return this.v; } }\n");
+    sb_add(&s, "const __xs_F = (x) => Number.isInteger(x) ? new __XsF(x) : x;\n");
+    sb_add(&s, "const __xs_num = (x) => x instanceof __XsF ? x.v : x;\n");
+    sb_add(&s, "const __xs_isF = (x) => x instanceof __XsF || (typeof x === 'number' && !Number.isInteger(x));\n");
     sb_add(&s, "const __xs_add = (a, b) => {\n");
     sb_add(&s, "    if (__xs_is_duration(a) && __xs_is_duration(b)) return __xs_dur(a.ns + b.ns);\n");
     sb_add(&s, "    if (Array.isArray(a) && Array.isArray(b)) return a.concat(b);\n");
     sb_add(&s, "    if (typeof a === \"string\" || typeof b === \"string\") return __xs_repr(a) + __xs_repr(b);\n");
+    sb_add(&s, "    if (__xs_isF(a) || __xs_isF(b)) return __xs_F(Number(__xs_num(a)) + Number(__xs_num(b)));\n");
     sb_add(&s, "    if (typeof a === \"bigint\" || typeof b === \"bigint\") {\n");
-    sb_add(&s, "        return BigInt(typeof a === \"bigint\" ? a : Math.trunc(a)) +\n");
-    sb_add(&s, "               BigInt(typeof b === \"bigint\" ? b : Math.trunc(b));\n");
+    sb_add(&s, "        return __xs_small(BigInt(typeof a === \"bigint\" ? a : Math.trunc(a)) +\n");
+    sb_add(&s, "               BigInt(typeof b === \"bigint\" ? b : Math.trunc(b)));\n");
     sb_add(&s, "    }\n");
-    sb_add(&s, "    return a + b;\n");
+    sb_add(&s, "    const r = a + b;\n");
+    sb_add(&s, "    if (typeof r === 'number' && (r > Number.MAX_SAFE_INTEGER || r < -Number.MAX_SAFE_INTEGER)) return BigInt(a) + BigInt(b);\n");
+    sb_add(&s, "    return r;\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_arith = (op, a, b) => {\n");
     /* Duration arithmetic: dur * scalar / scalar * dur -> dur; dur - dur
@@ -4345,13 +4893,21 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    if (op === '*' && Array.isArray(a) && typeof b === 'number') {\n");
     sb_add(&s, "        const r = []; for (let i = 0; i < b; i++) for (const x of a) r.push(x); return r;\n");
     sb_add(&s, "    }\n");
+    sb_add(&s, "    if ((__xs_isF(a) && (typeof b === 'number' || typeof b === 'bigint' || b instanceof __XsF)) ||\n");
+    sb_add(&s, "        (__xs_isF(b) && (typeof a === 'number' || typeof a === 'bigint'))) {\n");
+    /* floats follow IEEE: x % 0.0 is NaN */
+    sb_add(&s, "        const x = Number(__xs_num(a)), y = Number(__xs_num(b));\n");
+    sb_add(&s, "        return __xs_F(op === '*' ? x * y : op === '-' ? x - y : x % y);\n");
+    sb_add(&s, "    }\n");
     sb_add(&s, "    if (typeof a === \"bigint\" || typeof b === \"bigint\") {\n");
     sb_add(&s, "        const ba = typeof a === \"bigint\" ? a : BigInt(Math.trunc(a));\n");
     sb_add(&s, "        const bb = typeof b === \"bigint\" ? b : BigInt(Math.trunc(b));\n");
     sb_add(&s, "        switch (op) {\n");
-    sb_add(&s, "            case '*': return ba * bb;\n");
-    sb_add(&s, "            case '-': return ba - bb;\n");
-    sb_add(&s, "            case '%': return ba % bb;\n");
+    sb_add(&s, "            case '*': return __xs_small(ba * bb);\n");
+    sb_add(&s, "            case '-': return __xs_small(ba - bb);\n");
+    sb_add(&s, "            case '%':\n");
+    sb_add(&s, "                if (bb === 0n) throw __xs_err('modulo by zero', 'cannot take remainder with divisor zero');\n");
+    sb_add(&s, "                return __xs_small(ba % bb);\n");
     sb_add(&s, "        }\n");
     sb_add(&s, "    }\n");
     sb_add(&s, "    if (op === '*') {\n");
@@ -4366,11 +4922,13 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    if (op === '-' || op === '%') {\n");
     sb_add(&s, "        if (typeof a !== 'number' || typeof b !== 'number')\n");
     sb_add(&s, "            throw new Error('type error: ' + (typeof a) + ' ' + op + ' ' + (typeof b));\n");
+    sb_add(&s, "        if (op === '%' && b === 0) throw __xs_err('modulo by zero', 'cannot take remainder with divisor zero');\n");
     sb_add(&s, "        return op === '-' ? a - b : a % b;\n");
     sb_add(&s, "    }\n");
     sb_add(&s, "    return a + b;\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_pow = (a, b) => {\n");
+    sb_add(&s, "    if (__xs_isF(a) || __xs_isF(b) || (__xs_isint(a) && __xs_isint(b) && b < 0)) return __xs_F(Math.pow(Number(__xs_num(a)), Number(__xs_num(b))));\n");
     sb_add(&s, "    if (typeof a === \"bigint\" || typeof b === \"bigint\") {\n");
     sb_add(&s, "        return (typeof a === \"bigint\" ? a : BigInt(Math.trunc(a))) **\n");
     sb_add(&s, "               (typeof b === \"bigint\" ? b : BigInt(Math.trunc(b)));\n");
@@ -4380,7 +4938,7 @@ char *transpile_js(Node *program, const char *filename) {
        `prod = huge * huge`. */
     sb_add(&s, "    if (Number.isInteger(a) && Number.isInteger(b) && b >= 0) {\n");
     sb_add(&s, "        const r = Math.pow(a, b);\n");
-    sb_add(&s, "        if (r > Number.MAX_SAFE_INTEGER || !Number.isFinite(r))\n");
+    sb_add(&s, "        if (Math.abs(r) > Number.MAX_SAFE_INTEGER || !Number.isFinite(r))\n");
     sb_add(&s, "            return BigInt(a) ** BigInt(b);\n");
     sb_add(&s, "        return r;\n");
     sb_add(&s, "    }\n");
@@ -4406,7 +4964,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "        if (x % y !== 0n && ((x < 0n) !== (y < 0n))) q -= 1n;\n");
     sb_add(&s, "        return __xs_small(q);\n");
     sb_add(&s, "    }\n");
-    sb_add(&s, "    return Math.floor(Number(a) / Number(b));\n");
+    sb_add(&s, "    return __xs_F(Math.floor(Number(__xs_num(a)) / Number(__xs_num(b))));\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_bit = (op, a, b) => {\n");
     sb_add(&s, "    if (!__xs_isint(a) || !__xs_isint(b))\n");
@@ -4417,8 +4975,8 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "        case '&': return __xs_small(A & B);\n");
     sb_add(&s, "        case '|': return __xs_small(A | B);\n");
     sb_add(&s, "        case '^': return __xs_small(A ^ B);\n");
-    sb_add(&s, "        case '<<': return B >= 64n ? 0 : __xs_small(A << B);\n");
-    sb_add(&s, "        default: return B >= 64n ? (A < 0n ? -1 : 0) : __xs_small(A >> B);\n");
+    sb_add(&s, "        case '<<': return __xs_small(A << B);\n");
+    sb_add(&s, "        default: return __xs_small(A >> B);\n");
     sb_add(&s, "    }\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_bnot = (a) => {\n");
@@ -4426,6 +4984,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    return __xs_small(~BigInt(a));\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_neg = (a) => {\n");
+    sb_add(&s, "    if (a instanceof __XsF) return new __XsF(-a.v);\n");
     sb_add(&s, "    if (typeof a === 'number' || typeof a === 'bigint') return -a;\n");
     sb_add(&s, "    if (__xs_is_duration(a)) return __xs_dur(-a.ns);\n");
     sb_add(&s, "    throw __xs_err('type mismatch', \"operator '-' is not defined for \" + __xs_type(a));\n");
@@ -4441,6 +5000,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "        if (bb === 0n) throw __xs_err('division by zero', 'division by zero');\n");
     sb_add(&s, "        return __xs_dur(a.ns / bb);\n");
     sb_add(&s, "    }\n");
+    sb_add(&s, "    if (__xs_isF(a) || __xs_isF(b)) return __xs_F(Number(__xs_num(a)) / Number(__xs_num(b)));\n");
     sb_add(&s, "    if (typeof a === 'bigint' || typeof b === 'bigint') {\n");
     sb_add(&s, "        if (!__xs_isint(a) || !__xs_isint(b)) return Number(a) / Number(b);\n");
     sb_add(&s, "        const y = BigInt(b);\n");
@@ -4454,7 +5014,22 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    if (Number.isInteger(a) && Number.isInteger(b)) return Math.trunc(a / b);\n");
     sb_add(&s, "    return a / b;\n");
     sb_add(&s, "};\n");
+    /* strings index in bytes (UTF-8), as everywhere else: a string past
+       ASCII goes through its bytes */
+    sb_add(&s, "const __xs_is_ascii = (s) => /^[\\x00-\\x7f]*$/.test(s);\n");
+    sb_add(&s, "const __xs_rslice = (o, a, b) => {\n");
+    sb_add(&s, "    if (typeof o === 'string' && !__xs_is_ascii(o)) {\n");
+    sb_add(&s, "        const by = new TextEncoder().encode(o);\n");
+    sb_add(&s, "        return new TextDecoder().decode(by.slice(Number(a), b === undefined ? undefined : Number(b)));\n");
+    sb_add(&s, "    }\n");
+    sb_add(&s, "    return o.slice(Number(a), b === undefined ? undefined : Number(b));\n");
+    sb_add(&s, "};\n");
     sb_add(&s, "const __xs_idx = (o, i) => {\n");
+    sb_add(&s, "    if (typeof o === 'string' && typeof i === 'number' && !__xs_is_ascii(o)) {\n");
+    sb_add(&s, "        const by = new TextEncoder().encode(o);\n");
+    sb_add(&s, "        if (i < 0) i = by.length + i;\n");
+    sb_add(&s, "        return i >= 0 && i < by.length ? new TextDecoder().decode(by.slice(i, i + 1)) : null;\n");
+    sb_add(&s, "    }\n");
     sb_add(&s, "    if (o == null) throw __xs_err('type error', 'cannot index null');\n");
     sb_add(&s, "    if (typeof o === 'number' || typeof o === 'bigint' || typeof o === 'boolean')\n");
     sb_add(&s, "        throw __xs_err('type error', 'cannot index ' + typeof o);\n");
@@ -4498,6 +5073,14 @@ char *transpile_js(Node *program, const char *filename) {
     /* Codepoint-aware len. JS string .length counts UTF-16 units, so
        "hi 😀".length is 5; the interp treats strings as codepoint
        sequences. Spread iteration walks codepoints and matches. */
+    /* x.len(): like len(x), but a value with no length has no .len() */
+    sb_add(&s, "const __xs_len_m = (x) => {\n");
+    sb_add(&s, "    if (x == null || typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint' || typeof x === 'function') {\n");
+    sb_add(&s, "        const t = x == null ? 'null' : typeof x === 'boolean' ? 'bool' : typeof x === 'function' ? 'fn' : Number.isInteger(x) || typeof x === 'bigint' ? 'int' : 'float';\n");
+    sb_add(&s, "        throw __xs_err(\"no method 'len' on type '\" + t + \"'\", \"value of type '\" + t + \"' has no method 'len'\");\n");
+    sb_add(&s, "    }\n");
+    sb_add(&s, "    return __xs_len(x);\n");
+    sb_add(&s, "};\n");
     sb_add(&s, "const __xs_len = (x) => {\n");
     sb_add(&s, "    if (x === null || x === undefined) return 0;\n");
     sb_add(&s, "    if (Array.isArray(x)) return x.length;\n");
@@ -4521,6 +5104,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "const __xs_truthy = (v) => {\n");
     sb_add(&s, "    if (v === null || v === undefined || v === false) return false;\n");
     sb_add(&s, "    if (v === 0 || v === 0n) return false;\n");
+    sb_add(&s, "    if (v instanceof __XsF) return v.v !== 0;\n");
     sb_add(&s, "    if (typeof v === 'string') return v.length > 0;\n");
     sb_add(&s, "    if (Array.isArray(v)) return v.length > 0;\n");
     sb_add(&s, "    if (v instanceof Map) return v.size > 0;\n");
@@ -4536,12 +5120,15 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "const __xs_type = (v) => {\n");
     sb_add(&s, "    if (v === null || v === undefined) return 'null';\n");
     sb_add(&s, "    if (v && v._xs_kind === 'duration') return 'duration';\n");
+    sb_add(&s, "    if (v && v.__xs_kind === 'channel') return 'channel';\n");
     sb_add(&s, "    if (typeof v === 'boolean') return 'bool';\n");
     sb_add(&s, "    if (typeof v === 'string') return 'str';\n");
     sb_add(&s, "    if (typeof v === 'bigint') return 'int';\n");
+    sb_add(&s, "    if (v instanceof __XsF) return 'float';\n");
     sb_add(&s, "    if (typeof v === 'number') return Number.isInteger(v) ? 'int' : 'float';\n");
-    sb_add(&s, "    if (Array.isArray(v)) return 'array';\n");
+    sb_add(&s, "    if (Array.isArray(v)) return v.__xs_is_tuple ? 'tuple' : v.__xs_range_start !== undefined ? 'range' : 'array';\n");
     sb_add(&s, "    if (v instanceof Map) return 'map';\n");
+    sb_add(&s, "    if (Object.prototype.toString.call(v) === '[object Generator]') return 'generator';\n");
     sb_add(&s, "    if (v && typeof v === 'object' && typeof v.tag === 'string') return v.tag.split('::')[0];\n");
     sb_add(&s, "    if (v && typeof v === 'object' && v.__xs_enum) return v.__xs_enum;\n");
     sb_add(&s, "    if (typeof v === 'function' && v.__xs_kind) return v.name;\n");
@@ -4670,7 +5257,7 @@ char *transpile_js(Node *program, const char *filename) {
        classes / objects / actors, but not for Map entries -- a bareword
        key on a Map literal returns undefined under .foo. Probe both. */
     sb_add(&s, "const __xs_field = (o, k, optional) => {\n");
-    sb_add(&s, "    if (o === null || o === undefined) return optional ? undefined : o;\n");
+    sb_add(&s, "    if (o === null || o === undefined) return null;\n");
     sb_add(&s, "    if (__xs_is_duration(o)) return __xs_dur_field(o, k);\n");
     sb_add(&s, "    let v;\n");
     sb_add(&s, "    if (o instanceof Map) {\n");
@@ -4692,7 +5279,17 @@ char *transpile_js(Node *program, const char *filename) {
        expose their entries as properties, so a bareword-keyed lambda would
        resolve to undefined under .method(). The helper picks the right
        lookup site for each shape. */
+    sb_add(&s, "const __xs_b2s = (b) => new TextDecoder().decode(Uint8Array.from(b, x => Number(x) & 255));\n");
+    sb_add(&s, "const __xs_fbits = new DataView(new ArrayBuffer(8));\n");
+    sb_add(&s, "const __xs_f2bits = (f) => { __xs_fbits.setFloat64(0, Number(f)); return __xs_small(__xs_fbits.getBigInt64(0)); };\n");
+    sb_add(&s, "const __xs_bits2f = (i) => { __xs_fbits.setBigInt64(0, BigInt(i)); return __xs_F(__xs_fbits.getFloat64(0)); };\n");
     sb_add(&s, "const __xs_call_method = (o, m, ...args) => {\n");
+    /* a generator: .next() gives {value, done} the XS way, and the
+       collecting methods take what's left */
+    sb_add(&s, "    if (o != null && Object.prototype.toString.call(o) === '[object Generator]') {\n");
+    sb_add(&s, "        if (m === 'next') { const r = o.next(); return new Map([['value', r.done || r.value === undefined ? null : r.value], ['done', !!r.done]]); }\n");
+    sb_add(&s, "        if (m === 'to_array' || m === 'collect' || m === 'to_list') return [...o];\n");
+    sb_add(&s, "    }\n");
     sb_add(&s, "    if (__xs_result_names.has(m) && (o == null || __xs_is_result(o))) return __xs_result_method(o, m, args);\n");
     sb_add(&s, "    if (o == null) throw new TypeError(\"method '\" + m + \"' on null\");\n");
     sb_add(&s, "    if ((typeof o === 'number' || typeof o === 'bigint') && m === 'round') return __xs_round(o, args[0]);\n");
@@ -4874,7 +5471,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "            case 'char_at': { const i = args[0] | 0; const j = i < 0 ? o.length + i : i; return o[j] ?? null; }\n");
     sb_add(&s, "            case 'reverse': return [...o].reverse().join('');\n");
     sb_add(&s, "            case 'chars': return [...o];\n");
-    sb_add(&s, "            case 'bytes': { const r = []; for (let i = 0; i < o.length; i++) r.push(o.charCodeAt(i)); return r; }\n");
+    sb_add(&s, "            case 'bytes': return [...new TextEncoder().encode(o)];\n");
     sb_add(&s, "            case 'contains': case 'includes': return o.includes(String(args[0]));\n");
     sb_add(&s, "            case 'starts_with': return o.startsWith(String(args[0]));\n");
     sb_add(&s, "            case 'ends_with': return o.endsWith(String(args[0]));\n");
@@ -4906,11 +5503,87 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    }\n");
     sb_add(&s, "    const f = o[m];\n");
     sb_add(&s, "    if (typeof f === 'function') return f.apply(o, args);\n");
+    /* Type.method(value, ...): a method called through its type takes
+       the value for self as its first argument */
+    sb_add(&s, "    if (typeof o === 'function' && o.prototype && typeof o.prototype[m] === 'function')\n");
+    sb_add(&s, "        return o.prototype[m].apply(args[0], args.slice(1));\n");
     sb_add(&s, "    if ((m === 'clone' || m === 'copy') && typeof o === 'object')\n"
                "        return Object.assign(Object.create(Object.getPrototypeOf(o)), o);\n");
     sb_add(&s, "    throw new TypeError(\"no method '\" + m + \"' on \" + typeof o);\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_resume = (v) => v;\n");
+    /* Effects. The body is a generator that yields at each perform.
+       An arm resuming in tail position just has the driver carry on
+       (__tail marks it); any other resume runs the rest of the handled
+       computation and gives back its value (__deep). The first such
+       resume carries on with the same generator; a later one replays
+       a fresh body, answering the performs before this one with what
+       they got the first time. hist is that list of answers, newest
+       first. */
+    sb_add(&s, "const __xs_unhandled = Symbol('unhandled');\n");
+    /* drives a handle's body: each effect goes to the arms, which
+       answer it (resuming the body once, or replaying it for more) */
+    sb_add(&s, "const __xs_handle_step = (bodyFn, arms) => {\n");
+    sb_add(&s, "    const step = (gen, r, hist) => {\n");
+    sb_add(&s, "        while (!r.done) {\n");
+    sb_add(&s, "            const eff = r.value;\n");
+    sb_add(&s, "            const here = hist;\n");
+    sb_add(&s, "            let used = false;\n");
+    sb_add(&s, "            const deep = (v) => {\n");
+    sb_add(&s, "                if (!used) { used = true; return step(gen, gen.next(v), {v, prev: here}); }\n");
+    sb_add(&s, "                const answers = [];\n");
+    sb_add(&s, "                for (let h = here; h; h = h.prev) answers.push(h.v);\n");
+    sb_add(&s, "                const g2 = bodyFn();\n");
+    sb_add(&s, "                let r2 = g2.next();\n");
+    sb_add(&s, "                for (let k = answers.length - 1; k >= 0; k--) r2 = g2.next(answers[k]);\n");
+    sb_add(&s, "                return step(g2, g2.next(v), {v, prev: here});\n");
+    sb_add(&s, "            };\n");
+    sb_add(&s, "            const tail = (v) => ({__xs_tail: true, v});\n");
+    sb_add(&s, "            const out = arms(eff, deep, tail);\n");
+    sb_add(&s, "            if (out === __xs_unhandled) return null;\n");
+    sb_add(&s, "            if (out && out.__xs_tail === true) {\n");
+    sb_add(&s, "                hist = {v: out.v, prev: hist};\n");
+    sb_add(&s, "                r = gen.next(out.v);\n");
+    sb_add(&s, "                continue;\n");
+    sb_add(&s, "            }\n");
+    sb_add(&s, "            return out === undefined ? null : out;\n");
+    sb_add(&s, "        }\n");
+    sb_add(&s, "        return r.value === undefined ? null : r.value;\n");
+    sb_add(&s, "    };\n");
+    sb_add(&s, "    return step;\n");
+    sb_add(&s, "};\n");
+    sb_add(&s, "const __xs_handle = (bodyFn, arms) => {\n");
+    sb_add(&s, "    const step = __xs_handle_step(bodyFn, arms);\n");
+    sb_add(&s, "    const g = bodyFn();\n");
+    sb_add(&s, "    return step(g, g.next(), null);\n");
+    sb_add(&s, "};\n");
+    /* in generator code an effect the arms don't take goes on out to the
+       handles around this one, and the body gets their answer */
+    sb_add(&s, "const __xs_handle_g = function*(bodyFn, arms, takes) {\n");
+    sb_add(&s, "    const step = __xs_handle_step(bodyFn, arms);\n");
+    sb_add(&s, "    const gen = bodyFn();\n");
+    sb_add(&s, "    let r = gen.next(), hist = null;\n");
+    sb_add(&s, "    while (!r.done) {\n");
+    sb_add(&s, "        const eff = r.value;\n");
+    sb_add(&s, "        if (!takes(eff)) { const ans = yield eff; hist = {v: ans, prev: hist}; r = gen.next(ans); continue; }\n");
+    sb_add(&s, "        const here = hist;\n");
+    sb_add(&s, "        let used = false;\n");
+    sb_add(&s, "        const deep = (v) => {\n");
+    sb_add(&s, "            if (!used) { used = true; return step(gen, gen.next(v), {v, prev: here}); }\n");
+    sb_add(&s, "            const answers = [];\n");
+    sb_add(&s, "            for (let h = here; h; h = h.prev) answers.push(h.v);\n");
+    sb_add(&s, "            const g2 = bodyFn();\n");
+    sb_add(&s, "            let r2 = g2.next();\n");
+    sb_add(&s, "            for (let k = answers.length - 1; k >= 0; k--) r2 = g2.next(answers[k]);\n");
+    sb_add(&s, "            return step(g2, g2.next(v), {v, prev: here});\n");
+    sb_add(&s, "        };\n");
+    sb_add(&s, "        const out = arms(eff, deep, (v) => ({__xs_tail: true, v}));\n");
+    sb_add(&s, "        if (out && out.__xs_tail === true) { hist = {v: out.v, prev: hist}; r = gen.next(out.v); continue; }\n");
+    sb_add(&s, "        return out === undefined ? null : out;\n");
+    sb_add(&s, "    }\n");
+    sb_add(&s, "    return r.value === undefined ? null : r.value;\n");
+    sb_add(&s, "};\n");
+
     /* f-string format spec: ${expr:spec} lowers to __xs_fmt(expr, spec).
        Handles the common shapes: '0>5' / '<5' / '>10' (fill+align+width),
        '.2f' (float precision), '#x' / 'x' (hex), 'b' (binary), 'o' (oct),
@@ -4957,6 +5630,7 @@ char *transpile_js(Node *program, const char *filename) {
     /* int() / float() coerce with the same VM semantics: invalid
        string input throws ValueError instead of yielding NaN. */
     sb_add(&s, "const __xs_to_int = (v) => {\n");
+    sb_add(&s, "    if (v instanceof __XsF) v = v.v;\n");
     sb_add(&s, "    if (typeof v === 'bigint') return v;\n");
     sb_add(&s, "    if (typeof v === 'number') {\n");
     sb_add(&s, "        if (Number.isNaN(v) || !Number.isFinite(v)) throw __xs_err('TypeError', \"int(): can't convert non-finite float\");\n");
@@ -5439,14 +6113,15 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "globalThis.reversed ?\?= (arr) => [...arr].reverse();\n");
     sb_add(&s, "globalThis.enumerate ?\?= (arr) => arr.map((v, i) => __xs_tuple([i, v]));\n");
     sb_add(&s, "globalThis.zip ?\?= (...arrs) => { const n = Math.min(...arrs.map(a => a.length)); const r = []; for (let i = 0; i < n; i++) r.push(__xs_tuple(arrs.map(a => a[i]))); return r; };\n");
-    sb_add(&s, "const __xs_abs = (x) => typeof x === 'bigint' ? __xs_small(x < 0n ? -x : x) : Math.abs(x);\n");
+    sb_add(&s, "const __xs_abs = (x) => x instanceof __XsF ? new __XsF(Math.abs(x.v)) : typeof x === 'bigint' ? __xs_small(x < 0n ? -x : x) : Math.abs(x);\n");
     sb_add(&s, "globalThis.abs ?\?= __xs_abs;\n");
     sb_add(&s, "const __xs_whole = (t) => Number.isFinite(t) && !Number.isSafeInteger(t) ? __xs_small(BigInt(t)) : t;\n");
-    sb_add(&s, "const __xs_floor = (x) => typeof x === 'number' ? __xs_whole(Math.floor(x)) : x;\n");
-    sb_add(&s, "const __xs_ceil = (x) => typeof x === 'number' ? __xs_whole(Math.ceil(x)) : x;\n");
+    sb_add(&s, "const __xs_floor = (x) => { x = __xs_num(x); return typeof x === 'number' ? __xs_whole(Math.floor(x)) : x; };\n");
+    sb_add(&s, "const __xs_ceil = (x) => { x = __xs_num(x); return typeof x === 'number' ? __xs_whole(Math.ceil(x)) : x; };\n");
     sb_add(&s, "const __xs_round_away = (x) => x < 0 ? -Math.round(-x) : Math.round(x);\n");
     sb_add(&s, "const __xs_round = (x, d) => {\n");
-    sb_add(&s, "    if (d !== undefined && d !== null) { const s = 10 ** Number(d); return __xs_round_away(Number(x) * s) / s; }\n");
+    sb_add(&s, "    x = __xs_num(x);\n");
+    sb_add(&s, "    if (d !== undefined && d !== null) { const s = 10 ** Number(d); return __xs_F(__xs_round_away(Number(x) * s) / s); }\n");
     sb_add(&s, "    return typeof x === 'number' ? __xs_whole(__xs_round_away(x)) : x;\n");
     sb_add(&s, "};\n");
     sb_add(&s, "globalThis.floor ?\?= __xs_floor;\n");
@@ -5478,7 +6153,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    return a;\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const chr = (n) => String.fromCharCode(Number(n));\n");
-    sb_add(&s, "const ord = (s) => typeof s === 'string' && s.length > 0 ? s.codePointAt(0) : 0;\n");
+    sb_add(&s, "const ord = (s) => typeof s === 'string' && s.length > 0 ? new TextEncoder().encode(s)[0] : 0;\n");
     sb_add(&s, "const random = {\n");
     sb_add(&s, "    random: () => Math.random(),\n");
     sb_add(&s, "    int: (lo, hi) => lo + Math.floor(Math.random() * (hi - lo + 1)),\n");
@@ -5521,15 +6196,16 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    split: (s, pat) => s.split(new RegExp(pat)),\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_to_float = (v) => {\n");
-    sb_add(&s, "    if (typeof v === 'bigint') return Number(v);\n");
-    sb_add(&s, "    if (typeof v === 'number') return v;\n");
-    sb_add(&s, "    if (typeof v === 'boolean') return v ? 1.0 : 0.0;\n");
+    sb_add(&s, "    if (v instanceof __XsF) return v;\n");
+    sb_add(&s, "    if (typeof v === 'bigint') return __xs_F(Number(v));\n");
+    sb_add(&s, "    if (typeof v === 'number') return __xs_F(v);\n");
+    sb_add(&s, "    if (typeof v === 'boolean') return __xs_F(v ? 1 : 0);\n");
     sb_add(&s, "    if (typeof v === 'string') {\n");
     sb_add(&s, "        const trimmed = v.trim();\n");
     sb_add(&s, "        if (trimmed.length === 0) throw __xs_err('ValueError', \"float(): empty string\");\n");
     sb_add(&s, "        const n = Number(trimmed);\n");
     sb_add(&s, "        if (Number.isNaN(n)) throw __xs_err('ValueError', \"float(): invalid literal: '\" + v + \"'\");\n");
-    sb_add(&s, "        return n;\n");
+    sb_add(&s, "        return __xs_F(n);\n");
     sb_add(&s, "    }\n");
     sb_add(&s, "    throw __xs_err('TypeError', 'float(): cannot convert from this type');\n");
     sb_add(&s, "};\n");
@@ -5537,6 +6213,8 @@ char *transpile_js(Node *program, const char *filename) {
        maps / objects; XS callers expect deep comparison the same way
        the interp / VM compute it. */
     sb_add(&s, "const __xs_eq = (a, b) => {\n");
+    sb_add(&s, "    if (a instanceof __XsF) a = a.v;\n");
+    sb_add(&s, "    if (b instanceof __XsF) b = b.v;\n");
     sb_add(&s, "    if (a === b) return true;\n");
     sb_add(&s, "    if (a === null || b === null || a === undefined || b === undefined) return false;\n");
     sb_add(&s, "    if (__xs_is_duration(a) && __xs_is_duration(b)) return a.ns === b.ns;\n");
@@ -5577,15 +6255,27 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "    return false;\n");
     sb_add(&s, "};\n");
     /* channel runtime */
-    sb_add(&s, "function __xs_channel() {\n");
+    /* Tasks run to completion one after another here, so a receive
+       never waits: an empty channel gives null, and a loop over one
+       ends when it's empty, as it would once the senders are done. */
+    sb_add(&s, "function __xs_channel(cap) {\n");
     sb_add(&s, "    const buf = [];\n");
-    sb_add(&s, "    return {\n");
-    sb_add(&s, "        send(v) { buf.push(v); },\n");
-    sb_add(&s, "        recv() { return buf.shift(); },\n");
+    sb_add(&s, "    let closed = false;\n");
+    sb_add(&s, "    const ch = {\n");
+    sb_add(&s, "        send(v) { if (closed) throw __xs_err('ChannelClosed', 'send on closed channel'); buf.push(v); },\n");
+    sb_add(&s, "        recv() { return buf.length ? buf.shift() : null; },\n");
+    sb_add(&s, "        try_recv() { return buf.length ? buf.shift() : null; },\n");
+    sb_add(&s, "        recv_pair() { return buf.length ? __xs_tuple([buf.shift(), true]) : __xs_tuple([null, false]); },\n");
+    sb_add(&s, "        close() { closed = true; return null; },\n");
+    sb_add(&s, "        is_closed() { return closed; },\n");
     sb_add(&s, "        len() { return buf.length; },\n");
+    sb_add(&s, "        cap() { return cap == null ? 0 : cap; },\n");
     sb_add(&s, "        is_empty() { return buf.length === 0; },\n");
-    sb_add(&s, "        is_full() { return false; }\n");
+    sb_add(&s, "        is_full() { return cap != null && cap > 0 && buf.length >= cap; },\n");
+    sb_add(&s, "        *[Symbol.iterator]() { while (buf.length) yield buf.shift(); }\n");
     sb_add(&s, "    };\n");
+    sb_add(&s, "    Object.defineProperty(ch, '__xs_kind', { value: 'channel' });\n");
+    sb_add(&s, "    return ch;\n");
     sb_add(&s, "}\n");
     sb_add(&s, "const channel = __xs_channel;\n\n");
 

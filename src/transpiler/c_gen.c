@@ -249,8 +249,22 @@ static int g_c_dispatch_fallback = 0;
  * loads consult this so the read traps with a catchable error instead
  * of returning the sentinel transparently. Reset per transpile_c run
  * and saved/restored across function bodies. */
-#define MAX_DELETED_VARS 64
-static const char *deleted_vars[MAX_DELETED_VARS];
+/* the tables below grow as a program needs; new slots come zeroed, the
+   way the static arrays they replaced started out */
+static int c_grow(void **arr, int *cap, int n, size_t elem) {
+    if (n >= *cap) {
+        int ncap = *cap ? *cap * 2 : 64;
+        while (ncap <= n) ncap *= 2;
+        *arr = xs_realloc(*arr, (size_t)ncap * elem);
+        memset((char *)*arr + (size_t)*cap * elem, 0, (size_t)(ncap - *cap) * elem);
+        *cap = ncap;
+    }
+    return 1;
+}
+#define C_GROW(arr, n) c_grow((void **)&(arr), &arr##_cap, (n), sizeof *(arr))
+
+static const char **deleted_vars;
+static int deleted_vars_cap;
 static int n_deleted_vars = 0;
 
 static int is_deleted_var(const char *name) {
@@ -262,21 +276,21 @@ static int is_deleted_var(const char *name) {
 static void mark_deleted_var(const char *name) {
     if (!name) return;
     if (is_deleted_var(name)) return;
-    if (n_deleted_vars < MAX_DELETED_VARS)
+    if (C_GROW(deleted_vars, n_deleted_vars))
         deleted_vars[n_deleted_vars++] = name;
 }
 
 /* actor tracking for type-aware dispatch */
-#define MAX_ACTORS 32
-static struct { const char *name; } actors[MAX_ACTORS];
+static struct { const char *name; } *actors;
+static int actors_cap;
 static int n_actors = 0;
 
-#define MAX_ACTOR_VARS 64
-static struct { const char *var_name; const char *actor_name; } actor_vars[MAX_ACTOR_VARS];
+static struct { const char *var_name; const char *actor_name; } *actor_vars;
+static int actor_vars_cap;
 static int n_actor_vars = 0;
 
 static void register_actor(const char *name) {
-    if (n_actors < MAX_ACTORS) actors[n_actors++].name = name;
+    if (C_GROW(actors, n_actors)) actors[n_actors++].name = name;
 }
 
 static const char *find_actor(const char *name) {
@@ -286,7 +300,7 @@ static const char *find_actor(const char *name) {
 }
 
 static void register_actor_var(const char *var, const char *actor) {
-    if (n_actor_vars < MAX_ACTOR_VARS) {
+    if (C_GROW(actor_vars, n_actor_vars)) {
         actor_vars[n_actor_vars].var_name = var;
         actor_vars[n_actor_vars].actor_name = actor;
         n_actor_vars++;
@@ -368,8 +382,8 @@ static const char *safe_name(const char *name, char *buf, size_t bufsz) {
 }
 
 /* class name tracking so `MyClass()` -> empty map + init() call. */
-#define MAX_CLASSES 32
-static struct { const char *name; int has_init; } classes[MAX_CLASSES];
+static struct { const char *name; int has_init; } *classes;
+static int classes_cap;
 static int n_classes = 0;
 static void register_class(const char *name, int has_init) {
     for (int i = 0; i < n_classes; i++)
@@ -377,7 +391,7 @@ static void register_class(const char *name, int has_init) {
             classes[i].has_init = has_init || classes[i].has_init;
             return;
         }
-    if (n_classes < MAX_CLASSES) {
+    if (C_GROW(classes, n_classes)) {
         classes[n_classes].name = name;
         classes[n_classes].has_init = has_init;
         n_classes++;
@@ -397,13 +411,12 @@ static int class_has_init(const char *name) {
 }
 
 /* struct impl tracking (like actor tracking) */
-#define MAX_IMPL_TYPES 128
-#define MAX_IMPL_METHODS 128
 static struct {
     const char *type_name;
-    const char *methods[MAX_IMPL_METHODS];
-    int n_methods;
-} impl_types[MAX_IMPL_TYPES];
+    const char **methods;
+    int n_methods, methods_cap;
+} *impl_types;
+static int impl_types_cap;
 static int n_impl_types = 0;
 
 static void impl_record_method(const char *type_name, const char *method) {
@@ -413,7 +426,7 @@ static void impl_record_method(const char *type_name, const char *method) {
             for (int j = 0; j < impl_types[i].n_methods; j++)
                 if (impl_types[i].methods[j] &&
                     strcmp(impl_types[i].methods[j], method) == 0) return;
-            if (impl_types[i].n_methods < MAX_IMPL_METHODS)
+            if (C_GROW(impl_types[i].methods, impl_types[i].n_methods))
                 impl_types[i].methods[impl_types[i].n_methods++] = method;
             return;
         }
@@ -439,14 +452,14 @@ static int impl_method_in_any_impl(const char *method) {
                 strcmp(impl_types[i].methods[j], method) == 0) return 1;
     return 0;
 }
-#define MAX_STRUCT_VARS 64
-static struct { const char *var_name; const char *type_name; } struct_vars[MAX_STRUCT_VARS];
+static struct { const char *var_name; const char *type_name; } *struct_vars;
+static int struct_vars_cap;
 static int n_struct_vars = 0;
 
 static void register_impl_type(const char *name) {
     for (int i = 0; i < n_impl_types; i++)
         if (strcmp(impl_types[i].type_name, name) == 0) return;
-    if (n_impl_types < MAX_IMPL_TYPES) impl_types[n_impl_types++].type_name = name;
+    if (C_GROW(impl_types, n_impl_types)) impl_types[n_impl_types++].type_name = name;
 }
 static const char *find_impl_type(const char *name) {
     for (int i = 0; i < n_impl_types; i++)
@@ -454,7 +467,7 @@ static const char *find_impl_type(const char *name) {
     return NULL;
 }
 static void register_struct_var(const char *var, const char *type) {
-    if (n_struct_vars < MAX_STRUCT_VARS) {
+    if (C_GROW(struct_vars, n_struct_vars)) {
         struct_vars[n_struct_vars].var_name = var;
         struct_vars[n_struct_vars].type_name = type;
         n_struct_vars++;
@@ -467,25 +480,30 @@ static const char *lookup_struct_var(const char *var) {
 }
 
 /* lambda tracking */
-#define MAX_LAMBDAS 128
 typedef struct {
     int id;
     Node *node;        /* the lambda/fn-expr node */
     int n_params;
     /* simple capture list: names of free variables */
-    const char *captures[16];
-    int n_captures;
+    const char **captures;
+    int n_captures, captures_cap;
 } LambdaInfo;
-static LambdaInfo lambdas[MAX_LAMBDAS];
+static LambdaInfo *lambdas;
+static int lambdas_cap;
 static int n_lambdas = 0;
+static int c_name_captured(const char *name);
 static int lambda_counter = 0;
 
+static LambdaInfo *current_lambda;
 static int register_lambda(Node *n) {
     /* check if already registered */
     for (int i = 0; i < n_lambdas; i++)
         if (lambdas[i].node == n) return lambdas[i].id;
     int id = lambda_counter++;
-    if (n_lambdas < MAX_LAMBDAS) {
+    /* growing the table moves it; keep current_lambda pointing in */
+    int cur = current_lambda ? (int)(current_lambda - lambdas) : -1;
+    if (C_GROW(lambdas, n_lambdas)) {
+        if (cur >= 0) current_lambda = &lambdas[cur];
         lambdas[n_lambdas].id = id;
         lambdas[n_lambdas].node = n;
         lambdas[n_lambdas].n_params = VAL_TAG(n) == NODE_LAMBDA ?
@@ -499,11 +517,11 @@ static int register_lambda(Node *n) {
  * overload-by-arity dispatch. xs allows redeclaring `fn calc(x)` and
  * `fn calc(x, y)`; C does not. We mangle to `calc_1` / `calc_2` and
  * route the call site by arity. */
-#define MAX_FN_SIGS 128
-static struct { const char *name; int n_params; int is_pure; } fn_sigs[MAX_FN_SIGS];
+static struct { const char *name; int n_params; int is_pure; } *fn_sigs;
+static int fn_sigs_cap;
 static int n_fn_sigs = 0;
 static void register_fn_sig_pure(const char *name, int n_params, int is_pure) {
-    if (n_fn_sigs < MAX_FN_SIGS) {
+    if (C_GROW(fn_sigs, n_fn_sigs)) {
         fn_sigs[n_fn_sigs].name = name;
         fn_sigs[n_fn_sigs].n_params = n_params;
         fn_sigs[n_fn_sigs].is_pure = is_pure;
@@ -552,19 +570,19 @@ static const char *mangle_overload(const char *name, int n_params, char *buf, si
  * arity-mangled name; the value-level binding shadows it. Recursive
  * self-calls inside the inner body go through the wrapped value so
  * caching / retry / timing observes them too. */
-#define MAX_WRAPPED 64
 static struct {
     const char *name;
     const char *decorator;  /* "memoize" | "retry" | "timed" | "trace" | "throttle" | "debounce" */
     int         arg;        /* numeric argument for @retry(N) etc; -1 if absent */
-} wrapped_fns[MAX_WRAPPED];
+} *wrapped_fns;
+static int wrapped_fns_cap;
 static int n_wrapped_fns = 0;
 
 static void register_wrapped_fn(const char *name, const char *decorator, int arg) {
     if (!name || !decorator) return;
     for (int i = 0; i < n_wrapped_fns; i++)
         if (strcmp(wrapped_fns[i].name, name) == 0) return;
-    if (n_wrapped_fns < MAX_WRAPPED) {
+    if (C_GROW(wrapped_fns, n_wrapped_fns)) {
         wrapped_fns[n_wrapped_fns].name = name;
         wrapped_fns[n_wrapped_fns].decorator = decorator;
         wrapped_fns[n_wrapped_fns].arg = arg;
@@ -610,8 +628,8 @@ static int pick_overload_arity(const char *name, int argc) {
  * track the AST node so emit_expr's NODE_IDENT path can substitute
  * the body. registration happens at NODE_BIND stmt emit time so the
  * scoping mirrors the source order. */
-#define MAX_BOUND 32
-static struct { const char *name; Node *expr; } bound_exprs[MAX_BOUND];
+static struct { const char *name; Node *expr; } *bound_exprs;
+static int bound_exprs_cap;
 static int n_bound_exprs = 0;
 static Node *lookup_bound_expr(const char *name) {
     if (!name) return NULL;
@@ -621,7 +639,7 @@ static Node *lookup_bound_expr(const char *name) {
 }
 static void register_bound_expr(const char *name, Node *expr) {
     if (!name || !expr) return;
-    if (n_bound_exprs < MAX_BOUND) {
+    if (C_GROW(bound_exprs, n_bound_exprs)) {
         bound_exprs[n_bound_exprs].name = name;
         bound_exprs[n_bound_exprs].expr = expr;
         n_bound_exprs++;
@@ -638,6 +656,55 @@ static int in_tag_body = 0;
 static Node *program_root = NULL;
 
 /* how many arguments a type's method takes after self, or -1 */
+static int impl_method_params(const char *type_name, const char *method);
+/* the arguments of a call to type_name's method, each one the method
+   has that the call leaves out passed as "not passed" */
+static void emit_expr(SB *s, Node *n, int depth);
+static void emit_method_args(SB *s, const char *type_name, const char *method,
+                             NodeList *args, int depth) {
+    int want = impl_method_params(type_name, method);
+    for (int i = 0; i < args->len; i++) {
+        sb_add(s, ", ");
+        emit_expr(s, args->items[i], depth);
+    }
+    for (int i = args->len; i < want; i++) sb_add(s, ", XS_UNSET");
+}
+/* a method's prologue: a parameter the caller didn't pass takes its
+   default, or null */
+static void emit_method_defaults(SB *s, Node *m, int depth) {
+    for (int p = 0; p < m->fn_decl.params.len; p++) {
+        Param *pm = &m->fn_decl.params.items[p];
+        if (!pm->name || strcmp(pm->name, "self") == 0) continue;
+        char pbuf[160];
+        const char *pn = safe_name(pm->name, pbuf, sizeof pbuf);
+        sb_indent(s, depth);
+        sb_printf(s, "if (%s.tag == XS_UNSET_TAG) %s = ", pn, pn);
+        if (pm->default_val) emit_expr(s, pm->default_val, depth);
+        else sb_add(s, "XS_NULL");
+        sb_add(s, ";\n");
+    }
+}
+
+/* the declaration of type_name's method, or NULL */
+static Node *impl_method_decl(const char *type_name, const char *method) {
+    if (!program_root || VAL_TAG(program_root) != NODE_PROGRAM) return NULL;
+    for (int i = 0; i < program_root->program.stmts.len; i++) {
+        Node *st = program_root->program.stmts.items[i];
+        NodeList *ms = NULL;
+        if (!st) continue;
+        if (VAL_TAG(st) == NODE_CLASS_DECL && st->class_decl.name &&
+            strcmp(st->class_decl.name, type_name) == 0) ms = &st->class_decl.members;
+        else if (VAL_TAG(st) == NODE_IMPL_DECL && st->impl_decl.type_name &&
+                 strcmp(st->impl_decl.type_name, type_name) == 0) ms = &st->impl_decl.members;
+        for (int j = 0; ms && j < ms->len; j++) {
+            Node *m = ms->items[j];
+            if (m && VAL_TAG(m) == NODE_FN_DECL && m->fn_decl.name &&
+                strcmp(m->fn_decl.name, method) == 0) return m;
+        }
+    }
+    return NULL;
+}
+
 static int impl_method_params(const char *type_name, const char *method) {
     if (!program_root || VAL_TAG(program_root) != NODE_PROGRAM) return -1;
     for (int i = 0; i < program_root->program.stmts.len; i++) {
@@ -665,11 +732,10 @@ static int impl_method_params(const char *type_name, const char *method) {
 
 
 /* track which lambda we're currently emitting (for capture access) */
-static LambdaInfo *current_lambda = NULL;
 
 /* track boxed variables in the current enclosing scope */
-#define MAX_BOXED 256
-static const char *boxed_vars[MAX_BOXED];
+static const char **boxed_vars;
+static int boxed_vars_cap;
 static int n_boxed = 0;
 
 static int is_boxed_var(const char *name) {
@@ -678,7 +744,7 @@ static int is_boxed_var(const char *name) {
     return 0;
 }
 static void add_boxed_var(const char *name) {
-    if (n_boxed < MAX_BOXED) boxed_vars[n_boxed++] = name;
+    if (C_GROW(boxed_vars, n_boxed)) boxed_vars[n_boxed++] = name;
 }
 
 /* `let b = 2` then `let b = b * 5` in one block shadows in xs but would
@@ -687,9 +753,10 @@ static void add_boxed_var(const char *name) {
    at the same depth becomes an assignment to the variable already
    there (the value is computed first, so it still reads the old one).
    Cleared at the start of every emitted function. */
-#define MAX_C_DECLS 1024
-static const char *g_c_decl_name[MAX_C_DECLS];
-static int g_c_decl_depth[MAX_C_DECLS];
+static const char **g_c_decl_name;
+static int g_c_decl_name_cap;
+static int *g_c_decl_depth;
+static int g_c_decl_depth_cap;
 static int g_c_n_decls = 0;
 
 static void c_decls_reset(void) { g_c_n_decls = 0; }
@@ -698,10 +765,18 @@ static int c_redeclared(const char *name, int depth) {
     while (g_c_n_decls > 0 && g_c_decl_depth[g_c_n_decls - 1] > depth) g_c_n_decls--;
     for (int i = g_c_n_decls - 1; i >= 0 && g_c_decl_depth[i] == depth; i--)
         if (strcmp(g_c_decl_name[i], name) == 0) return 1;
-    if (g_c_n_decls < MAX_C_DECLS) {
+    if (C_GROW(g_c_decl_name, g_c_n_decls) && C_GROW(g_c_decl_depth, g_c_n_decls)) {
         g_c_decl_name[g_c_n_decls] = name;
         g_c_decl_depth[g_c_n_decls++] = depth;
     }
+    return 0;
+}
+
+/* name is declared in a scope of the C function being emitted (its
+   parameters included); top-level bindings never are */
+static int c_declared_here(const char *name) {
+    for (int i = 0; i < g_c_n_decls; i++)
+        if (strcmp(g_c_decl_name[i], name) == 0) return 1;
     return 0;
 }
 
@@ -737,8 +812,8 @@ static void box_method_params(SB *s, int depth, ParamList *pl) {
  * so named functions and the lambdas inside them can resolve them; the
  * old behaviour declared them as locals of the wrapped main(), making
  * everything outside main fail to compile or pick up the wrong scope. */
-#define MAX_TOP_VARS 256
-static const char *top_level_vars[MAX_TOP_VARS];
+static const char **top_level_vars;
+static int top_level_vars_cap;
 static int n_top_vars = 0;
 
 static int is_top_level_var(const char *name) {
@@ -751,7 +826,18 @@ static void add_top_level_var(const char *name) {
     if (!name) return;
     for (int i = 0; i < n_top_vars; i++)
         if (strcmp(top_level_vars[i], name) == 0) return;
-    if (n_top_vars < MAX_TOP_VARS) top_level_vars[n_top_vars++] = name;
+    if (C_GROW(top_level_vars, n_top_vars)) top_level_vars[n_top_vars++] = name;
+}
+
+/* the top-level let / var / const statements themselves: the same name
+   declared in a function or a nested block is a variable of its own */
+static Node **top_level_decls;
+static int top_level_decls_cap;
+static int n_top_decls = 0;
+static int is_top_level_decl(Node *n) {
+    for (int i = 0; i < n_top_decls; i++)
+        if (top_level_decls[i] == n) return 1;
+    return 0;
 }
 
 /* Walk only the direct children of a NODE_PROGRAM and register any
@@ -766,7 +852,10 @@ static void scan_top_level_vars(Node *program) {
             if (st->let.name) add_top_level_var(st->let.name);
         } else if (VAL_TAG(st) == NODE_CONST) {
             if (st->const_.name) add_top_level_var(st->const_.name);
+        } else {
+            continue;
         }
+        if (C_GROW(top_level_decls, n_top_decls)) top_level_decls[n_top_decls++] = st;
     }
 }
 
@@ -795,112 +884,125 @@ static int is_actor_field(const char *name) {
     return 0;
 }
 
+/* a growable list of names */
+typedef struct { const char **v; int n, cap; } CNames;
+static void cn_push(CNames *c, const char *name) {
+    if (c->n == c->cap) {
+        c->cap = c->cap ? c->cap * 2 : 32;
+        c->v = xs_realloc(c->v, (size_t)c->cap * sizeof *c->v);
+    }
+    c->v[c->n++] = name;
+}
+static int cn_has(const CNames *c, const char *name) {
+    for (int i = 0; i < c->n; i++)
+        if (strcmp(c->v[i], name) == 0) return 1;
+    return 0;
+}
+
 /* free variable collector for lambda capture analysis.
    Collects identifiers used in the body that are NOT declared locally within it. */
-static void collect_local_decls(Node *n, const char **out, int *nout, int max) {
-    if (!n || *nout >= max) return;
+static void collect_local_decls(Node *n, CNames *out) {
+    if (!n) return;
     switch (VAL_TAG(n)) {
     case NODE_LET: case NODE_VAR:
-        if (n->let.name && *nout < max) out[(*nout)++] = n->let.name;
+        if (n->let.name) cn_push(out, n->let.name);
         break;
     case NODE_CONST:
-        if (n->const_.name && *nout < max) out[(*nout)++] = n->const_.name;
+        if (n->const_.name) cn_push(out, n->const_.name);
         break;
     case NODE_FOR:
         /* for loop pattern declares a variable */
         if (n->for_loop.pattern && VAL_TAG(n->for_loop.pattern) == NODE_PAT_IDENT)
-            if (*nout < max) out[(*nout)++] = n->for_loop.pattern->pat_ident.name;
-        collect_local_decls(n->for_loop.body, out, nout, max);
+            cn_push(out, n->for_loop.pattern->pat_ident.name);
+        collect_local_decls(n->for_loop.body, out);
         break;
     case NODE_BLOCK:
         for (int i = 0; i < n->block.stmts.len; i++)
-            collect_local_decls(n->block.stmts.items[i], out, nout, max);
+            collect_local_decls(n->block.stmts.items[i], out);
         break;
     case NODE_EXPR_STMT:
-        collect_local_decls(n->expr_stmt.expr, out, nout, max);
+        collect_local_decls(n->expr_stmt.expr, out);
         break;
     case NODE_IF:
-        collect_local_decls(n->if_expr.then, out, nout, max);
-        collect_local_decls(n->if_expr.else_branch, out, nout, max);
+        collect_local_decls(n->if_expr.then, out);
+        collect_local_decls(n->if_expr.else_branch, out);
         break;
     default: break;
     }
 }
 
-static void collect_idents(Node *n, const char **out, int *nout, int max) {
-    if (!n || *nout >= max) return;
+static void collect_idents(Node *n, CNames *out) {
+    if (!n) return;
     if (VAL_TAG(n) == NODE_IDENT) {
-        for (int i = 0; i < *nout; i++)
-            if (strcmp(out[i], n->ident.name) == 0) return;
-        out[(*nout)++] = n->ident.name;
+        if (!cn_has(out, n->ident.name)) cn_push(out, n->ident.name);
         return;
     }
     switch (VAL_TAG(n)) {
-    case NODE_BINOP: collect_idents(n->binop.left, out, nout, max);
-                     collect_idents(n->binop.right, out, nout, max); break;
-    case NODE_UNARY: collect_idents(n->unary.expr, out, nout, max); break;
+    case NODE_BINOP: collect_idents(n->binop.left, out);
+                     collect_idents(n->binop.right, out); break;
+    case NODE_UNARY: collect_idents(n->unary.expr, out); break;
     case NODE_CALL: {
-        collect_idents(n->call.callee, out, nout, max);
-        for (int i=0;i<n->call.args.len;i++) collect_idents(n->call.args.items[i], out, nout, max);
+        collect_idents(n->call.callee, out);
+        for (int i=0;i<n->call.args.len;i++) collect_idents(n->call.args.items[i], out);
         break;
     }
     case NODE_METHOD_CALL: {
-        collect_idents(n->method_call.obj, out, nout, max);
-        for (int i=0;i<n->method_call.args.len;i++) collect_idents(n->method_call.args.items[i], out, nout, max);
+        collect_idents(n->method_call.obj, out);
+        for (int i=0;i<n->method_call.args.len;i++) collect_idents(n->method_call.args.items[i], out);
         break;
     }
-    case NODE_INDEX: collect_idents(n->index.obj, out, nout, max);
-                     collect_idents(n->index.index, out, nout, max); break;
-    case NODE_FIELD: collect_idents(n->field.obj, out, nout, max); break;
-    case NODE_ASSIGN: collect_idents(n->assign.target, out, nout, max);
-                      collect_idents(n->assign.value, out, nout, max); break;
-    case NODE_RETURN: collect_idents(n->ret.value, out, nout, max); break;
-    case NODE_IF: collect_idents(n->if_expr.cond, out, nout, max);
-                  collect_idents(n->if_expr.then, out, nout, max);
-                  collect_idents(n->if_expr.else_branch, out, nout, max); break;
+    case NODE_INDEX: collect_idents(n->index.obj, out);
+                     collect_idents(n->index.index, out); break;
+    case NODE_FIELD: collect_idents(n->field.obj, out); break;
+    case NODE_ASSIGN: collect_idents(n->assign.target, out);
+                      collect_idents(n->assign.value, out); break;
+    case NODE_RETURN: collect_idents(n->ret.value, out); break;
+    case NODE_IF: collect_idents(n->if_expr.cond, out);
+                  collect_idents(n->if_expr.then, out);
+                  collect_idents(n->if_expr.else_branch, out); break;
     case NODE_BLOCK: {
-        for (int i=0;i<n->block.stmts.len;i++) collect_idents(n->block.stmts.items[i], out, nout, max);
-        collect_idents(n->block.expr, out, nout, max);
+        for (int i=0;i<n->block.stmts.len;i++) collect_idents(n->block.stmts.items[i], out);
+        collect_idents(n->block.expr, out);
         break;
     }
-    case NODE_EXPR_STMT: collect_idents(n->expr_stmt.expr, out, nout, max); break;
-    case NODE_LET: case NODE_VAR: collect_idents(n->let.value, out, nout, max); break;
+    case NODE_EXPR_STMT: collect_idents(n->expr_stmt.expr, out); break;
+    case NODE_LET: case NODE_VAR: collect_idents(n->let.value, out); break;
     case NODE_LIT_ARRAY: case NODE_LIT_TUPLE:
         for (int i = 0; i < n->lit_array.elems.len; i++)
-            collect_idents(n->lit_array.elems.items[i], out, nout, max);
-        collect_idents(n->lit_array.repeat_val, out, nout, max);
-        collect_idents(n->lit_array.repeat_cnt, out, nout, max);
+            collect_idents(n->lit_array.elems.items[i], out);
+        collect_idents(n->lit_array.repeat_val, out);
+        collect_idents(n->lit_array.repeat_cnt, out);
         break;
     case NODE_LIT_MAP:
         for (int i = 0; i < n->lit_map.vals.len; i++)
-            collect_idents(n->lit_map.vals.items[i], out, nout, max);
+            collect_idents(n->lit_map.vals.items[i], out);
         break;
-    case NODE_WHILE: collect_idents(n->while_loop.cond, out, nout, max);
-                     collect_idents(n->while_loop.body, out, nout, max); break;
-    case NODE_FOR:   collect_idents(n->for_loop.iter, out, nout, max);
-                     collect_idents(n->for_loop.body, out, nout, max); break;
-    case NODE_RANGE: collect_idents(n->range.start, out, nout, max);
-                     collect_idents(n->range.end, out, nout, max); break;
-    case NODE_THROW: collect_idents(n->throw_.value, out, nout, max); break;
-    case NODE_MATCH: collect_idents(n->match.subject, out, nout, max);
+    case NODE_WHILE: collect_idents(n->while_loop.cond, out);
+                     collect_idents(n->while_loop.body, out); break;
+    case NODE_FOR:   collect_idents(n->for_loop.iter, out);
+                     collect_idents(n->for_loop.body, out); break;
+    case NODE_RANGE: collect_idents(n->range.start, out);
+                     collect_idents(n->range.end, out); break;
+    case NODE_THROW: collect_idents(n->throw_.value, out); break;
+    case NODE_MATCH: collect_idents(n->match.subject, out);
         for (int i = 0; i < n->match.arms.len; i++) {
-            collect_idents(n->match.arms.items[i].guard, out, nout, max);
-            collect_idents(n->match.arms.items[i].body, out, nout, max);
+            collect_idents(n->match.arms.items[i].guard, out);
+            collect_idents(n->match.arms.items[i].body, out);
         } break;
-    case NODE_TRY: collect_idents(n->try_.body, out, nout, max);
+    case NODE_TRY: collect_idents(n->try_.body, out);
         for (int i = 0; i < n->try_.catch_arms.len; i++)
-            collect_idents(n->try_.catch_arms.items[i].body, out, nout, max);
-        collect_idents(n->try_.finally_block, out, nout, max); break;
-    case NODE_SPAWN: collect_idents(n->spawn_.expr, out, nout, max); break;
-    case NODE_AWAIT: collect_idents(n->await_.expr, out, nout, max); break;
+            collect_idents(n->try_.catch_arms.items[i].body, out);
+        collect_idents(n->try_.finally_block, out); break;
+    case NODE_SPAWN: collect_idents(n->spawn_.expr, out); break;
+    case NODE_AWAIT: collect_idents(n->await_.expr, out); break;
     case NODE_INTERP_STRING:
         for (int i = 0; i < n->lit_string.parts.len; i++)
-            collect_idents(n->lit_string.parts.items[i], out, nout, max);
+            collect_idents(n->lit_string.parts.items[i], out);
         break;
-    case NODE_LOOP:  collect_idents(n->loop.body, out, nout, max); break;
-    case NODE_CONST: collect_idents(n->const_.value, out, nout, max); break;
-    case NODE_YIELD: collect_idents(n->yield_.value, out, nout, max); break;
-    case NODE_DEFER: collect_idents(n->defer_.body, out, nout, max); break;
+    case NODE_LOOP:  collect_idents(n->loop.body, out); break;
+    case NODE_CONST: collect_idents(n->const_.value, out); break;
+    case NODE_YIELD: collect_idents(n->yield_.value, out); break;
+    case NODE_DEFER: collect_idents(n->defer_.body, out); break;
     case NODE_LAMBDA: {
         /* A nested lambda's free vars are also free vars of the outer,
          * so the outer can box and forward them. Subtract the inner
@@ -908,28 +1010,20 @@ static void collect_idents(Node *n, const char **out, int *nout, int max) {
          * out. Without this the outer's capture list misses anything
          * referenced exclusively from a nested lambda body, and the
          * generated C tries to forward an undeclared __box_x. */
-        const char *inner_idents[64];
-        int n_inner = 0;
-        collect_idents(n->lambda.body, inner_idents, &n_inner, 64);
-        const char *inner_locals[64];
-        int n_ilocals = 0;
-        collect_local_decls(n->lambda.body, inner_locals, &n_ilocals, 64);
-        for (int i = 0; i < n_inner; i++) {
-            const char *name = inner_idents[i];
+        CNames inner_idents = {0}, inner_locals = {0};
+        collect_idents(n->lambda.body, &inner_idents);
+        collect_local_decls(n->lambda.body, &inner_locals);
+        for (int i = 0; i < inner_idents.n; i++) {
+            const char *name = inner_idents.v[i];
             int skip = 0;
             for (int p = 0; p < n->lambda.params.len && !skip; p++)
                 if (n->lambda.params.items[p].name &&
                     strcmp(n->lambda.params.items[p].name, name) == 0) skip = 1;
-            for (int d = 0; d < n_ilocals && !skip; d++)
-                if (strcmp(inner_locals[d], name) == 0) skip = 1;
-            if (!skip) {
-                if (*nout >= max) break;
-                int dup = 0;
-                for (int j = 0; j < *nout; j++)
-                    if (strcmp(out[j], name) == 0) { dup = 1; break; }
-                if (!dup) out[(*nout)++] = name;
-            }
+            if (!skip && cn_has(&inner_locals, name)) skip = 1;
+            if (!skip && !cn_has(out, name)) cn_push(out, name);
         }
+        free(inner_idents.v);
+        free(inner_locals.v);
         break;
     }
     case NODE_FN_DECL: {
@@ -938,28 +1032,20 @@ static void collect_idents(Node *n, const char **out, int *nout, int max) {
          * rewrites these into lambdas before scan_lambdas runs, but
          * be defensive in case the order changes.) */
         if (!n->fn_decl.body) break;
-        const char *inner_idents[64];
-        int n_inner = 0;
-        collect_idents(n->fn_decl.body, inner_idents, &n_inner, 64);
-        const char *inner_locals[64];
-        int n_ilocals = 0;
-        collect_local_decls(n->fn_decl.body, inner_locals, &n_ilocals, 64);
-        for (int i = 0; i < n_inner; i++) {
-            const char *name = inner_idents[i];
+        CNames inner_idents = {0}, inner_locals = {0};
+        collect_idents(n->fn_decl.body, &inner_idents);
+        collect_local_decls(n->fn_decl.body, &inner_locals);
+        for (int i = 0; i < inner_idents.n; i++) {
+            const char *name = inner_idents.v[i];
             int skip = 0;
             for (int p = 0; p < n->fn_decl.params.len && !skip; p++)
                 if (n->fn_decl.params.items[p].name &&
                     strcmp(n->fn_decl.params.items[p].name, name) == 0) skip = 1;
-            for (int d = 0; d < n_ilocals && !skip; d++)
-                if (strcmp(inner_locals[d], name) == 0) skip = 1;
-            if (!skip) {
-                if (*nout >= max) break;
-                int dup = 0;
-                for (int j = 0; j < *nout; j++)
-                    if (strcmp(out[j], name) == 0) { dup = 1; break; }
-                if (!dup) out[(*nout)++] = name;
-            }
+            if (!skip && cn_has(&inner_locals, name)) skip = 1;
+            if (!skip && !cn_has(out, name)) cn_push(out, name);
         }
+        free(inner_idents.v);
+        free(inner_locals.v);
         break;
     }
     default: break;
@@ -971,9 +1057,10 @@ static void collect_idents(Node *n, const char **out, int *nout, int max) {
  * so they reach the enclosing locals through the same boxed-capture path
  * closures use, and the generated C stays portable (no GCC nested
  * functions, which clang refuses). Built once per handle node. */
-#define MAX_HANDLES 256
-static Node *handle_nodes[MAX_HANDLES];
-static Node *handle_lams[MAX_HANDLES];
+static Node **handle_nodes;
+static int handle_nodes_cap;
+static Node **handle_lams;
+static int handle_lams_cap;
 static int   n_handles = 0;
 
 static Node *handle_lambda(Node *h) {
@@ -1021,7 +1108,7 @@ static Node *handle_lambda(Node *h) {
     lam->lambda.body = mkc_block(stmts, mkc_null_lit());
     lam->lambda.is_generator = 0;
     lam->lambda.inferred_pure = 0;
-    if (n_handles < MAX_HANDLES) {
+    if (C_GROW(handle_nodes, n_handles) && C_GROW(handle_lams, n_handles)) {
         handle_nodes[n_handles] = h;
         handle_lams[n_handles] = lam;
         n_handles++;
@@ -1032,9 +1119,10 @@ static Node *handle_lambda(Node *h) {
 /* A defer body becomes a no-argument lambda, for the same reason the
  * handle arms do: it reads the enclosing locals through boxed captures
  * instead of a GCC nested function. */
-#define MAX_DEFERS_C 1024
-static Node *defer_nodes[MAX_DEFERS_C];
-static Node *defer_lams[MAX_DEFERS_C];
+static Node **defer_nodes;
+static int defer_nodes_cap;
+static Node **defer_lams;
+static int defer_lams_cap;
 static int   n_defers_c = 0;
 
 static Node *defer_lambda(Node *d) {
@@ -1045,7 +1133,7 @@ static Node *defer_lambda(Node *d) {
     lam->lambda.body = d->defer_.body ? d->defer_.body : mkc_null_lit();
     lam->lambda.is_generator = 0;
     lam->lambda.inferred_pure = 0;
-    if (n_defers_c < MAX_DEFERS_C) {
+    if (C_GROW(defer_nodes, n_defers_c) && C_GROW(defer_lams, n_defers_c)) {
         defer_nodes[n_defers_c] = d;
         defer_lams[n_defers_c] = lam;
         n_defers_c++;
@@ -1104,8 +1192,8 @@ static void free_compound(Node *as) {
 /* names bound by top-level `import`: a lambda using `math.sqrt` refers
    to the module, which the C output resolves statically, not to a local
    it could capture */
-#define MAX_IMPORT_NAMES 64
-static const char *import_names[MAX_IMPORT_NAMES];
+static const char **import_names;
+static int import_names_cap;
 static int n_import_names = 0;
 static int is_import_name(const char *name) {
     for (int i = 0; i < n_import_names; i++)
@@ -1168,14 +1256,12 @@ static void scan_lambdas(Node *n) {
     if (VAL_TAG(n) == NODE_LAMBDA) {
         int lid = register_lambda(n);
         /* find captures: idents used in body minus params and local declarations */
-        const char *all_idents[64];
-        int n_all = 0;
-        collect_idents(n->lambda.body, all_idents, &n_all, 64);
+        CNames all_idents = {0};
+        collect_idents(n->lambda.body, &all_idents);
 
         /* collect locally declared names inside the lambda body */
-        const char *local_decls[64];
-        int n_locals = 0;
-        collect_local_decls(n->lambda.body, local_decls, &n_locals, 64);
+        CNames local_decls = {0};
+        collect_local_decls(n->lambda.body, &local_decls);
 
         static const char *skip_names[] = {
             "println","print","str","len","type","assert","assert_eq",
@@ -1189,25 +1275,27 @@ static void scan_lambdas(Node *n) {
             if (lambdas[i].id == lid) { li = &lambdas[i]; break; }
         if (li) {
             li->n_captures = 0;
-            for (int i = 0; i < n_all && li->n_captures < 16; i++) {
-                const char *name = all_idents[i];
+            for (int i = 0; i < all_idents.n; i++) {
+                const char *name = all_idents.v[i];
                 /* skip params */
                 int skip = 0;
                 for (int p = 0; p < n->lambda.params.len && !skip; p++)
                     if (n->lambda.params.items[p].name &&
                         strcmp(n->lambda.params.items[p].name, name) == 0) skip = 1;
                 /* skip local declarations */
-                for (int d = 0; d < n_locals && !skip; d++)
-                    if (strcmp(local_decls[d], name) == 0) skip = 1;
+                if (!skip && cn_has(&local_decls, name)) skip = 1;
                 /* skip known builtins/globals */
                 for (int k = 0; skip_names[k] && !skip; k++)
                     if (strcmp(skip_names[k], name) == 0) skip = 1;
                 /* skip known functions */
                 if (!skip && lookup_fn_param_count(name) >= 0) skip = 1;
                 if (!skip && is_import_name(name)) skip = 1;
-                if (!skip) li->captures[li->n_captures++] = name;
+                if (!skip && C_GROW(li->captures, li->n_captures))
+                    li->captures[li->n_captures++] = name;
             }
         }
+        free(all_idents.v);
+        free(local_decls.v);
         /* scan body too for nested lambdas */
         if (n->lambda.body) scan_lambdas(n->lambda.body);
         return;
@@ -1284,8 +1372,23 @@ static void scan_lambdas(Node *n) {
         for (int i=0;i<n->list_comp.clause_conds.len;i++) scan_lambdas(n->list_comp.clause_conds.items[i]);
         break;
     }
+    case NODE_MAP_COMP: {
+        scan_lambdas(n->map_comp.key);
+        scan_lambdas(n->map_comp.value);
+        for (int i=0;i<n->map_comp.clause_iters.len;i++) scan_lambdas(n->map_comp.clause_iters.items[i]);
+        for (int i=0;i<n->map_comp.clause_conds.len;i++) scan_lambdas(n->map_comp.clause_conds.items[i]);
+        break;
+    }
     default: break;
     }
+}
+
+/* whether some closure captures this name */
+static int c_name_captured(const char *name) {
+    for (int li = 0; li < n_lambdas; li++)
+        for (int ci = 0; ci < lambdas[li].n_captures; ci++)
+            if (strcmp(lambdas[li].captures[ci], name) == 0) return 1;
+    return 0;
 }
 
 /* second-pass walker for struct-var registration. needs is_class /
@@ -1490,6 +1593,68 @@ static void emit_deferred_cleanup(SB *s, Node *block, int depth) {
 }
 
 /* expression emitter */
+/* One clause of a comprehension, inside its loop: the item (in
+   `item`) bound to the clause's pattern, a name some closure captures
+   boxed afresh for this item, and the clause's filter, which skips the
+   item. */
+static int c_name_captured(const char *name);
+static void emit_comp_clause_head(SB *s, Node *pat, const char *item, Node *cond, int depth) {
+    const char *names[16];
+    int nn = 0;
+    if (pat && (VAL_TAG(pat) == NODE_PAT_TUPLE || VAL_TAG(pat) == NODE_PAT_SLICE)) {
+        NodeList *el = VAL_TAG(pat) == NODE_PAT_TUPLE ? &pat->pat_tuple.elems : &pat->pat_slice.elems;
+        for (int k = 0; k < el->len; k++) {
+            Node *e = el->items[k];
+            if (e && VAL_TAG(e) == NODE_PAT_IDENT && e->pat_ident.name) {
+                sb_indent(s, depth);
+                sb_printf(s, "xs_val %s = xs_index(%s, XS_INT(%d));\n", e->pat_ident.name, item, k);
+                if (nn < 16) names[nn++] = e->pat_ident.name;
+            }
+        }
+    } else if (pat && VAL_TAG(pat) == NODE_PAT_IDENT && pat->pat_ident.name) {
+        if (nn < 16) names[nn++] = pat->pat_ident.name;
+    }
+    for (int k = 0; k < nn; k++) {
+        if (!c_name_captured(names[k])) continue;
+        sb_indent(s, depth);
+        sb_printf(s, "xs_val *__box_%s = (xs_val*)malloc(sizeof(xs_val)); *__box_%s = %s;\n",
+                  names[k], names[k], names[k]);
+    }
+    if (cond) {
+        sb_indent(s, depth);
+        sb_add(s, "if (!xs_truthy(");
+        emit_expr(s, cond, depth);
+        sb_add(s, ")) continue;\n");
+    }
+}
+
+/* XS loops being emitted, innermost last. break / continue go to their
+   loop's labels with goto (a C break would stop at the do-while a match
+   arm is in), and a loop used as a value keeps it in bv. */
+typedef struct { int id; const char *label; const char *bv; } CLoop;
+static CLoop g_c_loops[128];
+static int g_c_nloops = 0, g_c_loop_seq = 0;
+static const char *g_c_pending_bv = NULL;
+static CLoop *c_loop_target(const char *label) {
+    int n = g_c_nloops < 128 ? g_c_nloops : 128;
+    for (int k = n - 1; k >= 0; k--)
+        if (!label || (g_c_loops[k].label && strcmp(g_c_loops[k].label, label) == 0))
+            return &g_c_loops[k];
+    return NULL;
+}
+static int c_loop_push(const char *label) {
+    int id = g_c_loop_seq++;
+    if (g_c_nloops < 128) {
+        g_c_loops[g_c_nloops].id = id;
+        g_c_loops[g_c_nloops].label = label;
+        g_c_loops[g_c_nloops].bv = g_c_pending_bv;
+    }
+    g_c_pending_bv = NULL;
+    g_c_nloops++;
+    return id;
+}
+static void c_loop_pop(void) { if (g_c_nloops > 0) g_c_nloops--; }
+
 static void emit_expr(SB *s, Node *n, int depth) {
     if (!n) { sb_add(s, "XS_NULL"); return; }
     switch (VAL_TAG(n)) {
@@ -1593,6 +1758,31 @@ static void emit_expr(SB *s, Node *n, int depth) {
             break;
         }
         const char *ctor = (VAL_TAG(n) == NODE_LIT_TUPLE) ? "xs_tuple" : "xs_array";
+        int has_spread = 0;
+        for (int i = 0; i < n->lit_array.elems.len; i++)
+            if (n->lit_array.elems.items[i] && VAL_TAG(n->lit_array.elems.items[i]) == NODE_SPREAD)
+                has_spread = 1;
+        if (has_spread) {
+            /* [a, ...xs, b]: one at a time, a spread giving what a for
+               loop over it would */
+            int aid = defer_label_counter++;
+            sb_printf(s, "({ xs_val __as%d = xs_array(0); ", aid);
+            for (int i = 0; i < n->lit_array.elems.len; i++) {
+                Node *el = n->lit_array.elems.items[i];
+                if (el && VAL_TAG(el) == NODE_SPREAD) {
+                    sb_printf(s, "{ xs_val __si = xs_iter(");
+                    emit_expr(s, el->spread.expr, depth);
+                    sb_printf(s, "); xs_val __sx; while (xs_iter_next(&__si, &__sx)) xs_arr_push(__as%d, __sx); } ", aid);
+                } else {
+                    sb_printf(s, "xs_arr_push(__as%d, ", aid);
+                    emit_expr(s, el, depth);
+                    sb_add(s, "); ");
+                }
+            }
+            if (VAL_TAG(n) == NODE_LIT_TUPLE) sb_printf(s, "((xs_arr*)__as%d.p)->is_tuple = 1; ", aid);
+            sb_printf(s, "__as%d; })", aid);
+            break;
+        }
         if (!c_leaves_only(&n->lit_array.elems)) {
             /* C leaves the order of call arguments open (gcc goes right
                to left), so elements with effects go through temps to run
@@ -1701,6 +1891,10 @@ static void emit_expr(SB *s, Node *n, int depth) {
         break;
     }
     case NODE_IDENT: {
+        if (n->ident.name && strcmp(n->ident.name, XS_MISSING_ARG) == 0) {
+            sb_add(s, "XS_UNSET");
+            break;
+        }
         /* a type name used as a value (`let P = Point`, `println(Point)`)
            becomes a small tagged map that prints as <struct Point> */
         const char *tkind = c_type_kind(n->ident.name);
@@ -1784,7 +1978,13 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, "; })");
             break;
         }
-        if (strcmp(op, "+") == 0) {
+        if (strcmp(op, "in") == 0 || strcmp(op, "not in") == 0) {
+            sb_add(s, op[0] == 'n' ? "XS_BOOL(!xs_in(" : "XS_BOOL(xs_in(");
+            emit_expr(s, n->binop.right, depth);
+            sb_add(s, ", ");
+            emit_expr(s, n->binop.left, depth);
+            sb_add(s, "))");
+        } else if (strcmp(op, "+") == 0) {
             sb_add(s, "xs_add(");
             emit_expr(s, n->binop.left, depth);
             sb_add(s, ", ");
@@ -1980,24 +2180,36 @@ static void emit_expr(SB *s, Node *n, int depth) {
         }
         break;
     }
-    case NODE_CALL: {
+    case NODE_CALL:
+        if (n->call.callee && VAL_TAG(n->call.callee) == NODE_IDENT &&
+            n->call.callee->ident.name &&
+            strcmp(n->call.callee->ident.name, XS_LEAVE_TRY) == 0) {
+            /* a jump out of a try's body: its handler goes */
+            sb_add(s, "(xs_pop_handler(), XS_NULL)");
+            break;
+        }
+        /* fall through */
+    {
         if (is_callee_name(n->call.callee, "println")) {
             int an = n->call.args.len;
             if (an <= 1) {
                 sb_add(s, "xs_println(");
                 if (an == 1) emit_expr(s, n->call.args.items[0], depth);
-                else sb_add(s, "XS_NULL");
+                else sb_add(s, "XS_STR(\"\")");
                 sb_addc(s, ')');
             } else {
-                sb_addc(s, '(');
-                for (int i = 0; i < an - 1; i++) {
-                    sb_add(s, "xs_print(");
+                /* every argument first, then the printing: an argument
+                   that throws leaves nothing half-printed */
+                int pid = defer_label_counter++;
+                sb_add(s, "({ ");
+                for (int i = 0; i < an; i++) {
+                    sb_printf(s, "xs_val __pa%d_%d = ", pid, i);
                     emit_expr(s, n->call.args.items[i], depth);
-                    sb_add(s, "), xs_print(XS_STR(\" \")), ");
+                    sb_add(s, "; ");
                 }
-                sb_add(s, "xs_println(");
-                emit_expr(s, n->call.args.items[an - 1], depth);
-                sb_add(s, "))");
+                for (int i = 0; i < an - 1; i++)
+                    sb_printf(s, "xs_print(__pa%d_%d); xs_print(XS_STR(\" \")); ", pid, i);
+                sb_printf(s, "xs_println(__pa%d_%d); })", pid, an - 1);
             }
         } else if (is_callee_name(n->call.callee, "input")) {
             sb_add(s, "xs_input(");
@@ -2009,18 +2221,40 @@ static void emit_expr(SB *s, Node *n, int depth) {
             if (an <= 1) {
                 sb_add(s, "xs_print(");
                 if (an == 1) emit_expr(s, n->call.args.items[0], depth);
-                else sb_add(s, "XS_NULL");
+                else sb_add(s, "XS_STR(\"\")");
                 sb_addc(s, ')');
             } else {
-                sb_addc(s, '(');
+                int pid = defer_label_counter++;
+                sb_add(s, "({ ");
                 for (int i = 0; i < an; i++) {
-                    if (i) sb_add(s, ", xs_print(XS_STR(\" \")), ");
-                    sb_add(s, "xs_print(");
+                    sb_printf(s, "xs_val __pa%d_%d = ", pid, i);
                     emit_expr(s, n->call.args.items[i], depth);
-                    sb_addc(s, ')');
+                    sb_add(s, "; ");
                 }
-                sb_addc(s, ')');
+                for (int i = 0; i < an; i++) {
+                    if (i) sb_add(s, "xs_print(XS_STR(\" \")); ");
+                    sb_printf(s, "xs_print(__pa%d_%d); ", pid, i);
+                }
+                sb_add(s, "XS_NULL; })");
             }
+        } else if (n->call.callee && VAL_TAG(n->call.callee) == NODE_SCOPE &&
+                   n->call.callee->scope.nparts == 2 &&
+                   c_type_kind(n->call.callee->scope.parts[0]) &&
+                   strcmp(c_type_kind(n->call.callee->scope.parts[0]), "enum") != 0) {
+            /* P::f(args) on a struct or class: the same as P.f(args) */
+            Node tmp_obj, tmp_mc;
+            memset(&tmp_obj, 0, sizeof tmp_obj);
+            memset(&tmp_mc, 0, sizeof tmp_mc);
+            tmp_obj.tag = NODE_IDENT;
+            tmp_obj.span = n->span;
+            tmp_obj.ident.name = n->call.callee->scope.parts[0];
+            tmp_mc.tag = NODE_METHOD_CALL;
+            tmp_mc.span = n->span;
+            tmp_mc.method_call.obj = &tmp_obj;
+            tmp_mc.method_call.method = n->call.callee->scope.parts[1];
+            tmp_mc.method_call.args = n->call.args;
+            tmp_mc.method_call.kwargs = n->call.kwargs;
+            emit_expr(s, &tmp_mc, depth);
         } else if (n->call.callee && VAL_TAG(n->call.callee) == NODE_SCOPE &&
                    n->call.callee->scope.nparts == 2) {
             /* enum constructor call: Shape::Circle(5) -> map */
@@ -2077,6 +2311,33 @@ static void emit_expr(SB *s, Node *n, int depth) {
             if (n->call.args.len > 0) emit_expr(s, n->call.args.items[0], depth);
             else sb_add(s, "XS_INT(0)");
             sb_add(s, "))");
+        } else if (is_callee_name(n->call.callee, "__xs_fmt") && n->call.args.len == 2) {
+            sb_add(s, "xs_fmt(");
+            emit_expr(s, n->call.args.items[0], depth);
+            sb_add(s, ", ");
+            emit_expr(s, n->call.args.items[1], depth);
+            sb_addc(s, ')');
+        } else if ((is_callee_name(n->call.callee, "__xs_f2bits") ||
+                    is_callee_name(n->call.callee, "__xs_bits2f")) && n->call.args.len == 1) {
+            sb_add(s, is_callee_name(n->call.callee, "__xs_f2bits") ? "xs_f2bits(" : "xs_bits2f(");
+            emit_expr(s, n->call.args.items[0], depth);
+            sb_addc(s, ')');
+        } else if (is_callee_name(n->call.callee, "__xs_libm") && n->call.args.len >= 2 &&
+                   VAL_TAG(n->call.args.items[0]) == NODE_LIT_STRING) {
+            /* the C library's floating point (methods.c) */
+            sb_printf(s, "XS_FLOAT(%s(", n->call.args.items[0]->lit_string.sval);
+            for (int i = 1; i < n->call.args.len; i++) {
+                if (i > 1) sb_add(s, ", ");
+                sb_add(s, "xs_to_f64(");
+                emit_expr(s, n->call.args.items[i], depth);
+                sb_addc(s, ')');
+            }
+            sb_add(s, "))");
+        } else if (is_callee_name(n->call.callee, "__xs_b2s")) {
+            sb_add(s, "xs_b2s(");
+            if (n->call.args.len > 0) emit_expr(s, n->call.args.items[0], depth);
+            else sb_add(s, "XS_NULL");
+            sb_addc(s, ')');
         } else if (is_callee_name(n->call.callee, "ord")) {
             sb_add(s, "({ xs_val __o = ");
             if (n->call.args.len > 0) emit_expr(s, n->call.args.items[0], depth);
@@ -2304,11 +2565,11 @@ static void emit_expr(SB *s, Node *n, int depth) {
                     if (i) sb_add(s, ", ");
                     emit_expr(s, n->call.args.items[i], depth);
                 }
-                /* pad missing args with XS_NULL for default params */
+                /* the ones not passed: the callee fills in its defaults */
                 if (expected > n->call.args.len) {
                     for (int i = n->call.args.len; i < expected; i++) {
                         if (i) sb_add(s, ", ");
-                        sb_add(s, "(xs_val){.tag=4}");
+                        sb_add(s, "XS_UNSET");
                     }
                 }
                 sb_addc(s, ')');
@@ -2318,6 +2579,31 @@ static void emit_expr(SB *s, Node *n, int depth) {
     }
     case NODE_METHOD_CALL: {
         const char *meth = n->method_call.method;
+        /* Type.method(...): through its type, a method taking self gets
+           the first argument as self; a static one gets null there */
+        if (meth && n->method_call.obj && VAL_TAG(n->method_call.obj) == NODE_IDENT &&
+            n->method_call.obj->ident.name && c_type_kind(n->method_call.obj->ident.name)) {
+            const char *tn = n->method_call.obj->ident.name;
+            Node *md = impl_method_decl(tn, meth);
+            if (md) {
+                int takes_self = md->fn_decl.params.len > 0 && md->fn_decl.params.items[0].name &&
+                                 strcmp(md->fn_decl.params.items[0].name, "self") == 0;
+                int want = impl_method_params(tn, meth);
+                sb_printf(s, "%s_%s(", tn, meth);
+                int ai = 0;
+                if (takes_self && n->method_call.args.len > 0)
+                    emit_expr(s, n->method_call.args.items[ai++], depth);
+                else
+                    sb_add(s, "XS_NULL");
+                for (int k = 0; k < want; k++, ai++) {
+                    sb_add(s, ", ");
+                    if (ai < n->method_call.args.len) emit_expr(s, n->method_call.args.items[ai], depth);
+                    else sb_add(s, "XS_UNSET");
+                }
+                sb_addc(s, ')');
+                break;
+            }
+        }
         if (meth && c_is_result_method(meth) &&
             !(n->method_call.obj && VAL_TAG(n->method_call.obj) == NODE_IDENT &&
               n->method_call.obj->ident.name &&
@@ -2415,10 +2701,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             if (has_method) {
                 sb_printf(s, "%s_%s(", known_struct, meth);
                 emit_expr(s, n->method_call.obj, depth);
-                for (int i = 0; i < n->method_call.args.len; i++) {
-                    sb_add(s, ", ");
-                    emit_expr(s, n->method_call.args.items[i], depth);
-                }
+                emit_method_args(s, known_struct, meth, &n->method_call.args, depth);
                 sb_addc(s, ')');
                 break;
             }
@@ -2454,7 +2737,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 if (want < 0) want = n->method_call.args.len;
                 for (int i = 0; i < want; i++) {
                     if (i < n->method_call.args.len) sb_printf(s, ", __md_a%d_%d", mid, i);
-                    else sb_add(s, ", XS_NULL");
+                    else sb_add(s, ", XS_UNSET");
                 }
                 sb_add(s, ");\n");
                 sb_indent(s, depth + 1);
@@ -2668,12 +2951,17 @@ static void emit_expr(SB *s, Node *n, int depth) {
             if (n->method_call.args.len > 0) emit_expr(s, n->method_call.args.items[0], depth);
             else sb_add(s, "XS_NULL");
             sb_addc(s, ')');
-        } else if (strcmp(meth, "recv") == 0) {
+        } else if (strcmp(meth, "recv") == 0 || strcmp(meth, "try_recv") == 0) {
             sb_add(s, "xs_channel_recv(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
+        } else if ((strcmp(meth, "close") == 0 || strcmp(meth, "is_closed") == 0 ||
+                    strcmp(meth, "recv_pair") == 0) && n->method_call.args.len == 0) {
+            sb_printf(s, "xs_channel_%s(", meth);
+            emit_expr(s, n->method_call.obj, depth);
+            sb_addc(s, ')');
         } else if (strcmp(meth, "len") == 0) {
-            sb_add(s, "xs_len(");
+            sb_add(s, "xs_len_m(");
             emit_expr(s, n->method_call.obj, depth);
             sb_addc(s, ')');
         } else if (strcmp(meth, "front") == 0 || strcmp(meth, "back") == 0 ||
@@ -3272,6 +3560,20 @@ static void emit_expr(SB *s, Node *n, int depth) {
             sb_add(s, "({ xs_val __it_n = ");
             emit_expr(s, n->method_call.obj, depth);
             sb_add(s, "; xs_iter_next_val(&__it_n); })");
+        } else if (strcmp(meth, "partition") == 0 && n->method_call.args.len == 1) {
+            /* (matching, the rest) */
+            int mid = defer_label_counter++;
+            sb_printf(s, "({ xs_val __py_%d = xs_array(0), __pn_%d = xs_array(0);\n", mid, mid);
+            sb_indent(s, depth+1); sb_printf(s, "xs_arr *__src_%d = (xs_arr*)(", mid);
+            emit_expr(s, n->method_call.obj, depth); sb_add(s, ").p;\n");
+            sb_indent(s, depth+1); sb_printf(s, "xs_val __fn_%d = ", mid);
+            emit_expr(s, n->method_call.args.items[0], depth);
+            sb_add(s, ";\n");
+            sb_indent(s, depth+1); sb_printf(s, "for (int __i=0; __src_%d && __i < __src_%d->len; __i++) {\n", mid, mid);
+            sb_indent(s, depth+2); sb_printf(s, "xs_val __a = __src_%d->items[__i];\n", mid);
+            sb_indent(s, depth+2); sb_printf(s, "xs_arr_push(xs_truthy(xs_call(__fn_%d, &__a, 1)) ? __py_%d : __pn_%d, __a);\n", mid, mid, mid);
+            sb_indent(s, depth+1); sb_add(s, "}\n");
+            sb_indent(s, depth); sb_printf(s, "xs_tuple(2, __py_%d, __pn_%d); })", mid, mid);
         } else if (strcmp(meth, "map") == 0 || strcmp(meth, "filter") == 0 ||
                    strcmp(meth, "reduce") == 0 || strcmp(meth, "fold") == 0 ||
                    strcmp(meth, "any") == 0 || strcmp(meth, "each") == 0 ||
@@ -3377,10 +3679,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
             if (stype) {
                 sb_printf(s, "%s_%s(", stype, meth);
                 emit_expr(s, n->method_call.obj, depth);
-                for (int i = 0; i < n->method_call.args.len; i++) {
-                    sb_add(s, ", ");
-                    emit_expr(s, n->method_call.args.items[i], depth);
-                }
+                emit_method_args(s, stype, meth, &n->method_call.args, depth);
                 sb_addc(s, ')');
             } else if (n_impl_types == 1 && !g_c_dispatch_fallback &&
                        impl_type_has_method(impl_types[0].type_name, meth)) {
@@ -3388,10 +3687,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
                    the receiver's (anything else is a builtin method) */
                 sb_printf(s, "%s_%s(", impl_types[0].type_name, meth);
                 emit_expr(s, n->method_call.obj, depth);
-                for (int i = 0; i < n->method_call.args.len; i++) {
-                    sb_add(s, ", ");
-                    emit_expr(s, n->method_call.args.items[i], depth);
-                }
+                emit_method_args(s, impl_types[0].type_name, meth, &n->method_call.args, depth);
                 sb_addc(s, ')');
             } else if (n_impl_types > 1 && impl_method_in_any_impl(meth) && !g_c_dispatch_fallback) {
                 /* heterogeneous receiver: route through runtime dispatch
@@ -3422,6 +3718,9 @@ static void emit_expr(SB *s, Node *n, int depth) {
                     sb_printf(s, "__mr_r_%d = %s_%s(__mr_obj_%d", mid, impl_types[t].type_name, meth, mid);
                     for (int i = 0; i < n->method_call.args.len; i++)
                         sb_printf(s, ", __mr_arg_%d[%d]", mid, i);
+                    for (int i = n->method_call.args.len;
+                         i < impl_method_params(impl_types[t].type_name, meth); i++)
+                        sb_add(s, ", XS_UNSET");
                     sb_add(s, ");\n");
                     sb_indent(s, depth+1);
                     sb_add(s, "}\n");
@@ -3430,28 +3729,14 @@ static void emit_expr(SB *s, Node *n, int depth) {
                 sb_indent(s, depth);
                 sb_printf(s, "__mr_r_%d; })", mid);
             } else {
-                /* Generic fallback. If the method name happens to match
-                 * a top-level fn declaration (e.g. UFCS-style), emit
-                 * a direct C call: name(obj, args). Otherwise treat it
-                 * as a dynamic dispatch through the receiver: look the
-                 * method up as a field of the value and invoke it via
-                 * xs_call, mirroring how the interpreter resolves
-                 * `obj.meth(...)` on a map / struct that carries an
-                 * unbound callable field (bug041: `{ handle: fn(req) }`
-                 * with `obj.handle(req)` was generating `handle(obj, req)`
-                 * which collides with the unrelated `handle` keyword
-                 * machinery in C and never resolves the closure).
-                 */
-                if (meth && lookup_fn_param_count(meth) >= 0) {
-                    sb_add(s, meth);
-                    sb_addc(s, '(');
-                    emit_expr(s, n->method_call.obj, depth);
-                    for (int i = 0; i < n->method_call.args.len; i++) {
-                        sb_add(s, ", ");
-                        emit_expr(s, n->method_call.args.items[i], depth);
-                    }
-                    sb_addc(s, ')');
-                } else {
+                /* Generic fallback: a dynamic dispatch through the
+                 * receiver. Look the method up as a field of the value
+                 * and invoke it via xs_call, mirroring how the
+                 * interpreter resolves `obj.meth(...)` on a map / struct
+                 * that carries an unbound callable field (bug041). A
+                 * top-level fn of the same name isn't a method of the
+                 * value: no backend calls it with the receiver first. */
+                {
                     int mc_id = defer_label_counter++;
                     sb_printf(s, "({ xs_val __mc_obj_%d = ", mc_id);
                     emit_expr(s, n->method_call.obj, depth);
@@ -3498,6 +3783,25 @@ static void emit_expr(SB *s, Node *n, int depth) {
         }
         break;
     case NODE_FIELD:
+        if (n->field.optional) {
+            /* a?.b: null when a is null, a.b otherwise */
+            int oid = defer_label_counter++;
+            char tname[32];
+            snprintf(tname, sizeof tname, "__of%d", oid);
+            sb_printf(s, "({ xs_val %s = ", tname);
+            emit_expr(s, n->field.obj, depth);
+            sb_printf(s, "; %s.tag == 4 ? XS_NULL : ", tname);
+            Node *obj = n->field.obj;
+            Node *tmp = mkc_ident(tname);
+            n->field.obj = tmp;
+            n->field.optional = 0;
+            emit_expr(s, n, depth);
+            n->field.optional = 1;
+            n->field.obj = obj;
+            node_free(tmp);
+            sb_add(s, "; })");
+            break;
+        }
         if (c_enum_variant(n->field.obj, n->field.name)) {
             emit_expr(s, c_enum_scope(n->field.obj->ident.name, n->field.name), depth);
             break;
@@ -3696,7 +4000,11 @@ static void emit_expr(SB *s, Node *n, int depth) {
                         }
                 }
                 char capbuf[300];
-                if (is_top_level_var(cap))
+                /* a variable of this function (or block) first, then one
+                   the enclosing lambda has, then the top-level one */
+                int here = c_declared_here(cap);
+                if (here) outer_cap_idx = -1;
+                if (!here && outer_cap_idx < 0 && is_top_level_var(cap))
                     /* the global is declared under its escaped name (a
                        top-level `log` is xs_user_log), so take that one's
                        address, not libm's */
@@ -3847,9 +4155,12 @@ static void emit_expr(SB *s, Node *n, int depth) {
         /* Emit nested for-loops for each clause */
         for (int ci = 0; ci < n->list_comp.clause_pats.len; ci++) {
             sb_indent(s, depth + 1 + ci);
-            sb_add(s, "{ xs_val __lc_iter = xs_iter(");
+            /* a tuple pattern over a map takes its (key, value) pairs */
+            int cpairs = n->list_comp.clause_pats.items[ci] &&
+                         VAL_TAG(n->list_comp.clause_pats.items[ci]) == NODE_PAT_TUPLE;
+            sb_add(s, cpairs ? "{ xs_val __lc_iter = xs_iter(xs_pairs_of(" : "{ xs_val __lc_iter = xs_iter(");
             emit_expr(s, n->list_comp.clause_iters.items[ci], depth);
-            sb_add(s, ");\n");
+            sb_add(s, cpairs ? "));\n" : ");\n");
             sb_indent(s, depth + 1 + ci);
             sb_add(s, "xs_val ");
             Node *cpat = n->list_comp.clause_pats.items[ci];
@@ -3865,18 +4176,15 @@ static void emit_expr(SB *s, Node *n, int depth) {
             else
                 sb_printf(s, "__lc_v_%d", ci);
             sb_add(s, ")) {\n");
+            char item[32];
+            if (cpat && VAL_TAG(cpat) == NODE_PAT_IDENT) snprintf(item, sizeof item, "%s", cpat->pat_ident.name);
+            else snprintf(item, sizeof item, "__lc_v_%d", ci);
+            emit_comp_clause_head(s, cpat, item,
+                ci < n->list_comp.clause_conds.len ? n->list_comp.clause_conds.items[ci] : NULL,
+                depth + 2 + ci);
         }
-        /* Emit condition guard if present */
-        int last_ci = n->list_comp.clause_pats.len - 1;
         int inner_depth = depth + 1 + n->list_comp.clause_pats.len;
-        if (last_ci >= 0 && n->list_comp.clause_conds.items[last_ci]) {
-            sb_indent(s, inner_depth);
-            sb_add(s, "if (xs_truthy(");
-            emit_expr(s, n->list_comp.clause_conds.items[last_ci], depth);
-            sb_add(s, ")) ");
-        } else {
-            sb_indent(s, inner_depth);
-        }
+        sb_indent(s, inner_depth);
         sb_printf(s, "xs_arr_push(__lc_%d, ", lc_id);
         emit_expr(s, n->list_comp.element, depth);
         sb_add(s, ");\n");
@@ -3895,9 +4203,12 @@ static void emit_expr(SB *s, Node *n, int depth) {
         sb_printf(s, "({ xs_val __mc_%d = xs_map(0);\n", mc_id);
         for (int ci = 0; ci < n->map_comp.clause_pats.len; ci++) {
             sb_indent(s, depth + 1 + ci);
-            sb_add(s, "{ xs_val __mc_iter = xs_iter(");
+            /* a tuple pattern over a map takes its (key, value) pairs */
+            int cpairs = n->map_comp.clause_pats.items[ci] &&
+                         VAL_TAG(n->map_comp.clause_pats.items[ci]) == NODE_PAT_TUPLE;
+            sb_add(s, cpairs ? "{ xs_val __mc_iter = xs_iter(xs_pairs_of(" : "{ xs_val __mc_iter = xs_iter(");
             emit_expr(s, n->map_comp.clause_iters.items[ci], depth);
-            sb_add(s, ");\n");
+            sb_add(s, cpairs ? "));\n" : ");\n");
             sb_indent(s, depth + 1 + ci);
             sb_add(s, "xs_val ");
             Node *cpat = n->map_comp.clause_pats.items[ci];
@@ -3913,17 +4224,15 @@ static void emit_expr(SB *s, Node *n, int depth) {
             else
                 sb_printf(s, "__mc_v_%d", ci);
             sb_add(s, ")) {\n");
+            char item[32];
+            if (cpat && VAL_TAG(cpat) == NODE_PAT_IDENT) snprintf(item, sizeof item, "%s", cpat->pat_ident.name);
+            else snprintf(item, sizeof item, "__mc_v_%d", ci);
+            emit_comp_clause_head(s, cpat, item,
+                ci < n->map_comp.clause_conds.len ? n->map_comp.clause_conds.items[ci] : NULL,
+                depth + 2 + ci);
         }
-        int mc_last = n->map_comp.clause_pats.len - 1;
         int mc_inner = depth + 1 + n->map_comp.clause_pats.len;
-        if (mc_last >= 0 && n->map_comp.clause_conds.items[mc_last]) {
-            sb_indent(s, mc_inner);
-            sb_add(s, "if (xs_truthy(");
-            emit_expr(s, n->map_comp.clause_conds.items[mc_last], depth);
-            sb_add(s, ")) ");
-        } else {
-            sb_indent(s, mc_inner);
-        }
+        sb_indent(s, mc_inner);
         sb_printf(s, "xs_map_put(&__mc_%d, ", mc_id);
         emit_expr(s, n->map_comp.key, depth);
         sb_add(s, ", ");
@@ -3944,7 +4253,11 @@ static void emit_expr(SB *s, Node *n, int depth) {
         sb_add(s, "({ xs_val __aw = ");
         if (n->await_.expr) emit_expr(s, n->await_.expr, depth);
         else sb_add(s, "XS_NULL");
-        sb_add(s, "; (__aw.tag == 6 && __aw.p && xs_truthy(xs_map_has(__aw, XS_STR(\"_result\")))) "
+        /* a task that failed raises its error here */
+        sb_add(s, "; if (__aw.tag == 6 && __aw.p && xs_truthy(xs_map_has(__aw, XS_STR(\"_error\"))) &&\n"
+                  "        xs_eq(xs_index(__aw, XS_STR(\"_status\")), XS_STR(\"error\")))\n"
+                  "        xs_throw(xs_index(__aw, XS_STR(\"_error\")));\n"
+                  "    (__aw.tag == 6 && __aw.p && xs_truthy(xs_map_has(__aw, XS_STR(\"_result\")))) "
                   "? xs_index(__aw, XS_STR(\"_result\")) : __aw; })");
         break;
     case NODE_YIELD:
@@ -4125,11 +4438,30 @@ static void emit_expr(SB *s, Node *n, int depth) {
         break;
     }
     case NODE_BLOCK:
-        if (n->block.expr) {
-            emit_expr(s, n->block.expr, depth);
-        } else {
-            sb_add(s, "XS_NULL");
+        if (n->block.stmts.len == 0) {
+            if (n->block.expr) emit_expr(s, n->block.expr, depth);
+            else sb_add(s, "XS_NULL");
+            break;
         }
+        /* a block used as a value: its statements, then its value; its
+           names end with the braces */
+        {
+            int saved_decls = g_c_n_decls, saved_boxed = n_boxed;
+            sb_add(s, "({\n");
+            for (int i = 0; i < n->block.stmts.len; i++)
+                emit_stmt(s, n->block.stmts.items[i], depth + 1);
+            sb_indent(s, depth + 1);
+            if (n->block.expr) emit_expr(s, n->block.expr, depth + 1);
+            else sb_add(s, "XS_NULL");
+            sb_add(s, ";\n");
+            sb_indent(s, depth);
+            sb_add(s, "})");
+            if (g_c_n_decls > saved_decls) g_c_n_decls = saved_decls;
+            if (n_boxed > saved_boxed) n_boxed = saved_boxed;
+        }
+        break;
+    case NODE_DO_EXPR:
+        emit_expr(s, n->do_expr.body, depth);
         break;
     case NODE_PAT_IDENT:
         sb_add(s, n->pat_ident.name);
@@ -4231,15 +4563,21 @@ static void emit_expr(SB *s, Node *n, int depth) {
         sb_printf(s, "__h%d.eff_name = \"%s\";\n", hid, eff_name ? eff_name : "?");
         sb_indent(s, depth + 1);
         sb_printf(s, "__h%d.n_arms = %d;\n", hid, n->handle.arms.len);
-        for (int i = 0; i < n->handle.arms.len; i++) {
-            EffectArm *a = &n->handle.arms.items[i];
+        for (int pass = 0; pass < 2; pass++) {
             sb_indent(s, depth + 1);
-            sb_printf(s, "__h%d.arm_eff_names[%d] = \"%s\";\n",
-                      hid, i, a->effect_name ? a->effect_name : (eff_name ? eff_name : "?"));
-            sb_indent(s, depth + 1);
-            sb_printf(s, "__h%d.arm_op_names[%d] = \"%s\";\n",
-                      hid, i, a->op_name ? a->op_name : "?");
+            sb_printf(s, "static const char *const __h%d_%s[] = {", hid, pass ? "ops" : "effs");
+            for (int i = 0; i < n->handle.arms.len; i++) {
+                EffectArm *a = &n->handle.arms.items[i];
+                const char *nm = pass ? (a->op_name ? a->op_name : "?")
+                                      : (a->effect_name ? a->effect_name : (eff_name ? eff_name : "?"));
+                sb_printf(s, "%s\"%s\"", i ? ", " : "", nm);
+            }
+            sb_add(s, n->handle.arms.len ? "};\n" : "NULL};\n");
         }
+        sb_indent(s, depth + 1);
+        sb_printf(s, "__h%d.arm_eff_names = __h%d_effs;\n", hid, hid);
+        sb_indent(s, depth + 1);
+        sb_printf(s, "__h%d.arm_op_names = __h%d_ops;\n", hid, hid);
         sb_indent(s, depth + 1);
         sb_printf(s, "__h%d.handler = ", hid);
         emit_expr(s, handle_lambda(n), depth + 1);
@@ -4358,11 +4696,28 @@ static void emit_expr(SB *s, Node *n, int depth) {
     }
     case NODE_WHILE:
     case NODE_FOR:
-    case NODE_LOOP:
-    case NODE_NURSERY:
-    case NODE_DEFER:
+    case NODE_LOOP: {
+        /* a loop used as a value: what `break v` gives, else null */
+        int bid = defer_label_counter++;
+        char bv[32];
+        snprintf(bv, sizeof bv, "__lv%d", bid);
+        sb_printf(s, "({ xs_val %s = XS_NULL;\n", bv);
+        g_c_pending_bv = xs_strdup(bv);
+        emit_stmt(s, n, depth + 1);
+        sb_indent(s, depth + 1);
+        sb_printf(s, "%s; })", bv);
+        break;
+    }
     case NODE_BREAK:
     case NODE_CONTINUE:
+        /* a jump in a value's place */
+        sb_add(s, "({\n");
+        emit_stmt(s, n, depth + 1);
+        sb_indent(s, depth + 1);
+        sb_add(s, "XS_NULL; })");
+        break;
+    case NODE_NURSERY:
+    case NODE_DEFER:
     case NODE_LOAD:
     case NODE_PLUGIN_DECL:
     case NODE_PROGRAM:
@@ -4381,11 +4736,23 @@ static void emit_pattern_cond(SB *s, Node *pat, const char *subject, int depth) 
         break;
     case NODE_PAT_LIT:
         switch (pat->pat_lit.tag) {
-        case 0: sb_printf(s, "(%s.i == %" PRId64 ")", subject, pat->pat_lit.ival); break;
-        case 1: sb_printf(s, "(%s.f == %g)", subject, pat->pat_lit.fval); break;
-        case 2: sb_printf(s, "(%s.s && strcmp(%s.s, \"%s\") == 0)", subject, subject,
-                          pat->pat_lit.sval ? pat->pat_lit.sval : ""); break;
-        case 3: sb_printf(s, "(xs_truthy(%s) == %d)", subject, pat->pat_lit.bval ? 1 : 0); break;
+        /* a literal takes only its own kind of value: 1 isn't 1.0, and
+           0 isn't null or false */
+        case 0: sb_printf(s, "(%s.tag == 0 && %s.i == %" PRId64 "LL)",
+                          subject, subject, pat->pat_lit.ival); break;
+        case 1: sb_printf(s, "(%s.tag == 1 && %s.f == %.17g)",
+                          subject, subject, pat->pat_lit.fval); break;
+        case 2: {
+            Node lit;
+            memset(&lit, 0, sizeof lit);
+            lit.tag = NODE_LIT_STRING;
+            lit.lit_string.sval = pat->pat_lit.sval ? pat->pat_lit.sval : "";
+            sb_printf(s, "(%s.tag == 2 && xs_eq(%s, ", subject, subject);
+            emit_expr(s, &lit, depth);
+            sb_add(s, "))");
+            break;
+        }
+        case 3: sb_printf(s, "(%s.tag == 3 && xs_truthy(%s) == %d)", subject, subject, pat->pat_lit.bval ? 1 : 0); break;
         case 4: sb_printf(s, "(%s.tag == 4)", subject); break;
         default: sb_add(s, "1"); break;
         }
@@ -4398,14 +4765,13 @@ static void emit_pattern_cond(SB *s, Node *pat, const char *subject, int depth) 
         sb_addc(s, ')');
         break;
     case NODE_PAT_RANGE:
-        sb_printf(s, "(xs_cmp(%s, ", subject);
-        emit_expr(s, pat->pat_range.start, depth);
-        sb_add(s, ") >= 0 && xs_cmp(");
-        sb_add(s, subject);
+        sb_printf(s, "xs_in_range(%s, ", subject);
+        if (pat->pat_range.start) emit_expr(s, pat->pat_range.start, depth);
+        else sb_add(s, "XS_UNSET");
         sb_add(s, ", ");
-        emit_expr(s, pat->pat_range.end, depth);
-        if (pat->pat_range.inclusive) sb_add(s, ") <= 0)");
-        else sb_add(s, ") < 0)");
+        if (pat->pat_range.end) emit_expr(s, pat->pat_range.end, depth);
+        else sb_add(s, "XS_UNSET");
+        sb_printf(s, ", %d)", pat->pat_range.inclusive ? 1 : 0);
         break;
     case NODE_PAT_EXPR:
         sb_printf(s, "xs_eq(%s, ", subject);
@@ -4499,8 +4865,9 @@ static void emit_pattern_cond(SB *s, Node *pat, const char *subject, int depth) 
         /* Plain array pattern - reject tuples (is_tuple set). bug011 had a
          * tuple slipping through `[a, b]` because the tag-5 check matched
          * both shapes. */
-        sb_printf(s, "(%s.tag == 5 && %s.p && !((xs_arr*)%s.p)->is_tuple",
-                  subject, subject, subject);
+        sb_printf(s, "(%s.tag == 5 && %s.p && !((xs_arr*)%s.p)->is_tuple && ((xs_arr*)%s.p)->len %s %d",
+                  subject, subject, subject, subject, pat->pat_slice.rest ? ">=" : "==",
+                  pat->pat_slice.elems.len);
         for (int i = 0; i < pat->pat_slice.elems.len; i++) {
             char sub[256];
             snprintf(sub, sizeof sub, "xs_index(%s, XS_INT(%d))", subject, i);
@@ -4632,7 +4999,7 @@ static void emit_block_or_expr_value(SB *s, Node *n, int depth) {
     sb_add(s, "({ ");
     /* names declared in here go out of scope with the braces, so a
        sibling block can declare them again */
-    int saved_decls = g_c_n_decls;
+    int saved_decls = g_c_n_decls, saved_boxed = n_boxed;
     for (int i = 0; i < n->block.stmts.len; i++)
         emit_stmt(s, n->block.stmts.items[i], depth + 1);
     if (n->block.expr) {
@@ -4642,6 +5009,7 @@ static void emit_block_or_expr_value(SB *s, Node *n, int depth) {
         sb_add(s, "XS_NULL; })");
     }
     if (g_c_n_decls > saved_decls) g_c_n_decls = saved_decls;
+    if (n_boxed > saved_boxed) n_boxed = saved_boxed;
 }
 
 static void emit_block_body(SB *s, Node *block, int depth) {
@@ -4650,7 +5018,7 @@ static void emit_block_body(SB *s, Node *block, int depth) {
         emit_stmt(s, block, depth);
         return;
     }
-    int saved_decls = g_c_n_decls;   /* see emit_block_or_expr_value */
+    int saved_decls = g_c_n_decls, saved_boxed = n_boxed;   /* see emit_block_or_expr_value */
     for (int i = 0; i < block->block.stmts.len; i++) {
         emit_stmt(s, block->block.stmts.items[i], depth);
     }
@@ -4673,6 +5041,7 @@ static void emit_block_body(SB *s, Node *block, int depth) {
         }
     }
     if (g_c_n_decls > saved_decls) g_c_n_decls = saved_decls;
+    if (n_boxed > saved_boxed) n_boxed = saved_boxed;
 }
 
 /* statement emitter */
@@ -4683,7 +5052,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         /* top-level binding: storage is the file-scope `static xs_val NAME`
          * declared earlier; here we just initialise it. lambdas that
          * capture it grab `&NAME` directly (handled in lambda emission). */
-        if (n->let.name && is_top_level_var(n->let.name)) {
+        if (n->let.name && is_top_level_decl(n)) {
             sb_indent(s, depth);
             char nbuf[256];
             sb_printf(s, "%s = ", safe_name(n->let.name, nbuf, sizeof nbuf));
@@ -4765,7 +5134,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
     }
     case NODE_VAR: {
         /* top-level: storage is the file-scope `static xs_val NAME`. */
-        if (n->let.name && is_top_level_var(n->let.name)) {
+        if (n->let.name && is_top_level_decl(n)) {
             sb_indent(s, depth);
             char nbuf[256];
             sb_printf(s, "%s = ", safe_name(n->let.name, nbuf, sizeof nbuf));
@@ -4829,7 +5198,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         /* same story as NODE_LET above: const protects rebinding only,
          * which sema already enforces, and emitting a C const breaks
          * mutation through index/field assigns that xs allows. */
-        if (n->const_.name && is_top_level_var(n->const_.name)) {
+        if (n->const_.name && is_top_level_decl(n)) {
             sb_indent(s, depth);
             char nbuf[256];
             sb_printf(s, "%s = ", safe_name(n->const_.name, nbuf, sizeof nbuf));
@@ -4920,15 +5289,19 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             }
             emit_params_c(s, &n->fn_decl.params);
             sb_add(s, " {\n");
-            /* default param handling */
+            /* a parameter the caller didn't pass takes its default, or
+               null; an explicit null stays null */
             for (int p = 0; p < n->fn_decl.params.len; p++) {
                 Param *pm = &n->fn_decl.params.items[p];
-                if (pm->default_val && pm->name) {
-                    sb_indent(s, depth + 1);
-                    sb_printf(s, "if (%s.tag == 4) %s = ", pm->name, pm->name);
-                    emit_expr(s, pm->default_val, depth + 1);
-                    sb_add(s, ";\n");
-                }
+                if (!pm->name) continue;
+                char pbuf[160];
+                const char *pn = safe_name(pm->name, pbuf, sizeof pbuf);
+                sb_indent(s, depth + 1);
+                sb_printf(s, "if (%s.tag == XS_UNSET_TAG) %s = ", pn, pn);
+                if (pm->default_val) emit_expr(s, pm->default_val, depth + 1);
+                else if (pm->variadic) sb_add(s, "xs_array(0)");
+                else sb_add(s, "XS_NULL");
+                sb_add(s, ";\n");
             }
             g_cur_params = &n->fn_decl.params;
             /* params share the body's C scope */
@@ -5006,26 +5379,31 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                             for (int bi = 0; bi < be->block.stmts.len; bi++)
                                 emit_stmt(s, be->block.stmts.items[bi], depth + 1);
                             if (be->block.expr) {
+                                /* the value first: a defer runs after it */
+                                sb_indent(s, depth + 1);
+                                sb_add(s, "{ xs_val __retval = ");
+                                emit_expr(s, be->block.expr, depth + 1);
+                                sb_add(s, ";\n");
                                 sb_indent(s, depth + 1);
                                 sb_add(s, "xs_run_defers(__saved_defer_top);\n");
                                 sb_indent(s, depth + 1);
                                 sb_add(s, "xs_pop_frame();\n");
                                 sb_indent(s, depth + 1);
-                                sb_add(s, "return ");
-                                emit_expr(s, be->block.expr, depth + 1);
-                                sb_add(s, ";\n");
+                                sb_add(s, "return __retval; }\n");
                             }
                         } else if (VAL_TAG(be) == NODE_RETURN) {
                             emit_stmt(s, be, depth + 1);
                         } else {
                             sb_indent(s, depth + 1);
+                            sb_add(s, "{ xs_val __retval = ");
+                            emit_expr(s, be, depth + 1);
+                            sb_add(s, ";\n");
+                            sb_indent(s, depth + 1);
                             sb_add(s, "xs_run_defers(__saved_defer_top);\n");
                             sb_indent(s, depth + 1);
                             sb_add(s, "xs_pop_frame();\n");
                             sb_indent(s, depth + 1);
-                            sb_add(s, "return ");
-                            emit_expr(s, be, depth + 1);
-                            sb_add(s, ";\n");
+                            sb_add(s, "return __retval; }\n");
                         }
                     }
                     sb_indent(s, depth + 1);
@@ -5041,13 +5419,15 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 }
             } else if (n->fn_decl.body) {
                 sb_indent(s, depth + 1);
+                sb_add(s, "{ xs_val __retval = ");
+                emit_expr(s, n->fn_decl.body, depth + 1);
+                sb_add(s, ";\n");
+                sb_indent(s, depth + 1);
                 sb_add(s, "xs_run_defers(__saved_defer_top);\n");
                 sb_indent(s, depth + 1);
                 sb_add(s, "xs_pop_frame();\n");
                 sb_indent(s, depth + 1);
-                sb_add(s, "return ");
-                emit_expr(s, n->fn_decl.body, depth + 1);
-                sb_add(s, ";\n");
+                sb_add(s, "return __retval; }\n");
             } else {
                 sb_indent(s, depth + 1);
                 sb_add(s, "xs_run_defers(__saved_defer_top);\n");
@@ -5082,7 +5462,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_addc(s, '(');
                 for (int p = 0; p < np; p++) {
                     if (p) sb_add(s, ", ");
-                    sb_printf(s, "(__nargs > %d ? __args[%d] : XS_NULL)", p, p);
+                    sb_printf(s, "(__nargs > %d ? __args[%d] : XS_UNSET)", p, p);
                 }
                 sb_add(s, ");\n");
                 sb_indent(s, depth);
@@ -5111,14 +5491,27 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_add(s, "}\n");
         break;
     }
-    case NODE_BREAK:
+    case NODE_BREAK: {
+        CLoop *lp = c_loop_target(n->brk.label);
+        if (n->brk.value) {
+            sb_indent(s, depth);
+            if (lp && lp->bv) sb_printf(s, "%s = ", lp->bv);
+            else sb_add(s, "(void)");
+            emit_expr(s, n->brk.value, depth);
+            sb_add(s, ";\n");
+        }
         sb_indent(s, depth);
-        sb_add(s, "break;\n");
+        if (lp) sb_printf(s, "goto __lb_%d;\n", lp->id);
+        else sb_add(s, "break;\n");
         break;
-    case NODE_CONTINUE:
+    }
+    case NODE_CONTINUE: {
+        CLoop *lp = c_loop_target(n->cont.label);
         sb_indent(s, depth);
-        sb_add(s, "continue;\n");
+        if (lp) sb_printf(s, "goto __lc_%d;\n", lp->id);
+        else sb_add(s, "continue;\n");
         break;
+    }
     case NODE_IF: {
         sb_indent(s, depth);
         sb_add(s, "if (xs_truthy(");
@@ -5145,18 +5538,26 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         sb_addc(s, '\n');
         break;
     }
-    case NODE_WHILE:
+    case NODE_WHILE: {
+        int lid = c_loop_push(n->while_loop.label);
         sb_indent(s, depth);
         sb_add(s, "while (xs_truthy(");
         emit_expr(s, n->while_loop.cond, depth);
         sb_add(s, ")) {\n");
         if (n->while_loop.body)
             emit_block_body(s, n->while_loop.body, depth + 1);
+        sb_indent(s, depth + 1);
+        sb_printf(s, "__lc_%d: __attribute__((unused));\n", lid);
         sb_indent(s, depth);
         sb_add(s, "}\n");
+        sb_indent(s, depth);
+        sb_printf(s, "__lb_%d: __attribute__((unused));\n", lid);
+        c_loop_pop();
         break;
+    }
     case NODE_FOR: {
         /* for pattern in iter -> iteration via xs_iter / xs_next */
+        int lid = c_loop_push(n->for_loop.label);
         const char *loopvar = NULL;
         if (n->for_loop.pattern && VAL_TAG(n->for_loop.pattern) == NODE_PAT_IDENT)
             loopvar = n->for_loop.pattern->pat_ident.name;
@@ -5169,17 +5570,22 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                     if (strcmp(lambdas[li].captures[ci], loopvar) == 0)
                         { loopvar_captured = 1; break; }
         }
+        /* `for k, v in m` over a map takes its (key, value) pairs */
+        int pairs = n->for_loop.pattern && VAL_TAG(n->for_loop.pattern) == NODE_PAT_TUPLE &&
+                    n->for_loop.pattern->pat_tuple.elems.len == 2;
         sb_indent(s, depth);
         sb_add(s, "{\n");
         sb_indent(s, depth + 1);
-        sb_add(s, "xs_val __iter = xs_iter(");
+        sb_add(s, pairs ? "xs_val __iter = xs_iter(xs_pairs_of(" : "xs_val __iter = xs_iter(");
         emit_expr(s, n->for_loop.iter, depth + 1);
-        sb_add(s, ");\n");
+        sb_add(s, pairs ? "));\n" : ");\n");
         sb_indent(s, depth + 1);
         sb_printf(s, "xs_val %s;\n", loopvar ? loopvar : "__item");
         sb_indent(s, depth + 1);
         sb_printf(s, "while (xs_iter_next(&__iter, &%s)) {\n",
                   loopvar ? loopvar : "__item");
+        if (!loopvar && n->for_loop.pattern)
+            emit_pattern_bindings(s, n->for_loop.pattern, "__item", depth + 2);
         if (loopvar_captured) {
             sb_indent(s, depth + 2);
             sb_printf(s, "xs_val *__box_%s = (xs_val*)malloc(sizeof(xs_val));\n", loopvar);
@@ -5188,20 +5594,32 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         }
         if (n->for_loop.body)
             emit_block_body(s, n->for_loop.body, depth + 2);
+        sb_indent(s, depth + 2);
+        sb_printf(s, "__lc_%d: __attribute__((unused));\n", lid);
         sb_indent(s, depth + 1);
         sb_add(s, "}\n");
         sb_indent(s, depth);
         sb_add(s, "}\n");
+        sb_indent(s, depth);
+        sb_printf(s, "__lb_%d: __attribute__((unused));\n", lid);
+        c_loop_pop();
         break;
     }
-    case NODE_LOOP:
+    case NODE_LOOP: {
+        int lid = c_loop_push(n->loop.label);
         sb_indent(s, depth);
         sb_add(s, "while (1) {\n");
         if (n->loop.body)
             emit_block_body(s, n->loop.body, depth + 1);
+        sb_indent(s, depth + 1);
+        sb_printf(s, "__lc_%d: __attribute__((unused));\n", lid);
         sb_indent(s, depth);
         sb_add(s, "}\n");
+        sb_indent(s, depth);
+        sb_printf(s, "__lb_%d: __attribute__((unused));\n", lid);
+        c_loop_pop();
         break;
+    }
     case NODE_MATCH: {
         /* statement-form match: do-while(0) + break for fall-through-on-guard-fail */
         sb_indent(s, depth);
@@ -5259,10 +5677,6 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         /* try/catch/finally -> setjmp/longjmp with proper unwinding */
         sb_indent(s, depth);
         sb_add(s, "{\n");
-
-        /* save defer stack position for unwinding */
-        sb_indent(s, depth + 1);
-        sb_add(s, "int __saved_defer_top = __xs_defer_top;\n");
 
         sb_indent(s, depth + 1);
         sb_add(s, "jmp_buf __jmpbuf;\n");
@@ -5358,9 +5772,9 @@ static void emit_stmt(SB *s, Node *n, int depth) {
             sb_add(s, "}\n");
         }
 
-        /* run defers accumulated in this try scope */
-        sb_indent(s, depth + 1);
-        sb_add(s, "xs_run_defers(__saved_defer_top);\n");
+        /* a defer made in the try body is the function's: it runs when
+           the function returns (one made by a call the throw left has
+           run already, in xs_unwind_to_handler) */
 
         /* if exception was not caught, rethrow */
         if (n->try_.catch_arms.len == 0) {
@@ -5474,6 +5888,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_add(s, ") {\n");
                 sb_indent(s, depth + 1);
                 sb_add(s, "int __saved_defer_top = __xs_defer_top;\n");
+                emit_method_defaults(s, m, depth + 1);
                 box_method_params(s, depth + 1, &m->fn_decl.params);
                 in_method_body = 1;
                 const char *prev_cls = current_class_name;
@@ -5502,8 +5917,11 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_indent(s, depth);
                 sb_add(s, "}\n\n");
                 /* bound-method helper so `obj.method` produces an xs_val. */
-                int np = m->fn_decl.params.len;
-                int nargs_after_self = np > 0 ? np - 1 : 0;
+                int nargs_after_self = 0;
+                for (int p = 0; p < m->fn_decl.params.len; p++)
+                    if (!m->fn_decl.params.items[p].name ||
+                        strcmp(m->fn_decl.params.items[p].name, "self") != 0)
+                        nargs_after_self++;
                 sb_indent(s, depth);
                 sb_printf(s, "static xs_val __xs_bm_%s_%s_call(void *e, xs_val *a, int n) {\n",
                           n->impl_decl.type_name, m->fn_decl.name);
@@ -5515,7 +5933,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_printf(s, "return %s_%s(self",
                           n->impl_decl.type_name, m->fn_decl.name);
                 for (int p = 0; p < nargs_after_self; p++)
-                    sb_printf(s, ", (n > %d ? a[%d] : XS_NULL)", p, p);
+                    sb_printf(s, ", (n > %d ? a[%d] : XS_UNSET)", p, p);
                 sb_add(s, ");\n");
                 sb_indent(s, depth);
                 sb_add(s, "}\n");
@@ -5638,6 +6056,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                  * decl prologue. */
                 sb_indent(s, depth + 1);
                 sb_add(s, "int __saved_defer_top = __xs_defer_top;\n");
+                emit_method_defaults(s, m, depth + 1);
                 box_method_params(s, depth + 1, &m->fn_decl.params);
                 const char *prev_cls = current_class_name;
                 current_class_name = n->class_decl.name;
@@ -5670,8 +6089,11 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_add(s, "}\n\n");
                 /* bound-method helper: `obj.method` evaluates to an
                  * xs_val whose call site forwards args after self. */
-                int np = m->fn_decl.params.len;
-                int nargs_after_self = np > 0 ? np - 1 : 0;
+                int nargs_after_self = 0;
+                for (int p = 0; p < m->fn_decl.params.len; p++)
+                    if (!m->fn_decl.params.items[p].name ||
+                        strcmp(m->fn_decl.params.items[p].name, "self") != 0)
+                        nargs_after_self++;
                 sb_indent(s, depth);
                 sb_printf(s, "static xs_val __xs_bm_%s_%s_call(void *e, xs_val *a, int n) {\n",
                           n->class_decl.name, m->fn_decl.name);
@@ -5683,7 +6105,7 @@ static void emit_stmt(SB *s, Node *n, int depth) {
                 sb_printf(s, "return %s_%s(self",
                           n->class_decl.name, m->fn_decl.name);
                 for (int p = 0; p < nargs_after_self; p++)
-                    sb_printf(s, ", (n > %d ? a[%d] : XS_NULL)", p, p);
+                    sb_printf(s, ", (n > %d ? a[%d] : XS_UNSET)", p, p);
                 sb_add(s, ");\n");
                 sb_indent(s, depth);
                 sb_add(s, "}\n");
@@ -5822,14 +6244,10 @@ static void emit_stmt(SB *s, Node *n, int depth) {
         break;
     }
     case NODE_BLOCK:
+        /* emit_block_body emits the trailing expression too */
         sb_indent(s, depth);
         sb_add(s, "{\n");
         emit_block_body(s, n, depth + 1);
-        if (n->block.expr) {
-            sb_indent(s, depth + 1);
-            emit_expr(s, n->block.expr, depth + 1);
-            sb_add(s, ";\n");
-        }
         sb_indent(s, depth);
         sb_add(s, "}\n");
         break;
@@ -5922,9 +6340,10 @@ static void emit_stmt(SB *s, Node *n, int depth) {
  * refer to its own main under the renamed symbol. */
 /* Identifier renames applied by c_rename_refs: `main` becomes
  * `__user_main`, and a module's members get their module prefix. */
-#define MAX_C_RENAMES 128
-static const char *g_rename_from[MAX_C_RENAMES];
-static const char *g_rename_to[MAX_C_RENAMES];
+static const char **g_rename_from;
+static int g_rename_from_cap;
+static const char **g_rename_to;
+static int g_rename_to_cap;
 static int g_n_renames = 0;
 /* set by the type-alias pass: rename struct literal paths only */
 static int g_c_rename_paths_only = 0;
@@ -6060,6 +6479,8 @@ static void c_rename_refs(Node *n) {
 }
 
 static void c_rename_main_refs(Node *n) {
+    C_GROW(g_rename_from, 0);
+    C_GROW(g_rename_to, 0);
     g_rename_from[0] = "main";
     g_rename_to[0] = "__user_main";
     g_n_renames = 1;
@@ -6104,6 +6525,36 @@ static Node *c_lower_node(Node *n) {
             return lowered;
         }
         n->spawn_.expr = c_lower_node(n->spawn_.expr);
+        if (inner && VAL_TAG(inner) == NODE_BLOCK) {
+            /* The task runs here and now. What it gives, or the error it
+               throws, waits in its future for the await:
+               try { {_status: "done", _result: B} }
+               catch __se { {_status: "error", _error: __se} } */
+            Node *done = node_new(NODE_LIT_MAP, n->span);
+            done->lit_map.keys = nodelist_new(); done->lit_map.vals = nodelist_new();
+            nodelist_push(&done->lit_map.keys, mkc_str_lit("_status"));
+            nodelist_push(&done->lit_map.vals, mkc_str_lit("done"));
+            nodelist_push(&done->lit_map.keys, mkc_str_lit("_result"));
+            nodelist_push(&done->lit_map.vals, n->spawn_.expr);
+            Node *failed = node_new(NODE_LIT_MAP, n->span);
+            failed->lit_map.keys = nodelist_new(); failed->lit_map.vals = nodelist_new();
+            nodelist_push(&failed->lit_map.keys, mkc_str_lit("_status"));
+            nodelist_push(&failed->lit_map.vals, mkc_str_lit("error"));
+            nodelist_push(&failed->lit_map.keys, mkc_str_lit("_error"));
+            nodelist_push(&failed->lit_map.vals, mkc_ident("__se"));
+            Node *t = node_new(NODE_TRY, n->span);
+            t->try_.body = done;
+            t->try_.catch_arms = matcharmlist_new();
+            MatchArm arm = {0};
+            arm.pattern = node_new(NODE_PAT_IDENT, n->span);
+            arm.pattern->pat_ident.name = xs_strdup("__se");
+            arm.body = failed;
+            matcharmlist_push(&t->try_.catch_arms, arm);
+            t->try_.finally_block = NULL;
+            n->spawn_.expr = NULL;
+            node_free(n);
+            return t;
+        }
         return n;
     }
     case NODE_NURSERY: {
@@ -7336,13 +7787,13 @@ static void c_inject_generator_helpers(NodeList *new_stmts) {
 
 /* ---- `use "./mod.xs"` cross-file splicing ----------------------------- */
 
-#define MAX_C_USE_MODS 32
 static struct {
     char *path;        /* canonical resolved path */
     Node *prog;        /* parsed AST (kept alive for codegen) */
     char *src;         /* file contents (kept alive for the spans) */
     char *path_owned;  /* heap copy passed to lexer; freed at reset */
-} g_c_use_mods[MAX_C_USE_MODS];
+} *g_c_use_mods;
+static int g_c_use_mods_cap;
 static int g_n_c_use_mods = 0;
 static char g_c_src_dir[1024] = "";
 
@@ -7373,12 +7824,14 @@ static char *c_slurp_file(const char *path) {
     return buf;
 }
 
+extern const char *const g_c_native_methods[];
+extern const char *const g_c_libm[];
 static Node *c_load_use_module(const char *resolved) {
     for (int i = 0; i < g_n_c_use_mods; i++) {
         if (g_c_use_mods[i].path && strcmp(g_c_use_mods[i].path, resolved) == 0)
             return g_c_use_mods[i].prog;
     }
-    if (g_n_c_use_mods >= MAX_C_USE_MODS) return NULL;
+    if (!(C_GROW(g_c_use_mods, g_n_c_use_mods))) return NULL;
     char *src = c_slurp_file(resolved);
     if (!src) return NULL;
     char *path_owned = xs_strdup(resolved);
@@ -7396,6 +7849,10 @@ static Node *c_load_use_module(const char *resolved) {
     }
     { const char *ce = lower_classes(prog);
       if (ce) fprintf(stderr, "xs --emit c: %s: %s not supported on this target\n", resolved, ce); }
+    lower_operators(prog);
+    lower_methods(prog, g_c_native_methods, g_c_libm);
+    lower_calls(prog, 1);
+    lower_finally(prog);
     g_c_use_mods[g_n_c_use_mods].path = xs_strdup(resolved);
     g_c_use_mods[g_n_c_use_mods].prog = prog;
     g_c_use_mods[g_n_c_use_mods].src = src;
@@ -7475,8 +7932,8 @@ static const char *c_stmt_export_name(Node *st) {
 /* Track names that should be treated as namespace bindings (i.e. maps
  * built from a `use` import). Method calls on these go through
  * map-index dispatch rather than C function calls. */
-#define MAX_C_NS_NAMES 64
-static const char *g_c_ns_names[MAX_C_NS_NAMES];
+static const char **g_c_ns_names;
+static int g_c_ns_names_cap;
 static int g_n_c_ns_names = 0;
 
 static int c_is_ns_name(const char *name) {
@@ -7486,7 +7943,7 @@ static int c_is_ns_name(const char *name) {
     return 0;
 }
 static void c_ns_add(const char *name) {
-    if (!name || g_n_c_ns_names >= MAX_C_NS_NAMES) return;
+    if (!name || !(C_GROW(g_c_ns_names, g_n_c_ns_names))) return;
     if (c_is_ns_name(name)) return;
     g_c_ns_names[g_n_c_ns_names++] = xs_strdup(name);
 }
@@ -7790,7 +8247,7 @@ static void c_lower_module(Node *m, const char *prefix, const char *bind_as, Nod
     int saved = g_n_renames;
     char buf[512];
     /* every member name, prefixed, is visible to every member */
-    for (int i = 0; i < body->len && g_n_renames < MAX_C_RENAMES; i++) {
+    for (int i = 0; i < body->len && C_GROW(g_rename_from, g_n_renames) && C_GROW(g_rename_to, g_n_renames); i++) {
         const char *nm = c_module_member_name(body->items[i]);
         if (!nm) continue;
         snprintf(buf, sizeof buf, "%s%s", prefix, nm);
@@ -7879,7 +8336,7 @@ static void c_resolve_type_aliases(Node *program) {
                 Node *key = v->lit_map.keys.items[k];
                 Node *val = v->lit_map.vals.items[k];
                 if (!key || VAL_TAG(key) != NODE_LIT_STRING || !key->lit_string.sval ||
-                    !val || VAL_TAG(val) != NODE_IDENT || g_n_renames >= MAX_C_RENAMES) continue;
+                    !val || VAL_TAG(val) != NODE_IDENT || !(C_GROW(g_rename_from, g_n_renames) && C_GROW(g_rename_to, g_n_renames))) continue;
                 int is_type = 0;
                 for (int t = 0; t < ntypes; t++)
                     if (strcmp(types[t], val->ident.name) == 0) { is_type = 1; break; }
@@ -7899,7 +8356,7 @@ static void c_resolve_type_aliases(Node *program) {
         int is_type = 0;
         for (int k = 0; tname && k < ntypes; k++)
             if (strcmp(types[k], tname) == 0) { is_type = 1; break; }
-        if (!is_type || strcmp(name, tname) == 0 || g_n_renames >= MAX_C_RENAMES) continue;
+        if (!is_type || strcmp(name, tname) == 0 || !(C_GROW(g_rename_from, g_n_renames) && C_GROW(g_rename_to, g_n_renames))) continue;
         g_rename_from[g_n_renames] = xs_strdup(name);
         g_rename_to[g_n_renames] = xs_strdup(tname);
         g_n_renames++;
@@ -7908,7 +8365,7 @@ static void c_resolve_type_aliases(Node *program) {
     /* a module's types keep their own names, so `M.Point { ... }` is
        just `Point { ... }` (after the map entries above, which win) */
     for (int i = 0; i < g_n_c_ns_names; i++) {
-        for (int t = 0; t < ntypes && g_n_renames < MAX_C_RENAMES; t++) {
+        for (int t = 0; t < ntypes && C_GROW(g_rename_from, g_n_renames) && C_GROW(g_rename_to, g_n_renames); t++) {
             size_t len = strlen(g_c_ns_names[i]) + strlen(types[t]) + 2;
             char *from = xs_malloc(len);
             snprintf(from, len, "%s.%s", g_c_ns_names[i], types[t]);
@@ -8110,6 +8567,24 @@ static char *compact_emitted(const char *src) {
     return out;
 }
 
+/* the C library's floating point, which is the interpreter's */
+const char *const g_c_libm[] = {
+    "exp", "expm1", "log", "log2", "log10", "log1p", "sin", "cos", "tan", "asin", "acos",
+    "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "cbrt", "hypot",
+    "fmod", "pow", "erf", "erfc", "lgamma", "tgamma", "sqrt", NULL
+};
+/* the builtin methods this target does itself; methods.c has the rest */
+const char *const g_c_native_methods[] = {
+    "abs", "all", "any", "avg", "bytes", "ceil", "chars", "clone", "concat", "contains",
+    "copy", "count", "delete", "drop", "each", "end", "ends_with", "enumerate", "find",
+    "find_index", "first", "floor", "fold", "get", "get_or", "has", "head", "index_of",
+    "init", "is_a", "is_empty", "join", "keys", "last", "len", "length", "lpad",
+    "ltrim", "mean", "pad_end", "pad_left", "pad_right", "pad_start", "partition", "pop",
+    "product", "push", "remove", "repeat", "replace_first", "rfind", "round", "rpad",
+    "rtrim", "size", "sort", "split", "start", "starts_with", "tail", "take", "to_float",
+    "to_int", "to_str", "trim_left", "trim_right", "unique", "values", NULL
+};
+
 char *transpile_c(Node *program, const char *filename) {
     /* Lower the AST first so the codegen sees only constructs it
      * already handles: no async markers, no NODE_AWAIT/SPAWN/NURSERY
@@ -8121,6 +8596,10 @@ char *transpile_c(Node *program, const char *filename) {
                 "Use --vm or --emit js.\n", cls_err);
         return NULL;
     }
+    lower_operators(program);
+    lower_methods(program, g_c_native_methods, g_c_libm);
+    lower_calls(program, 1);
+    lower_finally(program);
     c_lower_program(program, filename);
     purity_reanalyze(program);
 
@@ -8181,6 +8660,10 @@ char *transpile_c(Node *program, const char *filename) {
         "#define XS_STR(v)   ((xs_val){.tag=2, .s=(char*)(v)})\n"
         "#define XS_BOOL(v)  ((xs_val){.tag=3, .b=(v)})\n"
         "#define XS_NULL     ((xs_val){.tag=4})\n"
+        "/* an argument the caller didn't pass: a function's prologue turns\n"
+        " * it into the parameter's default (or null), so it never escapes */\n"
+        "#define XS_UNSET_TAG 11\n"
+        "#define XS_UNSET    ((xs_val){.tag=XS_UNSET_TAG})\n"
         "/* duration is a first-class type; .i holds nanoseconds. */\n"
         "#define XS_DUR_TAG    10\n"
         "#define XS_DUR(ns)    ((xs_val){.tag=XS_DUR_TAG, .i=(int64_t)(ns)})\n\n"
@@ -8197,6 +8680,7 @@ char *transpile_c(Node *program, const char *filename) {
         "typedef struct { xs_val *items; int len; int cap; int is_tuple;\n"
         "                 /* range metadata - keeps the original bound after materialisation */\n"
         "                 int is_range; int64_t range_start; int64_t range_end; int range_inclusive;\n"
+        "                 int ch_closed; /* a channel (tag 7) that close() was called on */\n"
         "               } xs_arr;\n"
         "typedef struct { char **keys; xs_val *vals; int len; int cap; } xs_hmap;\n\n"
         "static const char *xs_to_str(xs_val v);\n"
@@ -8696,9 +9180,10 @@ char *transpile_c(Node *program, const char *filename) {
         "            base *= base;\n"
         "        }\n"
         "        if (!overflowed) return XS_INT(r);\n"
-        "        /* fall back to bigint pow */\n"
-        "        char *bs_r = xs_bi_from_i64(r);\n"
-        "        char *bs_base = xs_bi_from_i64(base);\n"
+        "        /* it outgrew 64 bits: the whole thing again in big ints */\n"
+        "        char *bs_r = strdup(\"1\");\n"
+        "        char *bs_base = xs_bi_from_i64(a.i);\n"
+        "        exp = b.i;\n"
         "        while (exp > 0) {\n"
         "            if (exp & 1) {\n"
         "                char *t = xs_bi_mul_signed(bs_r, bs_base);\n"
@@ -8745,9 +9230,93 @@ char *transpile_c(Node *program, const char *filename) {
         "    xs_throw_arith(\"type mismatch\", strdup(m));\n"
         "    return XS_NULL;\n"
         "}\n"
+        "/* big ints in binary for the bitwise operators: base-2^32 limbs, least\n"
+        "   significant first, two's complement over n limbs */\n"
+        "static uint32_t *xs_bi_twos(xs_val v, int n) {\n"
+        "    uint32_t *w = (uint32_t*)calloc((size_t)n, sizeof(uint32_t));\n"
+        "    int neg;\n"
+        "    const char *m; size_t l;\n"
+        "    char tmp[32];\n"
+        "    if (v.tag == 0) { snprintf(tmp, sizeof tmp, \"%lld\", (long long)v.i); xs_bi_split(tmp, &neg, &m, &l); }\n"
+        "    else xs_bi_split(v.s, &neg, &m, &l);\n"
+        "    for (size_t k = 0; k < l; k++) {\n"
+        "        uint64_t carry = (uint64_t)(m[k] - '0');\n"
+        "        for (int i = 0; i < n; i++) {\n"
+        "            uint64_t t = (uint64_t)w[i] * 10 + carry;\n"
+        "            w[i] = (uint32_t)t;\n"
+        "            carry = t >> 32;\n"
+        "        }\n"
+        "    }\n"
+        "    if (neg) {\n"
+        "        uint64_t carry = 1;\n"
+        "        for (int i = 0; i < n; i++) { uint64_t t = (uint64_t)(uint32_t)~w[i] + carry; w[i] = (uint32_t)t; carry = t >> 32; }\n"
+        "    }\n"
+        "    return w;\n"
+        "}\n"
+        "static xs_val xs_bi_from_twos(uint32_t *w, int n) {\n"
+        "    int neg = n > 0 && (w[n - 1] & 0x80000000u);\n"
+        "    if (neg) {\n"
+        "        uint64_t carry = 1;\n"
+        "        for (int i = 0; i < n; i++) { uint64_t t = (uint64_t)(uint32_t)~w[i] + carry; w[i] = (uint32_t)t; carry = t >> 32; }\n"
+        "    }\n"
+        "    /* repeated division by 10^9 gives the decimal digits, nine at a time */\n"
+        "    char *digits = (char*)malloc((size_t)n * 10 + 3);\n"
+        "    int dl = 0, top = n;\n"
+        "    while (top > 0 && w[top - 1] == 0) top--;\n"
+        "    if (top == 0) digits[dl++] = '0';\n"
+        "    while (top > 0) {\n"
+        "        uint64_t rem = 0;\n"
+        "        for (int i = top - 1; i >= 0; i--) {\n"
+        "            uint64_t cur = (rem << 32) | w[i];\n"
+        "            w[i] = (uint32_t)(cur / 1000000000u);\n"
+        "            rem = cur % 1000000000u;\n"
+        "        }\n"
+        "        while (top > 0 && w[top - 1] == 0) top--;\n"
+        "        for (int k = 0; k < 9; k++) {\n"
+        "            digits[dl++] = (char)('0' + rem % 10);\n"
+        "            rem /= 10;\n"
+        "            if (top == 0 && rem == 0) break;\n"
+        "        }\n"
+        "    }\n"
+        "    char *s = (char*)malloc((size_t)dl + 2);\n"
+        "    int p = 0;\n"
+        "    if (neg) s[p++] = '-';\n"
+        "    while (dl > 0) s[p++] = digits[--dl];\n"
+        "    s[p] = 0;\n"
+        "    free(digits);\n"
+        "    return xs_bi_val(s);\n"
+        "}\n"
+        "static int xs_bi_limbs_for(xs_val v) {\n"
+        "    if (v.tag == 0) return 3;\n"
+        "    return (int)(strlen(v.s) * 10 / 96) + 3;\n"
+        "}\n"
+        "static xs_val xs_bi_bitop(int op, xs_val a, xs_val b) {\n"
+        "    if (op == '<' || op == '>') {\n"
+        "        /* a * 2^n, or a // 2^n (floored, as >> rounds down) */\n"
+        "        xs_val p = xs_pow(XS_INT(2), b);\n"
+        "        const char *ps = p.tag == 0 ? xs_bi_from_i64(p.i) : p.s;\n"
+        "        const char *as = a.tag == 0 ? xs_bi_from_i64(a.i) : a.s;\n"
+        "        return xs_bi_val(op == '<' ? xs_bi_mul_signed(as, ps) : xs_bi_div_signed(as, ps, 1));\n"
+        "    }\n"
+        "    int na = xs_bi_limbs_for(a), nb = xs_bi_limbs_for(b);\n"
+        "    int n = na > nb ? na : nb;\n"
+        "    uint32_t *x = xs_bi_twos(a, n), *y = xs_bi_twos(b, n);\n"
+        "    for (int i = 0; i < n; i++)\n"
+        "        x[i] = op == '&' ? (x[i] & y[i]) : op == '|' ? (x[i] | y[i]) : (x[i] ^ y[i]);\n"
+        "    xs_val r = xs_bi_from_twos(x, n);\n"
+        "    free(x); free(y);\n"
+        "    return r;\n"
+        "}\n"
         "/* bitwise ops take ints only, as in the interpreter and VM */\n"
         "static xs_val xs_bitop(int op, xs_val a, xs_val b) {\n"
         "    const char *os = op == '<' ? \"<<\" : op == '>' ? \">>\" : op == '&' ? \"&\" : op == '|' ? \"|\" : \"^\";\n"
+        "    if (xs_bi_is_int(a) && xs_bi_is_int(b) && (a.tag != 0 || b.tag != 0)) {\n"
+        "        if ((op == '<' || op == '>') && (b.tag != 0 || b.i < 0)) {\n"
+        "            xs_throw_arith(\"ValueError\", b.tag != 0 ? \"shift count too large\" : \"shift count cannot be negative\");\n"
+        "            return XS_NULL;\n"
+        "        }\n"
+        "        return xs_bi_bitop(op, a, b);\n"
+        "    }\n"
         "    if (a.tag != 0 || b.tag != 0) {\n"
         "        char m[128];\n"
         "        snprintf(m, sizeof m, \"operator '%s' is not defined for %s and %s\", os, xs_tname(a), xs_tname(b));\n"
@@ -8760,10 +9329,17 @@ char *transpile_c(Node *program, const char *filename) {
         "    case '^': return XS_INT(a.i ^ b.i);\n"
         "    }\n"
         "    if (b.i < 0) { xs_throw_arith(\"ValueError\", \"shift count cannot be negative\"); return XS_NULL; }\n"
-        "    if (op == '<') return XS_INT(b.i >= 64 ? 0 : (int64_t)((uint64_t)a.i << b.i));\n"
+        "    if (op == '<') {\n"
+        "        /* outgrowing 64 bits makes a big int */\n"
+        "        if (a.i != 0 && (b.i >= 63 || ((a.i >> (63 - b.i)) != 0 && (a.i >> (63 - b.i)) != -1)))\n"
+        "            return xs_bi_bitop('<', a, b);\n"
+        "        return XS_INT((int64_t)((uint64_t)a.i << b.i));\n"
+        "    }\n"
         "    return XS_INT(b.i >= 64 ? (a.i < 0 ? -1 : 0) : a.i >> b.i);\n"
         "}\n"
         "static xs_val xs_bnot(xs_val a) {\n"
+        "    /* ~a is -a - 1 */\n"
+        "    if (a.tag == XS_BIGINT_TAG) return xs_bi_val(xs_bi_add_signed(xs_bi_mul_signed(a.s, \"-1\"), \"1\", 1));\n"
         "    if (a.tag != 0) {\n"
         "        char m[96];\n"
         "        snprintf(m, sizeof m, \"operator '~' is not defined for %s\", xs_tname(a));\n"
@@ -8874,6 +9450,12 @@ char *transpile_c(Node *program, const char *filename) {
         "        }\n"
         "        case 5: if (v.p) {\n"
         "            xs_arr *a = (xs_arr*)v.p;\n"
+        "            if (a->is_range) {\n"
+        "                /* a range prints as itself, start..end */\n"
+        "                snprintf(buf, 4096, \"%lld%s%lld\", (long long)a->range_start,\n"
+        "                         a->range_inclusive ? \"..=\" : \"..\", (long long)a->range_end);\n"
+        "                return buf;\n"
+        "            }\n"
         "            const char *open = a->is_tuple ? \"(\" : \"[\";\n"
         "            const char *close = a->is_tuple ? \")\" : \"]\";\n"
         "            int pos = 0;\n"
@@ -8948,7 +9530,168 @@ char *transpile_c(Node *program, const char *filename) {
         "        } return \"{}\";\n"
         "        default: return \"null\";\n"
         "    }\n"
-        "}\n\n"
+        "}\n\n"        "/* {value:spec} in an interpolated string, as the interpreter does it */\n"
+        "static xs_val xs_int_of(xs_val v);\n"
+        "static xs_val xs_fmt(xs_val v, xs_val specv) {\n"
+        "    const char *spec = (specv.tag == 2 && specv.s) ? specv.s : \"\";\n"
+        "    int slen = (int)strlen(spec);\n"
+        "    char align = 0, fill = ' ', sign = 0, type = 0;\n"
+        "    int alt = 0, zpad = 0, width = 0, prec = -1, pct = 0, comma = 0, sp = 0;\n"
+        "    if (slen >= 2 && (spec[1] == '<' || spec[1] == '>' || spec[1] == '^')) { fill = spec[0]; align = spec[1]; sp = 2; }\n"
+        "    else if (slen >= 1 && (spec[0] == '<' || spec[0] == '>' || spec[0] == '^')) { align = spec[0]; sp = 1; }\n"
+        "    if (sp < slen && (spec[sp] == '+' || spec[sp] == '-' || spec[sp] == ' ')) sign = spec[sp++];\n"
+        "    if (sp < slen && spec[sp] == '#') { alt = 1; sp++; }\n"
+        "    if (sp < slen && spec[sp] == '0' && !align) { zpad = 1; fill = '0'; align = '>'; sp++; }\n"
+        "    while (sp < slen && spec[sp] >= '0' && spec[sp] <= '9') width = width * 10 + (spec[sp++] - '0');\n"
+        "    if (sp < slen && spec[sp] == ',') { comma = 1; sp++; }\n"
+        "    if (sp < slen && spec[sp] == '.') {\n"
+        "        sp++; prec = 0;\n"
+        "        while (sp < slen && spec[sp] >= '0' && spec[sp] <= '9') prec = prec * 10 + (spec[sp++] - '0');\n"
+        "    }\n"
+        "    if (sp < slen) { if (spec[sp] == '%') { pct = 1; type = 'f'; if (prec < 0) prec = 2; } else type = spec[sp]; }\n"
+        "    char buf[512];\n"
+        "    char *body;\n"
+        "    int rbig = (type == 'x' || type == 'X' || type == 'b' || type == 'o') &&\n"
+        "               (v.tag == XS_BIGINT_TAG || (v.tag == 1 && (v.f != v.f || v.f >= 9223372036854775808.0 || v.f < -9223372036854775808.0)));\n"
+        "    if (rbig) {\n"
+        "        /* past an int64 (or not a number): the whole value, signed */\n"
+        "        if (v.tag == 1 && (v.f != v.f || isinf(v.f))) body = strdup(v.f != v.f ? \"nan\" : v.f < 0 ? \"-inf\" : \"inf\");\n"
+        "        else {\n"
+        "            char dec[400];\n"
+        "            const char *ds = v.s;\n"
+        "            if (v.tag == 1) { snprintf(dec, sizeof dec, \"%.0f\", v.f); ds = dec; }\n"
+        "            int base = type == 'b' ? 2 : type == 'o' ? 8 : 16;\n"
+        "            int neg; const char *m; size_t l;\n"
+        "            xs_bi_split(ds, &neg, &m, &l);\n"
+        "            /* the decimal digits into 32-bit limbs, then out again in base */\n"
+        "            int n = (int)(l * 10 / 96) + 2;\n"
+        "            uint32_t *w = (uint32_t*)calloc((size_t)n, sizeof(uint32_t));\n"
+        "            for (size_t k = 0; k < l; k++) {\n"
+        "                uint64_t carry = (uint64_t)(m[k] - '0');\n"
+        "                for (int i = 0; i < n; i++) { uint64_t t = (uint64_t)w[i] * 10 + carry; w[i] = (uint32_t)t; carry = t >> 32; }\n"
+        "            }\n"
+        "            char *digs = (char*)malloc((size_t)n * 32 + 3);\n"
+        "            int dl = 0, top = n;\n"
+        "            while (top > 0 && w[top - 1] == 0) top--;\n"
+        "            if (top == 0) digs[dl++] = '0';\n"
+        "            while (top > 0) {\n"
+        "                uint64_t rem = 0;\n"
+        "                for (int i = top - 1; i >= 0; i--) { uint64_t cur = (rem << 32) | w[i]; w[i] = (uint32_t)(cur / (uint64_t)base); rem = cur % (uint64_t)base; }\n"
+        "                digs[dl++] = \"0123456789abcdef\"[rem];\n"
+        "                while (top > 0 && w[top - 1] == 0) top--;\n"
+        "            }\n"
+        "            body = (char*)malloc((size_t)dl + 2);\n"
+        "            int p = 0;\n"
+        "            if (neg) body[p++] = '-';\n"
+        "            while (dl > 0) body[p++] = digs[--dl];\n"
+        "            body[p] = 0;\n"
+        "            free(digs); free(w);\n"
+        "        }\n"
+        "        if (type == 'X') for (char *q = body; *q; q++) *q = (char)toupper((unsigned char)*q);\n"
+        "        if (alt && body[0] != 'n' && body[0] != 'i' && !(body[0] == '-' && body[1] == 'i')) {\n"
+        "            const char *pre = type == 'x' ? \"0x\" : type == 'X' ? \"0X\" : type == 'o' ? \"0o\" : \"0b\";\n"
+        "            char *nb = (char*)malloc(strlen(body) + 3);\n"
+        "            if (body[0] == '-') sprintf(nb, \"-%s%s\", pre, body + 1); else sprintf(nb, \"%s%s\", pre, body);\n"
+        "            free(body); body = nb;\n"
+        "        }\n"
+        "    } else if (type == 'x' || type == 'X' || type == 'b' || type == 'o') {\n"
+        "        long long iv = v.tag == 0 ? (long long)v.i : v.tag == 1 ? (long long)v.f : 0;\n"
+        "        if (type == 'x') snprintf(buf, sizeof buf, \"%llx\", iv);\n"
+        "        else if (type == 'X') snprintf(buf, sizeof buf, \"%llX\", iv);\n"
+        "        else if (type == 'o') snprintf(buf, sizeof buf, \"%llo\", iv);\n"
+        "        else {\n"
+        "            unsigned long long uv = (unsigned long long)(iv < 0 ? -iv : iv);\n"
+        "            char tmp[68]; int p = 66; tmp[66] = 0;\n"
+        "            if (uv == 0) tmp[--p] = '0';\n"
+        "            while (uv) { tmp[--p] = (uv & 1) ? '1' : '0'; uv >>= 1; }\n"
+        "            if (iv < 0) tmp[--p] = '-';\n"
+        "            snprintf(buf, sizeof buf, \"%s\", tmp + p);\n"
+        "        }\n"
+        "        if (alt) {\n"
+        "            const char *pre = type == 'x' ? \"0x\" : type == 'X' ? \"0X\" : type == 'o' ? \"0o\" : \"0b\";\n"
+        "            char t2[600];\n"
+        "            if (buf[0] == '-') snprintf(t2, sizeof t2, \"-%s%s\", pre, buf + 1);\n"
+        "            else snprintf(t2, sizeof t2, \"%s%s\", pre, buf);\n"
+        "            body = strdup(t2);\n"
+        "        } else body = strdup(buf);\n"
+        "    } else if (type == 'e' || type == 'E' || type == 'g' || type == 'G') {\n"
+        "        double fv = v.tag == 1 ? v.f : v.tag == 0 ? (double)v.i : 0.0;\n"
+        "        char cf[6];\n"
+        "        snprintf(cf, sizeof cf, alt ? \"%%#.*%c\" : \"%%.*%c\", type);\n"
+        "        int need = snprintf(NULL, 0, cf, prec >= 0 ? prec : 6, fv);\n"
+        "        body = (char*)malloc((size_t)need + 1);\n"
+        "        snprintf(body, (size_t)need + 1, cf, prec >= 0 ? prec : 6, fv);\n"
+        "    } else if (type == 'd' && (v.tag == 0 || v.tag == 1)) {\n"
+        "        body = strdup(xs_to_str(xs_int_of(v)));\n"
+        "    } else if (type == 'f' || type == 'F' || (type == 0 && prec >= 0 && (v.tag == 0 || v.tag == 1))) {\n"
+        "        double fv = v.tag == 1 ? v.f : v.tag == 0 ? (double)v.i : 0.0;\n"
+        "        if (pct) fv *= 100.0;\n"
+        "        int need = snprintf(NULL, 0, \"%.*f\", prec >= 0 ? prec : 6, fv);\n"
+        "        body = (char*)malloc((size_t)need + 2);\n"
+        "        snprintf(body, (size_t)need + 1, \"%.*f\", prec >= 0 ? prec : 6, fv);\n"
+        "        if (pct) strcat(body, \"%\");\n"
+        "    } else {\n"
+        "        body = strdup(xs_to_str(v));\n"
+        "        if (prec >= 0 && (int)strlen(body) > prec) body[prec] = 0;\n"
+        "    }\n"
+        "    if (comma) {\n"
+        "        int neg = body[0] == '-';\n"
+        "        char *dot = strchr(body, '.');\n"
+        "        int int_end = dot ? (int)(dot - body) : (int)strlen(body);\n"
+        "        int int_len = int_end - neg;\n"
+        "        int n_commas = (int_len - 1) / 3;\n"
+        "        if (n_commas > 0) {\n"
+        "            char *nb = (char*)malloc(strlen(body) + (size_t)n_commas + 1);\n"
+        "            int wi = 0;\n"
+        "            if (neg) nb[wi++] = '-';\n"
+        "            int first = int_len % 3; if (first == 0) first = 3;\n"
+        "            for (int j = 0; j < int_len; j++) {\n"
+        "                if (j > 0 && (j - first) % 3 == 0) nb[wi++] = ',';\n"
+        "                nb[wi++] = body[neg + j];\n"
+        "            }\n"
+        "            strcpy(nb + wi, body + int_end);\n"
+        "            free(body); body = nb;\n"
+        "        }\n"
+        "    }\n"
+        "    int numeric = type == 'd' || type == 'f' || type == 'e' || type == 'E' || type == 'g' ||\n"
+        "                  type == 'G' || type == 'x' || type == 'X' || type == 'b' || type == 'o' ||\n"
+        "                  type == 0 || v.tag == 0 || v.tag == 1;\n"
+        "    if (sign && numeric && body[0] != '-' && body[0] && (sign == '+' || sign == ' ')) {\n"
+        "        char *nb = (char*)malloc(strlen(body) + 2);\n"
+        "        nb[0] = sign; strcpy(nb + 1, body);\n"
+        "        free(body); body = nb;\n"
+        "    }\n"
+        "    int blen = (int)strlen(body);\n"
+        "    if (width > blen) {\n"
+        "        int pad = width - blen;\n"
+        "        char *r = (char*)malloc((size_t)width + 1);\n"
+        "        if (align == '<') {\n"
+        "            memcpy(r, body, (size_t)blen);\n"
+        "            for (int j = 0; j < pad; j++) r[blen + j] = fill;\n"
+        "        } else if (align == '^') {\n"
+        "            int lp = pad / 2, rp = pad - lp;\n"
+        "            for (int j = 0; j < lp; j++) r[j] = fill;\n"
+        "            memcpy(r + lp, body, (size_t)blen);\n"
+        "            for (int j = 0; j < rp; j++) r[lp + blen + j] = fill;\n"
+        "        } else if (zpad && numeric) {\n"
+        "            int pl = (body[0] == '-' || body[0] == '+' || body[0] == ' ') ? 1 : 0;\n"
+        "            if (alt && (type == 'x' || type == 'X' || type == 'b' || type == 'o') && blen - pl >= 2 &&\n"
+        "                body[pl] == '0' && (body[pl+1] == 'x' || body[pl+1] == 'X' || body[pl+1] == 'b' || body[pl+1] == 'o'))\n"
+        "                pl += 2;\n"
+        "            memcpy(r, body, (size_t)pl);\n"
+        "            for (int j = 0; j < pad; j++) r[pl + j] = '0';\n"
+        "            memcpy(r + pl + pad, body + pl, (size_t)(blen - pl));\n"
+        "        } else {\n"
+        "            for (int j = 0; j < pad; j++) r[j] = fill;\n"
+        "            memcpy(r + pad, body, (size_t)blen);\n"
+        "        }\n"
+        "        r[width] = 0;\n"
+        "        free(body); body = r;\n"
+        "    }\n"
+        "    return XS_STR(body);\n"
+        "}\n"
+        "\n"
+
         "/* sized to fit: interpolated strings can be any length */\n"
         "static xs_val xs_sprintf(const char *fmt, ...) {\n"
         "    va_list ap, ap2;\n"
@@ -8989,20 +9732,31 @@ char *transpile_c(Node *program, const char *filename) {
         "    b[n] = 0;\n"
         "    return XS_STR(b);\n"
         "}\n\n"
+        "/* the runtime's stacks grow as deep as the program goes */\n"
+        "static void *xs_grow_stack(void *p, int *cap, int need, size_t elem) {\n"
+        "    if (need <= *cap) return p;\n"
+        "    int n = *cap ? *cap : 64;\n"
+        "    while (n < need) n *= 2;\n"
+        "    p = realloc(p, (size_t)n * elem);\n"
+        "    if (!p) { fprintf(stderr, \"out of memory\\n\"); exit(1); }\n"
+        "    *cap = n;\n"
+        "    return p;\n"
+        "}\n\n"
         "/* exception handling runtime */\n"
-        "#define XS_MAX_HANDLERS 64\n"
-        "static jmp_buf *__xs_handlers[XS_MAX_HANDLERS];\n"
-        "static int __xs_handler_top = 0;\n"
+        "static jmp_buf **__xs_handlers;\n"
+        "static int __xs_handler_top = 0, __xs_handler_cap = 0;\n"
         "static xs_val __xs_exception = {.tag=4};\n"
         "static int __xs_exception_tag = 0; /* 0=none, 1=string, 2=int, 3=float, 4=bool, 5=array, 6=map */\n"
         "static int __xs_in_catch = 0; /* nonzero when executing inside a catch block */\n\n"
 
         "/* call-stack tracing */\n"
-        "#define XS_MAX_STACK 256\n"
-        "static const char *__xs_call_stack[XS_MAX_STACK];\n"
-        "static int __xs_stack_top = 0;\n"
+        "static const char **__xs_call_stack;\n"
+        "static int __xs_stack_top = 0, __xs_stack_cap = 0;\n"
         "static void xs_push_frame(const char *name) {\n"
-        "    if (__xs_stack_top < XS_MAX_STACK) __xs_call_stack[__xs_stack_top++] = name;\n"
+        "    if (__xs_stack_top >= __xs_stack_cap)\n"
+        "        __xs_call_stack = xs_grow_stack(__xs_call_stack, &__xs_stack_cap,\n"
+        "                                        __xs_stack_top + 1, sizeof *__xs_call_stack);\n"
+        "    __xs_call_stack[__xs_stack_top++] = name;\n"
         "}\n"
         "static void xs_pop_frame(void) { if (__xs_stack_top > 0) __xs_stack_top--; }\n"
         "static void xs_print_stack_trace(void) {\n"
@@ -9013,11 +9767,19 @@ char *transpile_c(Node *program, const char *filename) {
 
         "/* defer stack */\n"
         "static xs_val xs_call(xs_val fn, xs_val *args, int argc);\n"
-        "#define XS_MAX_DEFERS 256\n"
-        "static xs_val __xs_defers[XS_MAX_DEFERS];\n"
-        "static int __xs_defer_top = 0;\n"
+        "static xs_val *__xs_defers;\n"
+        "static int __xs_defer_top = 0, __xs_defer_cap = 0;\n"
+        "/* each defer remembers the call depth it was made at */\n"
+        "static int *__xs_defer_depth;\n"
         "static void xs_push_defer(xs_val fn) {\n"
-        "    if (__xs_defer_top < XS_MAX_DEFERS) __xs_defers[__xs_defer_top++] = fn;\n"
+        "    if (__xs_defer_top >= __xs_defer_cap) {\n"
+        "        int cap = __xs_defer_cap;\n"
+        "        __xs_defers = xs_grow_stack(__xs_defers, &cap, __xs_defer_top + 1, sizeof *__xs_defers);\n"
+        "        __xs_defer_depth = xs_grow_stack(__xs_defer_depth, &__xs_defer_cap,\n"
+        "                                         __xs_defer_top + 1, sizeof *__xs_defer_depth);\n"
+        "    }\n"
+        "    __xs_defer_depth[__xs_defer_top] = __xs_stack_top;\n"
+        "    __xs_defers[__xs_defer_top++] = fn;\n"
         "}\n"
         "static void xs_run_defers(int from) {\n"
         "    /* pop each one before it runs, so a defer that throws is not run again */\n"
@@ -9030,30 +9792,50 @@ char *transpile_c(Node *program, const char *filename) {
 
         "/* finally handler stack */\n"
         "typedef void (*xs_finally_fn)(void);\n"
-        "#define XS_MAX_FINALLY 64\n"
-        "static xs_finally_fn __xs_finally_handlers[XS_MAX_FINALLY];\n"
-        "static int __xs_finally_top = 0;\n"
+        "static xs_finally_fn *__xs_finally_handlers;\n"
+        "static int __xs_finally_top = 0, __xs_finally_cap = 0;\n"
         "static void xs_push_finally(xs_finally_fn fn) {\n"
-        "    if (__xs_finally_top < XS_MAX_FINALLY) __xs_finally_handlers[__xs_finally_top++] = fn;\n"
+        "    if (__xs_finally_top >= __xs_finally_cap)\n"
+        "        __xs_finally_handlers = xs_grow_stack(__xs_finally_handlers, &__xs_finally_cap,\n"
+        "                                              __xs_finally_top + 1, sizeof *__xs_finally_handlers);\n"
+        "    __xs_finally_handlers[__xs_finally_top++] = fn;\n"
         "}\n"
         "static void xs_pop_finally(void) { if (__xs_finally_top > 0) __xs_finally_top--; }\n\n"
 
         "/* handler push/pop. Each handler remembers how deep the defer and\n"
         " * call stacks were at its try: a throw runs the defers above that\n"
         " * and no further, and the catch resumes with the try's call stack. */\n"
-        "static int __xs_handler_defer_top[XS_MAX_HANDLERS];\n"
-        "static int __xs_handler_stack_top[XS_MAX_HANDLERS];\n"
+        "static int *__xs_handler_defer_top, *__xs_handler_stack_top;\n"
         "static void xs_push_handler(jmp_buf *jb) {\n"
-        "    if (__xs_handler_top < XS_MAX_HANDLERS) {\n"
-        "        __xs_handler_defer_top[__xs_handler_top] = __xs_defer_top;\n"
-        "        __xs_handler_stack_top[__xs_handler_top] = __xs_stack_top;\n"
-        "        __xs_handlers[__xs_handler_top++] = jb;\n"
+        "    if (__xs_handler_top >= __xs_handler_cap) {\n"
+        "        int c1 = __xs_handler_cap, c2 = __xs_handler_cap;\n"
+        "        __xs_handler_defer_top = xs_grow_stack(__xs_handler_defer_top, &c1,\n"
+        "                                               __xs_handler_top + 1, sizeof(int));\n"
+        "        __xs_handler_stack_top = xs_grow_stack(__xs_handler_stack_top, &c2,\n"
+        "                                               __xs_handler_top + 1, sizeof(int));\n"
+        "        __xs_handlers = xs_grow_stack(__xs_handlers, &__xs_handler_cap,\n"
+        "                                      __xs_handler_top + 1, sizeof *__xs_handlers);\n"
         "    }\n"
+        "    __xs_handler_defer_top[__xs_handler_top] = __xs_defer_top;\n"
+        "    __xs_handler_stack_top[__xs_handler_top] = __xs_stack_top;\n"
+        "    __xs_handlers[__xs_handler_top++] = jb;\n"
         "}\n"
+        "/* a throw leaves the calls made inside the try: their defers run,\n"
+        " * newest first; the catching function's own wait for its return */\n"
         "static void xs_unwind_to_handler(void) {\n"
         "    int h = __xs_handler_top - 1;\n"
-        "    xs_run_defers(h >= 0 ? __xs_handler_defer_top[h] : 0);\n"
-        "    if (h >= 0) __xs_stack_top = __xs_handler_stack_top[h];\n"
+        "    int from = h >= 0 ? __xs_handler_defer_top[h] : 0;\n"
+        "    int depth = h >= 0 ? __xs_handler_stack_top[h] : 0;\n"
+        "    xs_val *run = __xs_defer_top > from ? malloc(sizeof(xs_val) * (size_t)(__xs_defer_top - from)) : NULL;\n"
+        "    int nrun = 0, keep = from;\n"
+        "    for (int i = from; i < __xs_defer_top; i++) {\n"
+        "        if (__xs_defer_depth[i] > depth) run[nrun++] = __xs_defers[i];\n"
+        "        else { __xs_defers[keep] = __xs_defers[i]; __xs_defer_depth[keep] = __xs_defer_depth[i]; keep++; }\n"
+        "    }\n"
+        "    __xs_defer_top = keep;\n"
+        "    if (h >= 0) __xs_stack_top = depth;\n"
+        "    while (nrun > 0) xs_call(run[--nrun], NULL, 0);\n"
+        "    free(run);\n"
         "}\n"
         "static void xs_pop_handler(void) { if (__xs_handler_top > 0) __xs_handler_top--; }\n\n"
 
@@ -9067,8 +9849,8 @@ char *transpile_c(Node *program, const char *filename) {
         "typedef struct XsEffFrame {\n"
         "    const char       *eff_name; /* first arm's effect, kept for diags */\n"
         "    int               n_arms;\n"
-        "    const char       *arm_eff_names[16]; /* per-arm effect (e.g. \"Log\") */\n"
-        "    const char       *arm_op_names[16];  /* per-arm op (e.g. \"say\") */\n"
+        "    const char *const *arm_eff_names; /* per-arm effect (e.g. \"Log\") */\n"
+        "    const char *const *arm_op_names;  /* per-arm op (e.g. \"say\") */\n"
         "    xs_val            handler;\n"
         "    jmp_buf           exit_jmp;\n"
         "    jmp_buf           resume_jmp;\n"
@@ -9351,7 +10133,7 @@ char *transpile_c(Node *program, const char *filename) {
         "    /* wrap any iterable in a (src, idx) array-pair state. arrays,\n"
         "     * strings (per-codepoint), and maps (keys) all share the same\n"
         "     * state shape; xs_iter_next dispatches by src.tag. */\n"
-        "    if (v.tag == 5 || v.tag == 2 || v.tag == 6) {\n"
+        "    if (v.tag == 5 || v.tag == 2 || v.tag == 6 || v.tag == 7) {\n"
         "        xs_arr *state = (xs_arr*)calloc(1, sizeof(xs_arr));\n"
         "        state->cap = 2; state->len = 2;\n"
         "        state->items = (xs_val*)malloc(sizeof(xs_val) * 2);\n"
@@ -9361,12 +10143,19 @@ char *transpile_c(Node *program, const char *filename) {
         "    }\n"
         "    return v;\n"
         "}\n\n"
+        "static xs_val xs_channel_recv(xs_val ch);\n"
         "static int xs_iter_next(xs_val *iter, xs_val *out) {\n"
         "    if (iter->tag != 5 || !iter->p) return 0;\n"
         "    xs_arr *state = (xs_arr*)iter->p;\n"
         "    if (state->len < 2) return 0;\n"
         "    xs_val src = state->items[0];\n"
         "    int64_t idx = state->items[1].i;\n"
+        "    /* a channel: what's in it, taken out; tasks have run by now */\n"
+        "    if (src.tag == 7 && src.p) {\n"
+        "        if (((xs_arr*)src.p)->len == 0) return 0;\n"
+        "        *out = xs_channel_recv(src);\n"
+        "        return 1;\n"
+        "    }\n"
         "    if (src.tag == 5 && src.p) {\n"
         "        xs_arr *a = (xs_arr*)src.p;\n"
         "        if (idx >= a->len) return 0;\n"
@@ -9464,6 +10253,39 @@ char *transpile_c(Node *program, const char *filename) {
         "        if (strcmp(m->keys[i], ks) == 0) return XS_BOOL(1);\n"
         "    return XS_BOOL(0);\n"
         "}\n"
+        "/* a range pattern lo..hi takes only values of its bounds' kind:\n"
+        " * numbers for a numeric range, strings for a string one */\n"
+        "static int xs_range_kind(xs_val v) {\n"
+        "    if (v.tag == 0 || v.tag == 1 || v.tag == 9) return 1;\n"
+        "    if (v.tag == 2) return 2;\n"
+        "    if (v.tag == XS_DUR_TAG) return 3;\n"
+        "    return 0;\n"
+        "}\n"
+        "static int xs_in_range(xs_val v, xs_val lo, xs_val hi, int inclusive) {\n"
+        "    int k = xs_range_kind(v);\n"
+        "    if (!k) return 0;\n"
+        "    if (lo.tag != XS_UNSET_TAG && (xs_range_kind(lo) != k || xs_cmp(v, lo) < 0)) return 0;\n"
+        "    if (hi.tag != XS_UNSET_TAG) {\n"
+        "        if (xs_range_kind(hi) != k) return 0;\n"
+        "        int c = xs_cmp(v, hi);\n"
+        "        if (inclusive ? c > 0 : c >= 0) return 0;\n"
+        "    }\n"
+        "    return 1;\n"
+        "}\n"
+        "/* x in coll: an element of an array, tuple or range, a substring\n"
+        " * of a string, a key of a map */\n"
+        "static int xs_in(xs_val coll, xs_val x) {\n"
+        "    if (coll.tag == 5 && coll.p) {\n"
+        "        xs_arr *a = (xs_arr*)coll.p;\n"
+        "        for (int i = 0; i < a->len; i++)\n"
+        "            if (xs_eq(a->items[i], x)) return 1;\n"
+        "        return 0;\n"
+        "    }\n"
+        "    if (coll.tag == 2 && coll.s)\n"
+        "        return x.tag == 2 && x.s && strstr(coll.s, x.s) != NULL;\n"
+        "    if (coll.tag == 6) return xs_map_has(coll, x).b;\n"
+        "    return 0;\n"
+        "}\n"
         "static xs_val xs_map_delete(xs_val *map, xs_val key) {\n"
         "    if (map && map->tag == 5 && map->p && key.tag == 0) {\n"
         "        xs_arr *a = (xs_arr*)map->p;\n"
@@ -9547,6 +10369,36 @@ char *transpile_c(Node *program, const char *filename) {
         "    }\n"
         "    return has_type && has_items;\n"
         "}\n\n"
+        "static xs_val xs_len(xs_val v);\n"
+        "/* v.len(): a value with no length has no .len() */\n"
+        "/* a float's 64 bits as an int, and back (the methods prelude's) */\n"
+        "static xs_val xs_f2bits(xs_val v) {\n"
+        "    union { double d; int64_t i; } u;\n"
+        "    u.d = v.tag == 1 ? v.f : (double)v.i;\n"
+        "    return XS_INT(u.i);\n"
+        "}\n"
+        "static xs_val xs_bits2f(xs_val v) {\n"
+        "    union { double d; int64_t i; } u;\n"
+        "    u.i = v.i;\n"
+        "    return XS_FLOAT(u.d);\n"
+        "}\n"
+        "/* the string of an array of byte values (the methods prelude's) */\n"
+        "static xs_val xs_b2s(xs_val a) {\n"
+        "    xs_arr *r = (a.tag == 5 && a.p) ? (xs_arr*)a.p : NULL;\n"
+        "    int n = r ? r->len : 0;\n"
+        "    char *s = (char*)malloc((size_t)n + 1);\n"
+        "    for (int i = 0; i < n; i++) s[i] = (char)r->items[i].i;\n"
+        "    s[n] = 0;\n"
+        "    return XS_STR(s);\n"
+        "}\n\n"
+        "static xs_val xs_len_m(xs_val v) {\n"
+        "    if (v.tag == 0 || v.tag == 1 || v.tag == 3 || v.tag == 4 || v.tag == 8 ||\n"
+        "        v.tag == 9 || v.tag == XS_DUR_TAG) {\n"
+        "        xs_throw_arith(\"type error\", \"value has no method 'len'\");\n"
+        "        return XS_NULL;\n"
+        "    }\n"
+        "    return xs_len(v);\n"
+        "}\n"
         "static xs_val xs_len(xs_val v) {\n"
         "    /* collections containers report the underlying _items length. */\n"
         "    if (v.tag == 6 && v.p && xs_collections_is_container(v)) {\n"
@@ -9600,6 +10452,20 @@ char *transpile_c(Node *program, const char *filename) {
         "    a->len--;\n"
         "    return v;\n"
         "}\n\n"
+        "static xs_val xs_channel_close(xs_val ch) {\n"
+        "    if (ch.tag == 7 && ch.p) ((xs_arr*)ch.p)->ch_closed = 1;\n"
+        "    return XS_NULL;\n"
+        "}\n\n"
+        "static xs_val xs_channel_is_closed(xs_val ch) {\n"
+        "    return XS_BOOL(ch.tag == 7 && ch.p && ((xs_arr*)ch.p)->ch_closed);\n"
+        "}\n\n"
+        "/* (value, true), or (null, false) once there's nothing more */\n"
+        "static xs_val xs_tuple(int n, ...);\n"
+        "static xs_val xs_channel_recv_pair(xs_val ch) {\n"
+        "    if (ch.tag == 7 && ch.p && ((xs_arr*)ch.p)->len > 0)\n"
+        "        return xs_tuple(2, xs_channel_recv(ch), XS_BOOL(1));\n"
+        "    return xs_tuple(2, XS_NULL, XS_BOOL(0));\n"
+        "}\n\n"
         "static xs_val xs_channel_is_empty(xs_val ch) {\n"
         "    if (ch.tag != 7 || !ch.p) return XS_BOOL(1);\n"
         "    return XS_BOOL(((xs_arr*)ch.p)->len == 0);\n"
@@ -9614,7 +10480,7 @@ char *transpile_c(Node *program, const char *filename) {
         " * so chained float arithmetic that drifts in the last bit (eg.\n"
         " * 21.560000000000002 vs 21.56) doesn't spuriously fail. The interp\n"
         " * does the same. */\n"
-        "static void xs_assert_eq(xs_val a, xs_val b) {\n"
+        "static xs_val xs_assert_eq(xs_val a, xs_val b) {\n"
         "    int eq = xs_eq(a, b);\n"
         "    if (!eq && (a.tag == 1 || b.tag == 1) &&\n"
         "        (a.tag == 0 || a.tag == 1) && (b.tag == 0 || b.tag == 1)) {\n"
@@ -9629,12 +10495,14 @@ char *transpile_c(Node *program, const char *filename) {
         "        fprintf(stderr, \"assert_eq failed: %s != %s\\n\", xs_to_str(a), xs_to_str(b));\n"
         "        exit(1);\n"
         "    }\n"
+        "    return XS_NULL;\n"
         "}\n\n"
-        "static void xs_assert(xs_val cond, xs_val msg) {\n"
+        "static xs_val xs_assert(xs_val cond, xs_val msg) {\n"
         "    if (!xs_truthy(cond)) {\n"
         "        fprintf(stderr, \"assert failed: %s\\n\", msg.tag == 2 ? msg.s : xs_to_str(msg));\n"
         "        exit(1);\n"
         "    }\n"
+        "    return XS_NULL;\n"
         "}\n\n"
         "static double xs_to_f64(xs_val v) {\n"
         "    if (v.tag == 1) return v.f;\n"
@@ -9730,6 +10598,8 @@ char *transpile_c(Node *program, const char *filename) {
         "    static const char *names[] = {\"int\",\"float\",\"str\",\"bool\",\"null\",\"array\",\"map\",\"channel\"};\n"
         "    if (v.tag == 8) return XS_STR(\"fn\");\n"
         "    if (v.tag == 9) return XS_STR(\"int\");\n"
+        "    if (v.tag == 5 && v.p && ((xs_arr*)v.p)->is_tuple) return XS_STR(\"tuple\");\n"
+        "    if (v.tag == 5 && v.p && ((xs_arr*)v.p)->is_range) return XS_STR(\"range\");\n"
         "    if (v.tag == XS_DUR_TAG) return XS_STR(\"duration\");\n"
         "    if (v.tag >= 0 && v.tag < 8) return XS_STR((char*)names[v.tag]);\n"
         "    return XS_STR(\"unknown\");\n"
@@ -9917,20 +10787,22 @@ char *transpile_c(Node *program, const char *filename) {
         "    for (char *p = r; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;\n"
         "    return XS_STR(r);\n"
         "}\n\n"
+        "/* arr.join(sep), or sep.join(arr) */\n"
         "static xs_val xs_arr_join(xs_val arr, xs_val sep) {\n"
+        "    if (arr.tag == 2 && sep.tag == 5) { xs_val t = arr; arr = sep; sep = t; }\n"
         "    if (arr.tag != 5 || !arr.p) return XS_STR(strdup(\"\"));\n"
         "    xs_arr *a = (xs_arr*)arr.p;\n"
         "    const char *s = (sep.tag == 2 && sep.s) ? sep.s : \"\";\n"
-        "    int total = 0;\n"
+        "    size_t sl = strlen(s), len = 0, cap = 64;\n"
+        "    char *buf = (char*)malloc(cap);\n"
         "    for (int i = 0; i < a->len; i++) {\n"
-        "        if (i) total += (int)strlen(s);\n"
-        "        total += (int)strlen(xs_to_str(a->items[i]));\n"
+        "        const char *it = xs_to_str(a->items[i]);\n"
+        "        size_t il = strlen(it);\n"
+        "        while (len + sl + il + 1 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }\n"
+        "        if (i) { memcpy(buf + len, s, sl); len += sl; }\n"
+        "        memcpy(buf + len, it, il); len += il;\n"
         "    }\n"
-        "    char *buf = (char*)malloc(total + 1); buf[0] = 0;\n"
-        "    for (int i = 0; i < a->len; i++) {\n"
-        "        if (i) strcat(buf, s);\n"
-        "        strcat(buf, xs_to_str(a->items[i]));\n"
-        "    }\n"
+        "    buf[len] = 0;\n"
         "    return XS_STR(buf);\n"
         "}\n\n"
         "static xs_val xs_str_parse_float(xs_val s) {\n"
@@ -10130,6 +11002,8 @@ char *transpile_c(Node *program, const char *filename) {
         "}\n"
         "static xs_val xs_map_keys(xs_val v) { return xs_arr_keys_or_values(v, 0); }\n"
         "static xs_val xs_map_values(xs_val v) { return xs_arr_keys_or_values(v, 1); }\n"
+        "static xs_val xs_map_entries(xs_val v);\n"
+        "static xs_val xs_pairs_of(xs_val v) { return v.tag == 6 ? xs_map_entries(v) : v; }\n\n"
         "static xs_val xs_map_entries(xs_val v) {\n"
         "    xs_arr *r = (xs_arr*)calloc(1, sizeof(xs_arr));\n"
         "    r->len = 0; r->cap = 4; r->items = (xs_val*)malloc(sizeof(xs_val) * 4);\n"
@@ -10794,15 +11668,16 @@ char *transpile_c(Node *program, const char *filename) {
         "    return NULL;\n"
         "}\n"
         "/* on_exit needs a static table because atexit takes a nullary fn. */\n"
-        "#define __XS_ONEXIT_MAX 32\n"
-        "static xs_val __xs_onexit_fns[__XS_ONEXIT_MAX];\n"
-        "static int __xs_onexit_n = 0;\n"
+        "static xs_val *__xs_onexit_fns;\n"
+        "static int __xs_onexit_n = 0, __xs_onexit_cap = 0;\n"
         "static void __xs_run_onexit(void) {\n"
         "    for (int i = 0; i < __xs_onexit_n; i++) xs_call(__xs_onexit_fns[i], NULL, 0);\n"
         "}\n"
         "static void __xs_register_onexit(xs_val fn) {\n"
         "    static int armed = 0;\n"
-        "    if (__xs_onexit_n >= __XS_ONEXIT_MAX) return;\n"
+        "    if (__xs_onexit_n >= __xs_onexit_cap)\n"
+        "        __xs_onexit_fns = xs_grow_stack(__xs_onexit_fns, &__xs_onexit_cap,\n"
+        "                                        __xs_onexit_n + 1, sizeof *__xs_onexit_fns);\n"
         "    __xs_onexit_fns[__xs_onexit_n++] = fn;\n"
         "    if (!armed) { armed = 1; atexit(__xs_run_onexit); }\n"
         "}\n\n"
@@ -11202,13 +12077,14 @@ char *transpile_c(Node *program, const char *filename) {
     lambda_counter = 0;
     n_fn_sigs = 0;
     n_top_vars = 0;
+    n_top_decls = 0;
     program_root = program;
     prescan_stmts(program);
     n_import_names = 0;
     for (int i = 0; program && i < program->program.stmts.len; i++) {
         Node *st = program->program.stmts.items[i];
         if (st && VAL_TAG(st) == NODE_IMPORT && st->import.nparts > 0 &&
-            st->import.path[0] && n_import_names < MAX_IMPORT_NAMES)
+            st->import.path[0] && C_GROW(import_names, n_import_names))
             import_names[n_import_names++] = st->import.alias ? st->import.alias
                                                                : st->import.path[st->import.nparts - 1];
     }
@@ -11384,11 +12260,16 @@ char *transpile_c(Node *program, const char *filename) {
         for (int p = 0; p < ln->lambda.params.len; p++)
             if (ln->lambda.params.items[p].name)
                 c_redeclared(ln->lambda.params.items[p].name, 1);
-        /* bind params from __args */
+        /* bind params from __args; one not passed takes its default */
         for (int p = 0; p < ln->lambda.params.len; p++) {
             const char *pname = ln->lambda.params.items[p].name;
-            sb_printf(&s, "    xs_val %s = __nargs > %d ? __args[%d] : (xs_val){.tag=4};\n",
+            sb_printf(&s, "    xs_val %s = __nargs > %d ? __args[%d] : XS_UNSET;\n",
                       pname ? pname : "_", p, p);
+            sb_printf(&s, "    if (%s.tag == XS_UNSET_TAG) %s = ", pname ? pname : "_", pname ? pname : "_");
+            if (ln->lambda.params.items[p].default_val)
+                emit_expr(&s, ln->lambda.params.items[p].default_val, 1);
+            else sb_add(&s, "XS_NULL");
+            sb_add(&s, ";\n");
         }
         /* box params a nested lambda captures, as named fns do */
         for (int p = 0; p < ln->lambda.params.len; p++) {
@@ -11453,7 +12334,9 @@ char *transpile_c(Node *program, const char *filename) {
             if (st && VAL_TAG(st) == NODE_FN_DECL && is_main_fn(st))
                 has_explicit_main = 1;
         }
-        /* if there are non-declaration statements and no main, wrap */
+        /* no main of its own: the program gets one, even if it has
+           nothing but declarations (the binary still needs a main) */
+        if (!has_explicit_main) needs_main_wrap = 1;
         if (!has_explicit_main) {
             for (int i = 0; i < program->program.stmts.len; i++) {
                 Node *st = program->program.stmts.items[i];

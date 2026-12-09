@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -44,6 +45,7 @@ extern char *strdup(const char *);
 #define OP_F64_LOAD      0x2B
 #define OP_I32_LOAD8_S   0x2C
 #define OP_I32_LOAD8_U   0x2D
+#define OP_I32_LOAD16_U  0x2F
 #define OP_I32_STORE     0x36
 #define OP_I64_STORE     0x37
 #define OP_F64_STORE     0x39
@@ -220,8 +222,12 @@ static void buf_name(WasmBuf *b, const char *s) {
 #define TAG_CLASS   9
 #define TAG_TUPLE   10
 #define TAG_RANGE   11
+/* in the spare word of an array cell: the array is a channel() */
+#define WASM_CHAN_MARK 0x4C4E4843
 #define TAG_BIGINT  12  /* arbitrary-precision int, payload = data ptr to digit string */
 #define TAG_DURATION 13 /* first-class duration; i64 nanoseconds packed at offset 8 */
+#define TAG_UNSET   14  /* an argument the caller didn't pass; the callee's
+                           prologue turns it into the default (or null) */
 
 /* Size of a value cell */
 #define VAL_SIZE 16
@@ -230,60 +236,88 @@ static void buf_name(WasmBuf *b, const char *s) {
    String table for data segment
    ======================================================================== */
 
-#define MAX_STRINGS 4096
+/* The tables below grow with the program; new slots come zeroed. */
+static void w_grow(void **arr, int *cap, int n, size_t elem) {
+    if (n < *cap) return;
+    int ncap = *cap ? *cap * 2 : 32;
+    while (ncap <= n) ncap *= 2;
+    *arr = xs_realloc(*arr, (size_t)ncap * elem);
+    memset((char *)*arr + (size_t)*cap * elem, 0, (size_t)(ncap - *cap) * elem);
+    *cap = ncap;
+}
+#define W_GROW(arr, cap, n) w_grow((void **)&(arr), &(cap), (n), sizeof *(arr))
 
 typedef struct {
-    const char *strs[MAX_STRINGS];
-    int         offsets[MAX_STRINGS];
-    int         lengths[MAX_STRINGS];
-    int         count;
-    int         total_len;
+    const char **strs;
+    int         *offsets;
+    int         *lengths;
+    int          count, cap;
+    int          total_len;
+    int         *hash;      /* open addressing over strs, -1 empty */
+    int          hash_cap;
 } StringTable;
 
 static void strtab_init(StringTable *st) {
-    st->count = 0;
-    st->total_len = 0;
+    memset(st, 0, sizeof *st);
 }
 
-static int strtab_add(StringTable *st, const char *s) {
-    /* Deduplicate: if this string is already in the table, return its offset */
-    int len = (int)strlen(s);
-    for (int i = 0; i < st->count; i++) {
-        if (st->lengths[i] == len && memcmp(st->strs[i], s, (size_t)len) == 0)
-            return st->offsets[i];
+static unsigned strtab_hash(const char *s, int len) {
+    unsigned h = 2166136261u;
+    for (int i = 0; i < len; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+    return h;
+}
+
+static int strtab_find(StringTable *st, const char *s, int len) {
+    if (!st->hash_cap) return -1;
+    unsigned m = (unsigned)st->hash_cap - 1;
+    for (unsigned k = strtab_hash(s, len) & m;; k = (k + 1) & m) {
+        int i = st->hash[k];
+        if (i < 0) return -1;
+        if (st->lengths[i] == len && memcmp(st->strs[i], s, (size_t)len) == 0) return i;
     }
-    if (st->count >= MAX_STRINGS) return 0;
-    int off = st->total_len;
+}
+
+static int strtab_insert(StringTable *st, const char *s, int len) {
+    if ((st->count + 1) * 2 > st->hash_cap) {
+        int ncap = st->hash_cap ? st->hash_cap * 2 : 256;
+        free(st->hash);
+        st->hash = xs_malloc((size_t)ncap * sizeof(int));
+        for (int k = 0; k < ncap; k++) st->hash[k] = -1;
+        st->hash_cap = ncap;
+        for (int i = 0; i < st->count; i++) {
+            unsigned m = (unsigned)ncap - 1, k = strtab_hash(st->strs[i], st->lengths[i]) & m;
+            while (st->hash[k] >= 0) k = (k + 1) & m;
+            st->hash[k] = i;
+        }
+    }
+    int cap = st->cap, cap2 = st->cap;
+    W_GROW(st->strs, st->cap, st->count);
+    W_GROW(st->offsets, cap, st->count);
+    W_GROW(st->lengths, cap2, st->count);
+    int i = st->count++;
     /* a copy: callers build some strings (enum paths) in reused
        buffers, and the table is only written out at the end */
-    st->strs[st->count] = xs_strdup(s);
-    st->offsets[st->count] = off;
-    st->lengths[st->count] = len;
-    st->count++;
+    st->strs[i] = xs_strdup(s);
+    st->offsets[i] = st->total_len;
+    st->lengths[i] = len;
     st->total_len += len + 1;
-    return off;
+    unsigned m = (unsigned)st->hash_cap - 1, k = strtab_hash(s, len) & m;
+    while (st->hash[k] >= 0) k = (k + 1) & m;
+    st->hash[k] = i;
+    return i;
+}
+
+/* each distinct string is stored once */
+static int strtab_add(StringTable *st, const char *s) {
+    int len = (int)strlen(s);
+    int i = strtab_find(st, s, len);
+    if (i < 0) i = strtab_insert(st, s, len);
+    return st->offsets[i];
 }
 
 static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
-    int len = (int)strlen(s);
-    /* Deduplicate */
-    for (int i = 0; i < st->count; i++) {
-        if (st->lengths[i] == len && memcmp(st->strs[i], s, (size_t)len) == 0) {
-            *out_len = len;
-            return st->offsets[i];
-        }
-    }
-    if (st->count >= MAX_STRINGS) { *out_len = 0; return 0; }
-    int off = st->total_len;
-    /* a copy: callers build some strings (enum paths) in reused
-       buffers, and the table is only written out at the end */
-    st->strs[st->count] = xs_strdup(s);
-    st->offsets[st->count] = off;
-    st->lengths[st->count] = len;
-    st->count++;
-    st->total_len += len + 1;
-    *out_len = len;
-    return off;
+    *out_len = (int)strlen(s);
+    return strtab_add(st, s);
 }
 
 /* ========================================================================
@@ -413,31 +447,31 @@ static int strtab_add_with_len(StringTable *st, const char *s, int *out_len) {
    Struct field layout tracker
    ======================================================================== */
 
-#define MAX_STRUCTS      256
-#define MAX_STRUCT_FIELDS 64
-
 typedef struct {
     char *name;
-    char *fields[MAX_STRUCT_FIELDS];
+    char **fields;
     int n_fields;
     int name_str_offset;  /* offset into data segment */
-    int field_str_offsets[MAX_STRUCT_FIELDS];
+    int *field_str_offsets;
 } StructLayout;
 
 typedef struct {
-    StructLayout layouts[MAX_STRUCTS];
-    int count;
+    StructLayout *layouts;
+    int count, cap;
 } StructLayoutMap;
 
-static void struct_layouts_init(StructLayoutMap *m) { m->count = 0; }
+static void struct_layouts_init(StructLayoutMap *m) { memset(m, 0, sizeof *m); }
 
 static void struct_layouts_free(StructLayoutMap *m) {
     for (int i = 0; i < m->count; i++) {
         free(m->layouts[i].name);
         for (int j = 0; j < m->layouts[i].n_fields; j++)
             free(m->layouts[i].fields[j]);
+        free(m->layouts[i].fields);
+        free(m->layouts[i].field_str_offsets);
     }
-    m->count = 0;
+    free(m->layouts);
+    memset(m, 0, sizeof *m);
 }
 
 static int struct_layouts_find(StructLayoutMap *m, const char *name) {
@@ -449,12 +483,14 @@ static int struct_layouts_find(StructLayoutMap *m, const char *name) {
 
 static void struct_layouts_add(StructLayoutMap *m, const char *name,
                                 NodePairList *fields, StringTable *strtab) {
-    if (m->count >= MAX_STRUCTS) return;
+    W_GROW(m->layouts, m->cap, m->count);
     StructLayout *sl = &m->layouts[m->count++];
     sl->name = strdup(name);
     sl->name_str_offset = strtab_add(strtab, sl->name);
     sl->n_fields = 0;
-    for (int i = 0; i < fields->len && i < MAX_STRUCT_FIELDS; i++) {
+    sl->fields = xs_malloc(sizeof(char *) * (size_t)(fields->len + 1));
+    sl->field_str_offsets = xs_malloc(sizeof(int) * (size_t)(fields->len + 1));
+    for (int i = 0; i < fields->len; i++) {
         sl->fields[sl->n_fields] = strdup(fields->items[i].key);
         sl->field_str_offsets[sl->n_fields] = strtab_add(strtab, sl->fields[sl->n_fields]);
         sl->n_fields++;
@@ -477,45 +513,62 @@ static int struct_field_index(StructLayoutMap *m, const char *struct_name,
    Defer list
    ======================================================================== */
 
-#define MAX_DEFERS 64
-
 typedef struct {
-    Node *stmts[MAX_DEFERS];
-    int count;
+    Node **stmts;
+    int count, cap;
 } DeferList;
 
-static void defer_list_init(DeferList *d) { d->count = 0; }
+static void defer_list_init(DeferList *d) { memset(d, 0, sizeof *d); }
 
 static void defer_list_push(DeferList *d, Node *stmt) {
-    if (d->count < MAX_DEFERS) d->stmts[d->count++] = stmt;
+    W_GROW(d->stmts, d->cap, d->count);
+    d->stmts[d->count++] = stmt;
 }
 
 /* ========================================================================
    Local variable tracker
    ======================================================================== */
 
-#define MAX_LOCALS 512
-
+/* A compiler temporary (locals_temp) is only used inside the statement
+   that made it; once that statement is compiled its slot is free for
+   the next temporary of the same name. Without that, a function gets a
+   new local for every temporary of every statement, and the engine's
+   compile time grows with the square of that. */
 typedef struct {
-    char *names[MAX_LOCALS];
-    int n_locals;
+    char **names;
+    int n_locals, cap;
+    int *temp_level;    /* 0 a named local, -1 a free temporary, else the
+                           statement level that holds it */
+    int  temp_cap;
+    int  level;
+    /* block scoping: the depth each local was declared at. A name
+       declared again in an inner block gets a slot of its own, and
+       leaving the block retires it, so the outer one shows again. */
+    int *decl_depth;
+    int  decl_cap;
+    int  depth;
 } LocalMap;
 
 static void locals_init(LocalMap *l) {
-    l->n_locals = 0;
+    memset(l, 0, sizeof *l);
 }
 
+/* the innermost visible local of that name */
 static int locals_find(LocalMap *l, const char *name) {
-    for (int i = 0; i < l->n_locals; i++) {
+    for (int i = l->n_locals - 1; i >= 0; i--) {
         if (l->names[i] && strcmp(l->names[i], name) == 0) return i;
     }
     return -1;
 }
 
 static int locals_add(LocalMap *l, const char *name) {
-    if (l->n_locals >= MAX_LOCALS) return -1;
+    W_GROW(l->names, l->cap, l->n_locals);
+    W_GROW(l->temp_level, l->temp_cap, l->n_locals);
+    W_GROW(l->decl_depth, l->decl_cap, l->n_locals);
     int idx = l->n_locals;
     l->names[idx] = strdup(name);
+    l->temp_level[idx] = 0;
+    l->decl_depth[idx] = l->depth;
     l->n_locals++;
     return idx;
 }
@@ -539,32 +592,83 @@ static int locals_ensure(LocalMap *l, const char *name) {
     return locals_add(l, name);
 }
 
+static int locals_temp(LocalMap *l, const char *name) {
+    int hold = l->level > 0 ? l->level : INT_MAX;   /* outside a statement: kept */
+    for (int i = l->n_locals - 1; i >= 0; i--)
+        if (l->temp_level[i] == -1 && strcmp(l->names[i], name) == 0) {
+            l->temp_level[i] = hold;
+            return i;
+        }
+    int idx = locals_add(l, name);
+    l->temp_level[idx] = hold;
+    return idx;
+}
+
+/* the temporaries a statement made are free once it is compiled */
+static void locals_stmt_begin(LocalMap *l) { l->level++; }
+static void locals_stmt_end(LocalMap *l) {
+    for (int i = 0; i < l->n_locals; i++)
+        if (l->temp_level[i] == l->level) l->temp_level[i] = -1;
+    l->level--;
+}
+
 static void locals_free(LocalMap *l) {
     for (int i = 0; i < l->n_locals; i++) free(l->names[i]);
-    l->n_locals = 0;
+    free(l->names);
+    free(l->temp_level);
+    free(l->decl_depth);
+    memset(l, 0, sizeof *l);
+}
+
+/* A declaration: the same slot when this scope already declared the
+   name (`let x = 1` then `let x = x + 1`), a new one otherwise. */
+static int locals_declare(LocalMap *l, const char *name) {
+    int i = locals_find(l, name);
+    if (i >= 0 && l->temp_level[i] == 0 && l->decl_depth[i] == l->depth) return i;
+    return locals_add(l, name);
+}
+
+/* a slot for a name that is visible only once locals_reveal names it:
+   `for x in 0..x` reads the outer x in its range */
+static int locals_declare_hidden(LocalMap *l) { return locals_add(l, "<pending>"); }
+static void locals_reveal(LocalMap *l, int idx, const char *name) {
+    free(l->names[idx]);
+    l->names[idx] = strdup(name);
+}
+
+static void locals_scope_begin(LocalMap *l) { l->depth++; }
+static void locals_scope_end(LocalMap *l) {
+    for (int i = 0; i < l->n_locals; i++)
+        if (l->decl_depth[i] == l->depth && l->temp_level[i] == 0 && l->names[i] &&
+            strcmp(l->names[i], "<retired>") != 0 && strcmp(l->names[i], "__env") != 0 &&
+            strcmp(l->names[i], "__block") != 0) {
+            free(l->names[i]);
+            l->names[i] = strdup("<retired>");
+        }
+    l->depth--;
 }
 
 /* ========================================================================
    Function table (maps names to indices)
    ======================================================================== */
 
-#define MAX_FUNCS 512
-#define MAX_CAPTURES 32
-
 /* Forward declaration for closure support */
 typedef struct {
     Node *node;
     int n_params;
-    char *captures[MAX_CAPTURES];
+    char **captures;    /* sized to the body's identifiers, an upper bound */
     int n_captures;
+    /* per capture: an enclosing function binds the name, so it's that
+       variable even where a top-level one has the same name */
+    unsigned char *cap_local;
 } FuncInfo;
 
 typedef struct {
-    char *names[MAX_FUNCS];
-    int n_funcs;
+    char **names;
+    int n_funcs, cap;
 } FuncMap;
 
-static void funcs_init(FuncMap *f) { f->n_funcs = 0; }
+static void funcs_init(FuncMap *f) { memset(f, 0, sizeof *f); }
 
 static int funcs_find(FuncMap *f, const char *name) {
     for (int i = 0; i < f->n_funcs; i++)
@@ -573,7 +677,7 @@ static int funcs_find(FuncMap *f, const char *name) {
 }
 
 static int funcs_add(FuncMap *f, const char *name) {
-    if (f->n_funcs >= MAX_FUNCS) return -1;
+    W_GROW(f->names, f->cap, f->n_funcs);
     int idx = f->n_funcs;
     f->names[idx] = strdup(name);
     f->n_funcs++;
@@ -582,45 +686,46 @@ static int funcs_add(FuncMap *f, const char *name) {
 
 static void funcs_free(FuncMap *f) {
     for (int i = 0; i < f->n_funcs; i++) free(f->names[i]);
-    f->n_funcs = 0;
+    free(f->names);
+    memset(f, 0, sizeof *f);
 }
 
 /* ========================================================================
    Enum layout tracker
    ======================================================================== */
 
-#define MAX_ENUMS 128
-#define MAX_ENUM_VARIANTS 64
-
 typedef struct {
     char *name;
-    char *variants[MAX_ENUM_VARIANTS];
+    char **variants;
     int n_variants;
 } EnumLayout;
 
 typedef struct {
-    EnumLayout layouts[MAX_ENUMS];
-    int count;
+    EnumLayout *layouts;
+    int count, cap;
 } EnumLayoutMap;
 
-static void enum_layouts_init(EnumLayoutMap *m) { m->count = 0; }
+static void enum_layouts_init(EnumLayoutMap *m) { memset(m, 0, sizeof *m); }
 
 static void enum_layouts_free(EnumLayoutMap *m) {
     for (int i = 0; i < m->count; i++) {
         free(m->layouts[i].name);
         for (int j = 0; j < m->layouts[i].n_variants; j++)
             free(m->layouts[i].variants[j]);
+        free(m->layouts[i].variants);
     }
-    m->count = 0;
+    free(m->layouts);
+    memset(m, 0, sizeof *m);
 }
 
 static void enum_layouts_add(EnumLayoutMap *m, const char *name,
                               EnumVariantList *variants) {
-    if (m->count >= MAX_ENUMS) return;
+    W_GROW(m->layouts, m->cap, m->count);
     EnumLayout *el = &m->layouts[m->count++];
     el->name = strdup(name);
     el->n_variants = 0;
-    for (int i = 0; i < variants->len && i < MAX_ENUM_VARIANTS; i++) {
+    el->variants = xs_malloc(sizeof(char *) * (size_t)(variants->len + 1));
+    for (int i = 0; i < variants->len; i++) {
         el->variants[el->n_variants++] = strdup(variants->items[i].name);
     }
 }
@@ -655,8 +760,6 @@ static int enum_variant_tag(EnumLayoutMap *m, const char *path) {
    so they fire when no impl overrides them.
    ======================================================================== */
 
-#define MAX_METHODS 1024
-
 typedef struct {
     char *struct_name;   /* may be NULL for trait defaults */
     char *trait_name;    /* may be NULL */
@@ -666,11 +769,11 @@ typedef struct {
 } MethodEntry;
 
 typedef struct {
-    MethodEntry items[MAX_METHODS];
-    int         count;
+    MethodEntry *items;
+    int          count, cap;
 } MethodTable;
 
-static void method_table_init(MethodTable *m) { m->count = 0; }
+static void method_table_init(MethodTable *m) { memset(m, 0, sizeof *m); }
 
 static void method_table_free(MethodTable *m) {
     for (int i = 0; i < m->count; i++) {
@@ -678,13 +781,14 @@ static void method_table_free(MethodTable *m) {
         free(m->items[i].trait_name);
         free(m->items[i].method_name);
     }
-    m->count = 0;
+    free(m->items);
+    memset(m, 0, sizeof *m);
 }
 
 static void method_table_add(MethodTable *m, const char *struct_name,
                              const char *trait_name, const char *method,
                              int fn_idx, int n_params) {
-    if (m->count >= MAX_METHODS) return;
+    W_GROW(m->items, m->cap, m->count);
     MethodEntry *e = &m->items[m->count++];
     e->struct_name = struct_name ? strdup(struct_name) : NULL;
     e->trait_name  = trait_name  ? strdup(trait_name)  : NULL;
@@ -708,19 +812,19 @@ static int method_table_count_for(MethodTable *m, const char *method) {
    all.
    ======================================================================== */
 
-#define MAX_TOP_BINDINGS 256
-
 typedef struct {
-    char *names[MAX_TOP_BINDINGS];
-    int   global_idx[MAX_TOP_BINDINGS];
-    int   count;
+    char **names;
+    int   *global_idx;
+    int    count, cap, cap2;
 } TopBindings;
 
-static void top_bindings_init(TopBindings *t) { t->count = 0; }
+static void top_bindings_init(TopBindings *t) { memset(t, 0, sizeof *t); }
 
 static void top_bindings_free(TopBindings *t) {
     for (int i = 0; i < t->count; i++) free(t->names[i]);
-    t->count = 0;
+    free(t->names);
+    free(t->global_idx);
+    memset(t, 0, sizeof *t);
 }
 
 static int top_bindings_find(TopBindings *t, const char *name) {
@@ -731,7 +835,8 @@ static int top_bindings_find(TopBindings *t, const char *name) {
 }
 
 static int top_bindings_add(TopBindings *t, const char *name, int global_idx) {
-    if (t->count >= MAX_TOP_BINDINGS) return -1;
+    W_GROW(t->names, t->cap, t->count);
+    W_GROW(t->global_idx, t->cap2, t->count);
     t->names[t->count] = strdup(name);
     t->global_idx[t->count] = global_idx;
     return t->count++;
@@ -753,6 +858,7 @@ typedef struct {
     int              continue_depth; /* br depth for continue (from body) */
     int              no_err_check;  /* >0 inside a try body kept in this fn */
     void            *fn_infos;      /* FuncInfo array for closure capture info */
+    int              n_fn_infos;
     int              cur_fn_idx;    /* index of function being compiled (-1 for main) */
     TopBindings     *top_bindings;  /* top-level var/let/const -> global idx */
     MethodTable     *methods;       /* per-(struct, method) impl table */
@@ -763,8 +869,11 @@ typedef struct {
    ======================================================================== */
 
 static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
+static Node *mk_ident(const char *name);
 static void compile_stmt(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
 static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
+static void emit_range_values(WasmBuf *code, LocalMap *locals, int v);
+static void emit_is_enum_val(WasmBuf *code, LocalMap *locals, int v);
 static int arity_to_type(int arity);
 static void compile_block(Node *block, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx);
 static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
@@ -776,34 +885,30 @@ static void emit_inline_str(WasmBuf *body, const char *s, int local_tmp);
    compile_expr (call sites) and collect_functions / transpile_wasm
    (registration). Defined here at the top of the file so the call-site
    emitters can reach for them without forward-declaring storage. */
-#define WASM_OL_MAX 128
-#define WASM_OL_PER_NAME 8
-static const char *g_wasm_ol_names[WASM_OL_MAX];
-static int         g_wasm_ol_arities[WASM_OL_MAX][WASM_OL_PER_NAME];
-static int         g_wasm_ol_arity_count[WASM_OL_MAX];
-static int         g_wasm_ol_count = 0;
+static const char **g_wasm_ol_names;
+static int         **g_wasm_ol_arities;
+static int          *g_wasm_ol_arity_count, *g_wasm_ol_arity_cap;
+static int           g_wasm_ol_count = 0, g_wasm_ol_cap, g_wasm_ol_cap2, g_wasm_ol_cap3, g_wasm_ol_cap4;
 
-#define WASM_TRIG_MAX 256
 typedef struct {
     const char *name;       /* decorator name, e.g. "bench" */
     const char *fn;         /* user fn name, e.g. "bench_quick" */
     int64_t     duration_ns;/* only valid for "delayed", else 0 */
 } WasmTrigEntry;
-static WasmTrigEntry g_wasm_trig[WASM_TRIG_MAX];
-static int           g_wasm_trig_count = 0;
+static WasmTrigEntry *g_wasm_trig;
+static int            g_wasm_trig_count = 0, g_wasm_trig_cap;
 
 /* Static `let/const/var name = <lambda>` map used by the __pure?
    builtin so a bare ident referencing a let-bound lambda hits the
    analyzer's verdict instead of falling through to "unknown -> false".
    Populated at the start of transpile_wasm by walking the top-level
    statements once. The mapping is read-only after that. */
-#define WASM_PURE_BIND_MAX 256
 typedef struct {
     const char *name;
     Node *fn_node;   /* points at the lambda or fn_decl that backs the name */
 } WasmPureBind;
-static WasmPureBind g_wasm_pure_binds[WASM_PURE_BIND_MAX];
-static int          g_wasm_pure_bind_count = 0;
+static WasmPureBind *g_wasm_pure_binds;
+static int           g_wasm_pure_bind_count = 0, g_wasm_pure_bind_cap;
 
 static void wasm_build_pure_binds(Node *program) {
     g_wasm_pure_bind_count = 0;
@@ -823,7 +928,7 @@ static void wasm_build_pure_binds(Node *program) {
         if (!nm || !val) continue;
         if (VAL_TAG(val) != NODE_LAMBDA && VAL_TAG(val) != NODE_FN_DECL)
             continue;
-        if (g_wasm_pure_bind_count >= WASM_PURE_BIND_MAX) break;
+        W_GROW(g_wasm_pure_binds, g_wasm_pure_bind_cap, g_wasm_pure_bind_count);
         g_wasm_pure_binds[g_wasm_pure_bind_count].name = nm;
         g_wasm_pure_binds[g_wasm_pure_bind_count].fn_node = val;
         g_wasm_pure_bind_count++;
@@ -851,15 +956,18 @@ static void wasm_ol_record(const char *name, int arity) {
     if (!name) return;
     int idx = wasm_ol_lookup(name);
     if (idx < 0) {
-        if (g_wasm_ol_count >= WASM_OL_MAX) return;
+        W_GROW(g_wasm_ol_names, g_wasm_ol_cap, g_wasm_ol_count);
+        W_GROW(g_wasm_ol_arities, g_wasm_ol_cap2, g_wasm_ol_count);
+        W_GROW(g_wasm_ol_arity_count, g_wasm_ol_cap3, g_wasm_ol_count);
+        W_GROW(g_wasm_ol_arity_cap, g_wasm_ol_cap4, g_wasm_ol_count);
         idx = g_wasm_ol_count++;
         g_wasm_ol_names[idx] = name;
         g_wasm_ol_arity_count[idx] = 0;
     }
-    if (g_wasm_ol_arity_count[idx] >= WASM_OL_PER_NAME) return;
     /* Skip duplicates (same arity registered twice). */
     for (int a = 0; a < g_wasm_ol_arity_count[idx]; a++)
         if (g_wasm_ol_arities[idx][a] == arity) return;
+    W_GROW(g_wasm_ol_arities[idx], g_wasm_ol_arity_cap[idx], g_wasm_ol_arity_count[idx]);
     g_wasm_ol_arities[idx][g_wasm_ol_arity_count[idx]++] = arity;
 }
 
@@ -906,7 +1014,7 @@ static void wasm_build_trigger_registry(Node *program) {
             Decorator *d = &st->fn_decl.decorators[di];
             const char *dn = d->name;
             if (!wasm_is_trigger_decorator(dn)) continue;
-            if (g_wasm_trig_count >= WASM_TRIG_MAX) break;
+            W_GROW(g_wasm_trig, g_wasm_trig_cap, g_wasm_trig_count);
             g_wasm_trig[g_wasm_trig_count].name = dn;
             g_wasm_trig[g_wasm_trig_count].fn = st->fn_decl.name ? st->fn_decl.name : "";
             g_wasm_trig[g_wasm_trig_count].duration_ns = 0;
@@ -923,16 +1031,14 @@ static void wasm_build_trigger_registry(Node *program) {
    ident the expr reads gets recorded. When a NODE_ASSIGN writes through
    any of those root idents (including arr[i]= / m.k= forms), every
    matching bind is recomputed and stored back. */
-#define WASM_BIND_MAX 128
-#define WASM_BIND_DEPS_MAX 16
 typedef struct {
     const char *name;         /* bind target name (top-level global) */
     Node       *expr;         /* expression to recompute */
-    const char *deps[WASM_BIND_DEPS_MAX];
-    int         n_deps;
+    const char **deps;
+    int         n_deps, cap_deps;
 } WasmBindEntry;
-static WasmBindEntry g_wasm_binds[WASM_BIND_MAX];
-static int           g_wasm_bind_count = 0;
+static WasmBindEntry *g_wasm_binds;
+static int            g_wasm_bind_count = 0, g_wasm_bind_cap;
 
 static int wasm_bind_dep_seen(WasmBindEntry *e, const char *name) {
     for (int i = 0; i < e->n_deps; i++)
@@ -944,8 +1050,8 @@ static void wasm_bind_collect_idents(Node *n, WasmBindEntry *e) {
     if (!n) return;
     switch (VAL_TAG(n)) {
     case NODE_IDENT:
-        if (n->ident.name && e->n_deps < WASM_BIND_DEPS_MAX &&
-            !wasm_bind_dep_seen(e, n->ident.name)) {
+        if (n->ident.name && !wasm_bind_dep_seen(e, n->ident.name)) {
+            W_GROW(e->deps, e->cap_deps, e->n_deps);
             e->deps[e->n_deps++] = n->ident.name;
         }
         return;
@@ -1149,7 +1255,7 @@ static void wasm_build_bind_registry(Node *program) {
         Node *st = program->program.stmts.items[i];
         if (!st || VAL_TAG(st) != NODE_BIND) continue;
         if (!st->bind_decl.name || !st->bind_decl.expr) continue;
-        if (g_wasm_bind_count >= WASM_BIND_MAX) break;
+        W_GROW(g_wasm_binds, g_wasm_bind_cap, g_wasm_bind_count);
         WasmBindEntry *e = &g_wasm_binds[g_wasm_bind_count++];
         e->name = st->bind_decl.name;
         e->expr = st->bind_decl.expr;
@@ -1226,6 +1332,10 @@ static void emit_null(WasmBuf *code) {
     emit_val_new(code, TAG_NULL, 0);
 }
 
+static void emit_unset(WasmBuf *code) {
+    emit_val_new(code, TAG_UNSET, 0);
+}
+
 /* Emit: create a bool value */
 static void emit_bool_val(WasmBuf *code, int bval) {
     emit_val_new(code, TAG_BOOL, bval ? 1 : 0);
@@ -1266,13 +1376,13 @@ static void wasm_emit_post_main_triggers(WasmBuf *code, LocalMap *locals,
        matches @once @every and is close enough to the multi-fire form
        for the regression tests that gate on the post-decorator state.
        Each user fn name is fired at most once across both buckets. */
-    int delayed_idx[WASM_TRIG_MAX];
+    int *delayed_idx = xs_malloc(sizeof(int) * (size_t)g_wasm_trig_count);
     int n_delayed = 0;
-    int watch_idx[WASM_TRIG_MAX];
+    int *watch_idx = xs_malloc(sizeof(int) * (size_t)g_wasm_trig_count);
     int n_watch = 0;
-    int every_idx[WASM_TRIG_MAX];
+    int *every_idx = xs_malloc(sizeof(int) * (size_t)g_wasm_trig_count);
     int n_every = 0;
-    int seen_fn[WASM_TRIG_MAX];
+    int *seen_fn = xs_malloc(sizeof(int) * (size_t)g_wasm_trig_count);
     int n_seen = 0;
     for (int i = 0; i < g_wasm_trig_count; i++) {
         const char *fn = g_wasm_trig[i].fn;
@@ -1332,6 +1442,10 @@ static void wasm_emit_post_main_triggers(WasmBuf *code, LocalMap *locals,
             buf_byte(code, OP_DROP);
         }
     }
+    free(delayed_idx);
+    free(watch_idx);
+    free(every_idx);
+    free(seen_fn);
     (void)locals;
 }
 
@@ -1419,16 +1533,16 @@ static void patch_block_mutual_refs(Node *block, LocalMap *locals,
     FuncInfo *fis = (FuncInfo*)ctx->fn_infos;
 
     /* Collect names of nested fn-decls in this block. */
-    char *fn_names[64];
+    char **fn_names = xs_malloc(sizeof(char *) * (size_t)(block->block.stmts.len + 1));
     int n_fn_names = 0;
-    for (int i = 0; i < block->block.stmts.len && n_fn_names < 64; i++) {
+    for (int i = 0; i < block->block.stmts.len; i++) {
         Node *s = block->block.stmts.items[i];
         if (s && VAL_TAG(s) == NODE_FN_DECL && s->fn_decl.name &&
             s->fn_decl.name[0]) {
             fn_names[n_fn_names++] = s->fn_decl.name;
         }
     }
-    if (n_fn_names < 2) return;
+    if (n_fn_names < 2) { free(fn_names); return; }
 
     /* For each fn-decl X in this block with captures, for each capture C
        that names a sibling fn-decl Y, emit:
@@ -1438,8 +1552,8 @@ static void patch_block_mutual_refs(Node *block, LocalMap *locals,
     for (int i = 0; i < block->block.stmts.len; i++) {
         Node *s = block->block.stmts.items[i];
         if (!s || VAL_TAG(s) != NODE_FN_DECL || !s->fn_decl.name) continue;
-        int fn_idx = (s->fn_decl.is_generator >> 16) & 0xFFFF;
-        if (fn_idx <= 0 || fn_idx >= MAX_FUNCS) continue;
+        int fn_idx = s->fn_decl.is_generator >> 1;
+        if (fn_idx <= 0 || fn_idx >= ctx->n_fn_infos) continue;
         FuncInfo *fi = &fis[fn_idx];
         if (fi->n_captures == 0) continue;
         int x_local = locals_find(locals, s->fn_decl.name);
@@ -1455,7 +1569,7 @@ static void patch_block_mutual_refs(Node *block, LocalMap *locals,
             int y_local = locals_find(locals, cname);
             if (y_local < 0) continue;
             /* env_of_X = *(X.value + 8) */
-            int env_tmp = locals_add(locals, "__pmrenv");
+            int env_tmp = locals_temp(locals, "__pmrenv");
             emit_local_get(code, x_local);
             emit_i32(code, 8);
             buf_byte(code, OP_I32_ADD);
@@ -1472,11 +1586,13 @@ static void patch_block_mutual_refs(Node *block, LocalMap *locals,
             emit_call(code, RT_MAP_SET);
         }
     }
+    free(fn_names);
 }
 
 static void compile_block(Node *block, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!block) return;
     if (VAL_TAG(block) == NODE_BLOCK) {
+        locals_scope_begin(locals);
         for (int i = 0; i < block->block.stmts.len; i++)
             compile_stmt(block->block.stmts.items[i], code, locals, ctx);
         patch_block_mutual_refs(block, locals, ctx, code);
@@ -1485,6 +1601,7 @@ static void compile_block(Node *block, WasmBuf *code, LocalMap *locals, Compiler
             compile_expr(block->block.expr, code, locals, ctx);
             buf_byte(code, OP_DROP); /* discard expression result in statement context */
         }
+        locals_scope_end(locals);
     } else {
         compile_stmt(block, code, locals, ctx);
     }
@@ -1494,6 +1611,7 @@ static void compile_block(Node *block, WasmBuf *code, LocalMap *locals, Compiler
 static void compile_block_expr(Node *block, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!block) { emit_null(code); return; }
     if (VAL_TAG(block) == NODE_BLOCK) {
+        locals_scope_begin(locals);
         for (int i = 0; i < block->block.stmts.len; i++)
             compile_stmt(block->block.stmts.items[i], code, locals, ctx);
         patch_block_mutual_refs(block, locals, ctx, code);
@@ -1501,6 +1619,7 @@ static void compile_block_expr(Node *block, WasmBuf *code, LocalMap *locals, Com
             compile_expr(block->block.expr, code, locals, ctx);
         else
             emit_null(code);
+        locals_scope_end(locals);
     } else {
         compile_expr(block, code, locals, ctx);
     }
@@ -1588,8 +1707,45 @@ static void emit_struct_field_chain(WasmBuf *code, CompilerCtx *ctx, int obj_loc
     }
 }
 
+/* A field many struct types share would make every access test them
+   all; past a few, the tests go in one helper function per field (and
+   direction) that the accesses call. The helpers are numbered after the
+   user functions and compiled once those are done. */
+typedef struct { char *fname; int is_set; } WasmFieldHelper;
+static WasmFieldHelper *g_wasm_fhelp;
+static int g_wasm_fhelp_n, g_wasm_fhelp_cap, g_wasm_fhelp_base;
+static int g_wasm_fhelp_inline;
+
+static void emit_struct_field_access_inline(WasmBuf *code, CompilerCtx *ctx, int obj_local,
+                                            const char *fname, int val_local);
+
 static void emit_struct_field_access(WasmBuf *code, CompilerCtx *ctx, int obj_local,
                                      const char *fname, int val_local) {
+    int n_types = 0;
+    for (int i = 0; i < ctx->structs->count; i++)
+        for (int k = 0; k < ctx->structs->layouts[i].n_fields; k++)
+            if (strcmp(ctx->structs->layouts[i].fields[k], fname) == 0) { n_types++; break; }
+    if (n_types <= 4 || g_wasm_fhelp_inline || g_wasm_fhelp_base <= 0) {
+        emit_struct_field_access_inline(code, ctx, obj_local, fname, val_local);
+        return;
+    }
+    int is_set = val_local >= 0, h = -1;
+    for (int i = 0; i < g_wasm_fhelp_n; i++)
+        if (g_wasm_fhelp[i].is_set == is_set && strcmp(g_wasm_fhelp[i].fname, fname) == 0) { h = i; break; }
+    if (h < 0) {
+        W_GROW(g_wasm_fhelp, g_wasm_fhelp_cap, g_wasm_fhelp_n);
+        h = g_wasm_fhelp_n++;
+        g_wasm_fhelp[h].fname = xs_strdup(fname);
+        g_wasm_fhelp[h].is_set = is_set;
+    }
+    emit_local_get(code, obj_local);
+    if (is_set) emit_local_get(code, val_local);
+    emit_call(code, g_wasm_fhelp_base + h);
+    if (is_set) buf_byte(code, OP_DROP);
+}
+
+static void emit_struct_field_access_inline(WasmBuf *code, CompilerCtx *ctx, int obj_local,
+                                            const char *fname, int val_local) {
     emit_local_get(code, obj_local);
     emit_call(code, RT_VAL_TAG);
     emit_i32(code, TAG_STRUCT);
@@ -1614,10 +1770,9 @@ static void emit_struct_field_access(WasmBuf *code, CompilerCtx *ctx, int obj_lo
 }
 
 /* class names of the program, for wasm_type_kind */
-#define WASM_MAX_CLASS_NAMES 128
-static char *g_wasm_class_names[WASM_MAX_CLASS_NAMES];
-static Node *g_wasm_class_decls[WASM_MAX_CLASS_NAMES];
-static int g_wasm_n_class_names = 0;
+static char **g_wasm_class_names;
+static Node **g_wasm_class_decls;
+static int g_wasm_n_class_names = 0, g_wasm_class_names_cap, g_wasm_class_decls_cap;
 static int wasm_is_class_name(const char *name) {
     for (int i = 0; i < g_wasm_n_class_names; i++)
         if (strcmp(g_wasm_class_names[i], name) == 0) return 1;
@@ -1713,6 +1868,45 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
 
 /* Calls and operators can raise; check right after them, so the rest
    of the expression (`println(f())` printing f's null) doesn't run. */
+/* Loops being compiled, innermost last. For each: its label, the
+   enclosing loop's br depths where it starts (only the innermost loop's
+   depths are kept in ctx, so these give the way out to outer ones), and
+   the local a `break v` sets when the loop is used as a value. */
+typedef struct { const char *label; int saved_break, saved_continue, bv; } WLoop;
+static WLoop g_wloops[128];
+static int g_wloops_n = 0;
+static int g_wloop_pending_bv = -1;
+static void wloop_push(const char *label, int saved_break, int saved_continue) {
+    if (g_wloops_n < 128) {
+        g_wloops[g_wloops_n].label = label;
+        g_wloops[g_wloops_n].saved_break = saved_break;
+        g_wloops[g_wloops_n].saved_continue = saved_continue;
+        g_wloops[g_wloops_n].bv = g_wloop_pending_bv;
+    }
+    g_wloop_pending_bv = -1;
+    g_wloops_n++;
+}
+static void wloop_pop(void) { if (g_wloops_n > 0) g_wloops_n--; }
+/* the loop a break / continue with this label goes to (-1: none), and
+   the br depths of that loop's break and continue from here */
+static int wloop_target(CompilerCtx *ctx, const char *label, int *db, int *dc) {
+    int n = g_wloops_n < 128 ? g_wloops_n : 128;
+    int k = n - 1;
+    if (label) {
+        while (k >= 0 && !(g_wloops[k].label && strcmp(g_wloops[k].label, label) == 0)) k--;
+    }
+    if (k < 0) return -1;
+    int b = ctx->break_depth, c = ctx->continue_depth;
+    for (int m = n - 1; m > k; m--) {
+        /* from here to just outside loop m is b + 1 levels */
+        int nb = g_wloops[m].saved_break + b + 1;
+        int nc = g_wloops[m].saved_continue + b + 1;
+        b = nb; c = nc;
+    }
+    *db = b; *dc = c;
+    return k;
+}
+
 static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     compile_expr_raw(node, code, locals, ctx);
     if (!node || ctx->no_err_check) return;
@@ -1735,6 +1929,16 @@ static void compile_expr(Node *node, WasmBuf *code, LocalMap *locals, CompilerCt
     }
 }
 
+/* name is a capture of the function being compiled that comes from an
+   enclosing function's own variable (not a top-level one) */
+static int wasm_local_capture(CompilerCtx *ctx, const char *name) {
+    if (!ctx->fn_infos || ctx->cur_fn_idx < 0 || !name) return 0;
+    FuncInfo *fi = &((FuncInfo*)ctx->fn_infos)[ctx->cur_fn_idx];
+    for (int ci = 0; ci < fi->n_captures; ci++)
+        if (fi->cap_local && fi->cap_local[ci] && strcmp(fi->captures[ci], name) == 0) return 1;
+    return 0;
+}
+
 static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!node) {
         emit_null(code);
@@ -1748,7 +1952,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     case NODE_LIT_INT:
         if (node->lit_int.ival > 2147483647LL || node->lit_int.ival < -2147483648LL) {
             /* Past 32 bits: an int cell with the full value at offset 8 */
-            int cell = locals_add(locals, "__i64lit");
+            int cell = locals_temp(locals, "__i64lit");
             emit_int_val(code, (int32_t)(uint32_t)(uint64_t)node->lit_int.ival);
             emit_local_tee(code, cell);
             emit_i32(code, 8);
@@ -1846,7 +2050,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     case NODE_LIT_ARRAY: {
         int n = node->lit_array.elems.len;
         emit_call(code, RT_ARR_NEW);  /* -> arr_ptr */
-        int arr_tmp = locals_add(locals, "__arr");
+        int arr_tmp = locals_temp(locals, "__arr");
         emit_local_set(code, arr_tmp);
         for (int i = 0; i < n; i++) {
             emit_local_get(code, arr_tmp);
@@ -1861,7 +2065,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         int n = node->lit_array.elems.len;
         /* Build as array, then retag as tuple */
         emit_call(code, RT_ARR_NEW);
-        int arr_tmp = locals_add(locals, "__tup");
+        int arr_tmp = locals_temp(locals, "__tup");
         emit_local_set(code, arr_tmp);
         for (int i = 0; i < n; i++) {
             emit_local_get(code, arr_tmp);
@@ -1882,7 +2086,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
 
     case NODE_LIT_MAP: {
         emit_call(code, RT_MAP_NEW);
-        int map_tmp = locals_add(locals, "__map");
+        int map_tmp = locals_temp(locals, "__map");
         emit_local_set(code, map_tmp);
         for (int i = 0; i < node->lit_map.keys.len; i++) {
             Node *mk = node->lit_map.keys.items[i];
@@ -1890,10 +2094,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                and copy each (key, value) into the result. Later entries
                override earlier ones, matching `{...m, d: 4}` semantics. */
             if (mk && VAL_TAG(mk) == NODE_SPREAD) {
-                int sp_tmp = locals_add(locals, "__sp");
-                int dp_tmp = locals_add(locals, "__spdp");
-                int sl_tmp = locals_add(locals, "__spln");
-                int si_tmp = locals_add(locals, "__spi");
+                int sp_tmp = locals_temp(locals, "__sp");
+                int dp_tmp = locals_temp(locals, "__spdp");
+                int sl_tmp = locals_temp(locals, "__spln");
+                int si_tmp = locals_temp(locals, "__spi");
                 compile_expr(mk->spread.expr, code, locals, ctx);
                 emit_local_set(code, sp_tmp);
                 /* dp = sp.payload (map data ptr) */
@@ -1979,13 +2183,17 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     /* ---- Identifiers ---- */
 
     case NODE_IDENT: {
+        if (node->ident.name && strcmp(node->ident.name, XS_MISSING_ARG) == 0) {
+            emit_unset(code);
+            break;
+        }
         int idx = locals_find(locals, node->ident.name);
         if (idx >= 0) {
             /* Tombstone check: `del x` sets the local to the raw 0
                pointer. Reading it after that installs a runtime error
                (so try/catch can recover) and yields null. */
             emit_local_get(code, idx);
-            int v = locals_add(locals, "__lid");
+            int v = locals_temp(locals, "__lid");
             emit_local_tee(code, v);
             buf_byte(code, OP_I32_EQZ);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
@@ -1997,13 +2205,14 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_local_get(code, v);
             buf_byte(code, OP_END);
         } else {
-            /* Top-level binding stored in a WASM global */
-            int gidx = ctx->top_bindings ?
+            /* Top-level binding stored in a WASM global, unless an
+               enclosing function has its own variable of that name */
+            int gidx = ctx->top_bindings && !wasm_local_capture(ctx, node->ident.name) ?
                 top_bindings_find(ctx->top_bindings, node->ident.name) : -1;
             if (gidx >= 0) {
                 /* Same del-tombstone check as the local path. */
                 emit_global_get(code, gidx);
-                int v = locals_add(locals, "__gid");
+                int v = locals_temp(locals, "__gid");
                 emit_local_tee(code, v);
                 buf_byte(code, OP_I32_EQZ);
                 buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
@@ -2045,7 +2254,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 const char *tkind = found_capture ? NULL : wasm_type_kind(ctx, node->ident.name);
                 if (tkind) {
                     /* a type used as a value: prints as <struct Point> */
-                    int tv = locals_add(locals, "__typeval");
+                    int tv = locals_temp(locals, "__typeval");
                     emit_call(code, RT_MAP_NEW);
                     emit_local_set(code, tv);
                     const char *kv[4] = { "__xs_typeval", tkind, "__xs_name", node->ident.name };
@@ -2075,7 +2284,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
 
         /* Short-circuit: and/&&, or/|| - inlined for correctness */
         if (strcmp(op, "and") == 0 || strcmp(op, "&&") == 0) {
-            int tmp_a = locals_add(locals, "__and_a");
+            int tmp_a = locals_temp(locals, "__and_a");
             compile_expr(node->binop.left, code, locals, ctx);
             emit_local_set(code, tmp_a);
             emit_local_get(code, tmp_a);
@@ -2089,7 +2298,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             break;
         }
         if (strcmp(op, "or") == 0 || strcmp(op, "||") == 0) {
-            int tmp_a = locals_add(locals, "__or_a");
+            int tmp_a = locals_temp(locals, "__or_a");
             compile_expr(node->binop.left, code, locals, ctx);
             emit_local_set(code, tmp_a);
             emit_local_get(code, tmp_a);
@@ -2121,7 +2330,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 else if (VAL_TAG(node->binop.right) == NODE_LIT_STRING)
                     tname = node->binop.right->lit_string.sval;
             }
-            int rv = locals_add(locals, "__isv");
+            int rv = locals_temp(locals, "__isv");
             compile_expr(node->binop.left, code, locals, ctx);
             emit_local_set(code, rv);
             int match_tag = -1;
@@ -2144,7 +2353,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_call(code, RT_VAL_TAG);
                 emit_i32(code, match_tag);
                 buf_byte(code, OP_I32_EQ);
-                int t = locals_add(locals, "__ist");
+                int t = locals_temp(locals, "__ist");
                 emit_local_set(code, t);
                 emit_i32(code, TAG_BOOL);
                 emit_local_get(code, t);
@@ -2165,9 +2374,9 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
 
         /* Spaceship: returns -1/0/1 as an int value. */
         if (strcmp(op, "<=>") == 0) {
-            int lv = locals_add(locals, "__sp_l");
-            int rv = locals_add(locals, "__sp_r");
-            int res = locals_add(locals, "__sp_v");
+            int lv = locals_temp(locals, "__sp_l");
+            int rv = locals_temp(locals, "__sp_r");
+            int res = locals_temp(locals, "__sp_v");
             compile_expr(node->binop.left, code, locals, ctx);
             emit_local_set(code, lv);
             compile_expr(node->binop.right, code, locals, ctx);
@@ -2195,6 +2404,34 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_i32(code, TAG_INT);
             emit_local_get(code, res);
             emit_call(code, RT_VAL_NEW);
+            break;
+        }
+
+        /* x in coll: coll.contains(x), with x evaluated first */
+        if (strcmp(op, "in") == 0 || strcmp(op, "not in") == 0) {
+            static int in_seq = 0;
+            char lname[32];
+            snprintf(lname, sizeof lname, "__inx%d", in_seq++);
+            int lv = locals_add(locals, lname);
+            compile_expr(node->binop.left, code, locals, ctx);
+            emit_local_set(code, lv);
+            Node *call = node_new(NODE_METHOD_CALL, node->span);
+            call->method_call.obj = node->binop.right;
+            call->method_call.method = xs_strdup("contains");
+            call->method_call.args = nodelist_new();
+            nodelist_push(&call->method_call.args, mk_ident(lname));
+            compile_expr(call, code, locals, ctx);
+            call->method_call.obj = NULL;
+            node_free(call);
+            if (op[0] == 'n') {
+                int t = locals_temp(locals, "__innot");
+                emit_call(code, RT_VAL_TRUTHY);
+                buf_byte(code, OP_I32_EQZ);
+                emit_local_set(code, t);
+                emit_i32(code, TAG_BOOL);
+                emit_local_get(code, t);
+                emit_call(code, RT_VAL_NEW);
+            }
             break;
         }
 
@@ -2241,10 +2478,13 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
            runtime carries no variant-name string, so we collect every
            known "Err" variant ordinal up front and accept all of them. */
         if (strcmp(op, "?") == 0) {
-            int err_tags[64];
+            int n_vars_all = 1;
+            if (ctx->enums)
+                for (int ei = 0; ei < ctx->enums->count; ei++) n_vars_all += ctx->enums->layouts[ei].n_variants;
+            int *err_tags = xs_malloc(sizeof(int) * (size_t)n_vars_all);
             int n_err = 0;
             if (ctx->enums) {
-                for (int ei = 0; ei < ctx->enums->count && n_err < 64; ei++) {
+                for (int ei = 0; ei < ctx->enums->count; ei++) {
                     EnumLayout *el = &ctx->enums->layouts[ei];
                     for (int vi = 0; vi < el->n_variants; vi++) {
                         if (strcmp(el->variants[vi], "Err") == 0 ||
@@ -2257,8 +2497,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     }
                 }
             }
-            int xv   = locals_add(locals, "__tryv");
-            int xord = locals_add(locals, "__tryo");
+            int xv   = locals_temp(locals, "__tryv");
+            int xord = locals_temp(locals, "__tryo");
             compile_expr(node->unary.expr, code, locals, ctx);
             emit_local_set(code, xv);
             /* ordinal at slot 1 (slot 0 is the printable path string) */
@@ -2267,7 +2507,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_call(code, RT_ARR_GET);
             emit_call(code, RT_VAL_I32);
             emit_local_set(code, xord);
-            int is_err = locals_add(locals, "__tryie");
+            int is_err = locals_temp(locals, "__tryie");
             emit_i32(code, 0);
             emit_local_set(code, is_err);
             for (int k = 0; k < n_err; k++) {
@@ -2278,6 +2518,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 buf_byte(code, OP_I32_OR);
                 emit_local_set(code, is_err);
             }
+            free(err_tags);
             emit_local_get(code, is_err);
             buf_byte(code, OP_IF);
             buf_byte(code, WASM_TYPE_I32);
@@ -2318,10 +2559,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             const char *target = node->assign.target->ident.name;
             /* Top-level binding -> route through the WASM global so
                every function sees the same storage. */
-            int gidx = ctx->top_bindings ?
+            int gidx = ctx->top_bindings && !wasm_local_capture(ctx, target) ?
                 top_bindings_find(ctx->top_bindings, target) : -1;
             if (gidx >= 0 && locals_find(locals, target) < 0) {
-                int val_tmp = locals_add(locals, "__gasn");
+                int val_tmp = locals_temp(locals, "__gasn");
                 const char *op = node->assign.op;
                 if (strcmp(op, "=") == 0) {
                     compile_expr(node->assign.value, code, locals, ctx);
@@ -2360,7 +2601,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 if (env_idx >= 0) {
                     /* compute new value first (compound ops fold the old
                        value in) and stash it; then write env[name] = v */
-                    int val_tmp = locals_add(locals, "__capw");
+                    int val_tmp = locals_temp(locals, "__capw");
                     const char *op = node->assign.op;
                     if (strcmp(op, "=") == 0) {
                         compile_expr(node->assign.value, code, locals, ctx);
@@ -2426,7 +2667,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             wasm_emit_bind_notify_for_root(__bind_root, code, locals, ctx);
         } else if (node->assign.target && VAL_TAG(node->assign.target) == NODE_INDEX) {
             /* array/map index assignment: obj[idx] = val */
-            int val_tmp = locals_add(locals, "__iasn");
+            int val_tmp = locals_temp(locals, "__iasn");
             compile_expr(node->assign.value, code, locals, ctx);
             emit_local_set(code, val_tmp);
             compile_expr(node->assign.target->index.obj, code, locals, ctx);
@@ -2438,11 +2679,11 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_local_get(code, val_tmp);
         } else if (node->assign.target && VAL_TAG(node->assign.target) == NODE_FIELD) {
             /* field assignment: obj.name = val */
-            int val_tmp = locals_add(locals, "__fasn");
+            int val_tmp = locals_temp(locals, "__fasn");
             compile_expr(node->assign.value, code, locals, ctx);
             emit_local_set(code, val_tmp);
             const char *fname = node->assign.target->field.name;
-            int obj_tmp = locals_add(locals, "__fobj");
+            int obj_tmp = locals_temp(locals, "__fobj");
             compile_expr(node->assign.target->field.obj, code, locals, ctx);
             emit_local_set(code, obj_tmp);
             emit_struct_field_access(code, ctx, obj_tmp, fname, val_tmp);
@@ -2455,7 +2696,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                tuple ensures swap semantics work even when the LHS and RHS
                share names. */
             Node *tup = node->assign.target;
-            int rhs_tmp = locals_add(locals, "__tassgn");
+            int rhs_tmp = locals_temp(locals, "__tassgn");
             compile_expr(node->assign.value, code, locals, ctx);
             emit_local_set(code, rhs_tmp);
 
@@ -2497,6 +2738,14 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     /* ---- Function calls ---- */
 
     case NODE_CALL: {
+        /* a jump out of a try: errors here aren't routed by a handler
+           stack, so there's nothing to take down */
+        if (node->call.callee && VAL_TAG(node->call.callee) == NODE_IDENT &&
+            node->call.callee->ident.name &&
+            strcmp(node->call.callee->ident.name, XS_LEAVE_TRY) == 0) {
+            emit_null(code);
+            break;
+        }
         Node *callee = node->call.callee;
         int nargs = node->call.args.len;
 
@@ -2515,7 +2764,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 char ctagged[600];
                 snprintf(ctagged, sizeof(ctagged), "\x1e\x01\x1e%s", vpath);
                 emit_call(code, RT_ARR_NEW);
-                int arr_tmp = locals_add(locals, "__ector");
+                int arr_tmp = locals_temp(locals, "__ector");
                 emit_local_set(code, arr_tmp);
                 /* slot 0 = marker + path string */
                 emit_local_get(code, arr_tmp);
@@ -2544,27 +2793,38 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             const char *name = callee->ident.name;
 
             /* println(args...) */
-            if (strcmp(name, "println") == 0) {
-                for (int i = 0; i < nargs; i++) {
+            if (strcmp(name, "println") == 0 || strcmp(name, "print") == 0) {
+                /* every argument first; then, unless one of them raised,
+                   the printing: nothing comes out half-printed */
+                int line = name[5] == 'l';
+                int *argl = xs_malloc(sizeof(int) * (size_t)(nargs + 1));
+                int na = nargs;
+                static int print_seq = 0;
+                int ps = print_seq++;
+                for (int i = 0; i < na; i++) {
+                    char ln[40];
+                    (void)ln; (void)ps;
+                    argl[i] = locals_temp(locals, "__pa");
                     compile_expr(node->call.args.items[i], code, locals, ctx);
+                    emit_local_set(code, argl[i]);
+                }
+                emit_global_get(code, GLOBAL_ERR_FLAG);
+                buf_byte(code, OP_I32_EQZ);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_VOID);
+                for (int i = 0; i < na; i++) {
+                    emit_local_get(code, argl[i]);
                     emit_call(code, RT_PRINT_VAL);
-                    if (i < nargs - 1) {
+                    if (i < na - 1) {
                         int slen = 0;
                         int off = strtab_add_with_len(ctx->strtab, " ", &slen);
                         emit_str_val(code, off, slen);
                         emit_call(code, RT_PRINT_VAL);
                     }
                 }
-                emit_call(code, RT_PRINT_NEWLINE);
+                if (line) emit_call(code, RT_PRINT_NEWLINE);
+                buf_byte(code, OP_END);
                 emit_null(code);
-                break;
-            }
-            if (strcmp(name, "print") == 0) {
-                for (int i = 0; i < nargs; i++) {
-                    compile_expr(node->call.args.items[i], code, locals, ctx);
-                    emit_call(code, RT_PRINT_VAL);
-                }
-                emit_null(code);
+                free(argl);
                 break;
             }
             if (strcmp(name, "str") == 0 && nargs >= 1) {
@@ -2584,8 +2844,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                error while the deferred closures run, then put it back */
             if (strcmp(name, "__xs_f2i") == 0 && nargs == 1) {
                 /* truncate a float below 2^63 to an int cell */
-                int fv = locals_add(locals, "__f2i");
-                int cell = locals_add(locals, "__f2ic");
+                int fv = locals_temp(locals, "__f2i");
+                int cell = locals_temp(locals, "__f2ic");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
                 emit_local_set(code, fv);
                 emit_i32(code, TAG_INT);
@@ -2603,8 +2863,95 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_local_get(code, cell);
                 break;
             }
+            if (strcmp(name, "__xs_f2bits") == 0 && nargs == 1) {
+                /* the 64 bits of a float, as an int (methods.c) */
+                int fv = locals_temp(locals, "__f2bv");
+                int cell = locals_temp(locals, "__f2bc");
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_local_set(code, fv);
+                emit_i32(code, TAG_INT);
+                emit_local_get(code, fv);
+                emit_call(code, RT_VAL_F64);
+                buf_byte(code, 0xBD);
+                buf_byte(code, 0xA7); /* i32.wrap_i64 */
+                emit_call(code, RT_VAL_NEW);
+                emit_local_tee(code, cell);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                emit_local_get(code, fv);
+                emit_call(code, RT_VAL_F64);
+                buf_byte(code, 0xBD);
+                buf_byte(code, OP_I64_STORE); buf_leb128_u(code, 3); buf_leb128_u(code, 0);
+                emit_local_get(code, cell);
+                break;
+            }
+            if (strcmp(name, "__xs_bits2f") == 0 && nargs == 1) {
+                /* the float with these 64 bits (an int below 2^63) */
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                buf_byte(code, OP_I64_LOAD); buf_leb128_u(code, 3); buf_leb128_u(code, 0);
+                buf_byte(code, 0xBF); /* f64.reinterpret_i64 */
+                emit_call(code, RT_VAL_NEW_F64);
+                break;
+            }
+            if (strcmp(name, "__xs_b2s") == 0 && nargs == 1) {
+                /* the string of an array of byte values (methods.c) */
+                int dp = locals_temp(locals, "__b2dp");
+                int n = locals_temp(locals, "__b2n");
+                int buf = locals_temp(locals, "__b2buf");
+                int k = locals_temp(locals, "__b2k");
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_call(code, RT_VAL_I32);
+                emit_local_tee(code, dp);
+                emit_i32(code, 4); buf_byte(code, OP_I32_ADD);
+                buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+                emit_local_tee(code, n);
+                emit_i32(code, 1); buf_byte(code, OP_I32_ADD);
+                emit_call(code, RT_ALLOC);
+                emit_local_set(code, buf);
+                emit_i32(code, 0);
+                emit_local_set(code, k);
+                buf_byte(code, OP_BLOCK); buf_byte(code, WASM_TYPE_VOID);
+                buf_byte(code, OP_LOOP); buf_byte(code, WASM_TYPE_VOID);
+                emit_local_get(code, k);
+                emit_local_get(code, n);
+                buf_byte(code, OP_I32_GE_S);
+                buf_byte(code, OP_BR_IF); buf_leb128_u(code, 1);
+                emit_local_get(code, buf);
+                emit_local_get(code, k);
+                buf_byte(code, OP_I32_ADD);
+                emit_local_get(code, dp);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                emit_local_get(code, k);
+                emit_i32(code, 4); buf_byte(code, OP_I32_MUL);
+                buf_byte(code, OP_I32_ADD);
+                buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+                emit_call(code, RT_VAL_I32);
+                buf_byte(code, OP_I32_STORE8); buf_leb128_u(code, 0); buf_leb128_u(code, 0);
+                emit_local_get(code, k);
+                emit_i32(code, 1); buf_byte(code, OP_I32_ADD);
+                emit_local_set(code, k);
+                buf_byte(code, OP_BR); buf_leb128_u(code, 0);
+                buf_byte(code, OP_END); buf_byte(code, OP_END);
+                emit_local_get(code, buf);
+                emit_local_get(code, n);
+                buf_byte(code, OP_I32_ADD);
+                emit_i32(code, 0);
+                buf_byte(code, OP_I32_STORE8); buf_leb128_u(code, 0); buf_leb128_u(code, 0);
+                emit_local_get(code, buf);
+                emit_local_get(code, n);
+                emit_call(code, RT_STR_NEW);
+                break;
+            }
+            if (strcmp(name, "__xs_libm") == 0 && nargs == 2) {
+                /* the only C library function wasm has an instruction for */
+                compile_expr(node->call.args.items[1], code, locals, ctx);
+                emit_call(code, RT_VAL_F64);
+                buf_byte(code, 0x9F); /* f64.sqrt */
+                emit_call(code, RT_VAL_NEW_F64);
+                break;
+            }
             if (strcmp(name, "__xs_bi_from_str") == 0 && nargs == 1) {
-                int sv = locals_add(locals, "__bis");
+                int sv = locals_temp(locals, "__bis");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
                 emit_local_tee(code, sv);
                 emit_call(code, RT_VAL_I32);
@@ -2628,7 +2975,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 break;
             }
             if (strcmp(name, "__xs_err_rethrow") == 0 && nargs == 1) {
-                int hv = locals_add(locals, "__errh");
+                int hv = locals_temp(locals, "__errh");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
                 emit_local_tee(code, hv);
                 emit_call(code, RT_VAL_TAG);
@@ -2668,7 +3015,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             if (strcmp(name, "float") == 0 && nargs >= 1) {
                 /* ints and bools become floats; floats and anything else
                    pass through as before */
-                int fv = locals_add(locals, "__fltv");
+                int fv = locals_temp(locals, "__fltv");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
                 emit_local_tee(code, fv);
                 emit_call(code, RT_VAL_TAG);
@@ -2710,11 +3057,19 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                the producer always populates the queue before the consumer
                reads. Optional buffer-size argument is ignored. */
             if (strcmp(name, "channel") == 0) {
+                /* an array, marked in the cell's spare word so type()
+                   can tell */
+                int cv = locals_temp(locals, "__chv");
                 emit_call(code, RT_ARR_NEW);
+                emit_local_tee(code, cv);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                emit_i32(code, WASM_CHAN_MARK);
+                buf_byte(code, OP_I32_STORE); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
                 for (int i = 0; i < nargs; i++) {
                     compile_expr(node->call.args.items[i], code, locals, ctx);
                     buf_byte(code, OP_DROP);
                 }
+                emit_local_get(code, cv);
                 break;
             }
             /* exit(code): terminate the module. Routed straight to
@@ -2732,18 +3087,61 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 buf_byte(code, OP_UNREACHABLE);
                 break;
             }
-            if (strcmp(name, "type") == 0 && nargs >= 1) {
+            if ((strcmp(name, "type") == 0 || strcmp(name, "typeof") == 0) && nargs >= 1) {
                 /* the type name: int / str / ... or a struct, class or
-                   enum by name, as the interp / vm report it */
+                   enum by name, as the interp / vm report it; a
+                   generator here is a map holding its items */
+                int tv = locals_temp(locals, "__tyv");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_local_tee(code, tv);
+                emit_call(code, RT_VAL_TAG);
+                emit_i32(code, TAG_MAP);
+                buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+                emit_local_get(code, tv);
+                {
+                    int kl = 0;
+                    int koff = strtab_add_with_len(ctx->strtab, "__items", &kl);
+                    emit_str_val(code, koff, kl);
+                }
+                emit_call(code, RT_MAP_GET);
+                emit_call(code, RT_VAL_TAG);
+                emit_i32(code, TAG_NULL);
+                buf_byte(code, OP_I32_NE);
+                buf_byte(code, OP_ELSE);
+                emit_i32(code, 0);
+                buf_byte(code, OP_END);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+                {
+                    int gl = 0;
+                    int goff = strtab_add_with_len(ctx->strtab, "generator", &gl);
+                    emit_str_val(code, goff, gl);
+                }
+                buf_byte(code, OP_ELSE);
+                emit_local_get(code, tv);
+                emit_call(code, RT_VAL_TAG);
+                emit_i32(code, TAG_ARRAY);
+                buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+                emit_local_get(code, tv);
+                emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+                buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+                emit_i32(code, WASM_CHAN_MARK);
+                buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_ELSE);
+                emit_i32(code, 0);
+                buf_byte(code, OP_END);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+                {
+                    int cl = 0;
+                    int coff = strtab_add_with_len(ctx->strtab, "channel", &cl);
+                    emit_str_val(code, coff, cl);
+                }
+                buf_byte(code, OP_ELSE);
+                emit_local_get(code, tv);
                 emit_call(code, RT_TYPE_NAME);
-                break;
-            }
-            if (strcmp(name, "typeof") == 0 && nargs >= 1) {
-                /* the type name: int / str / ... or a struct, class or
-                   enum by name, as the interp / vm report it */
-                compile_expr(node->call.args.items[0], code, locals, ctx);
-                emit_call(code, RT_TYPE_NAME);
+                buf_byte(code, OP_END);
+                buf_byte(code, OP_END);
                 break;
             }
             if (strcmp(name, "assert") == 0 && nargs >= 1) {
@@ -2845,7 +3243,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             if (strcmp(name, "__trigger_registry_name") == 0 && nargs >= 1) {
                 /* Compile-time-known registry: emit a small switch on
                    the integer index. Out-of-range returns null. */
-                int idx_local = locals_add(locals, "__trigi");
+                int idx_local = locals_temp(locals, "__trigi");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
                 emit_call(code, RT_VAL_I32);
                 emit_local_set(code, idx_local);
@@ -2875,7 +3273,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 break;
             }
             if (strcmp(name, "__trigger_registry_fn") == 0 && nargs >= 1) {
-                int idx_local = locals_add(locals, "__trigfi");
+                int idx_local = locals_temp(locals, "__trigfi");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
                 emit_call(code, RT_VAL_I32);
                 emit_local_set(code, idx_local);
@@ -2967,9 +3365,9 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                         compile_expr(node->call.args.items[i], code, locals, ctx);
                         buf_byte(code, OP_DROP);
                     }
-                    /* Pad missing trailing args with null. */
+                    /* the ones not passed: the callee fills in its defaults */
                     for (int i = passed; i < emit_count; i++)
-                        emit_null(code);
+                        emit_unset(code);
                     emit_call(code, USER_FUNC_BASE + fidx);
                     break;
                 }
@@ -2982,7 +3380,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             if (is_capture_call) {
                 int env_idx = locals_find(locals, "__env");
                 if (env_idx >= 0) {
-                    int cv_local = locals_add(locals, "__capcv");
+                    int cv_local = locals_temp(locals, "__capcv");
                     emit_local_get(code, env_idx);
                     int kl = 0;
                     int koff = strtab_add_with_len(ctx->strtab, name, &kl);
@@ -2990,7 +3388,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     emit_call(code, RT_MAP_GET);
                     emit_local_set(code, cv_local);
 
-                    int env_local = locals_add(locals, "__capenv");
+                    int env_local = locals_temp(locals, "__capenv");
                     emit_local_get(code, cv_local);
                     emit_i32(code, 8);
                     buf_byte(code, OP_I32_ADD);
@@ -3030,7 +3428,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     StructLayout *sl = &ctx->structs->layouts[si];
                     /* Create a map to hold fields */
                     emit_call(code, RT_MAP_NEW);
-                    int stmp = locals_add(locals, "__sinit");
+                    int stmp = locals_temp(locals, "__sinit");
                     emit_local_set(code, stmp);
                     /* Stash __class so multi-impl method dispatch through
                        a fn parameter (g.hi() in the test) can pick the
@@ -3100,7 +3498,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                         /* Create a map as the instance, store __class so
                            runtime dispatch by class name works. */
                         emit_call(code, RT_MAP_NEW);
-                        int ctmp = locals_add(locals, "__cinst");
+                        int ctmp = locals_temp(locals, "__cinst");
                         emit_local_set(code, ctmp);
                         emit_local_get(code, ctmp);
                         {
@@ -3155,7 +3553,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             int local_idx = locals_find(locals, name);
             if (local_idx >= 0) {
                 /* Check for closure: if extra field (offset 8) is non-zero, it's a closure env */
-                int env_local = locals_add(locals, "__callenv");
+                int env_local = locals_temp(locals, "__callenv");
                 emit_local_get(code, local_idx);
                 emit_i32(code, 8);
                 buf_byte(code, OP_I32_ADD);
@@ -3195,10 +3593,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             int gidx = ctx->top_bindings ?
                 top_bindings_find(ctx->top_bindings, name) : -1;
             if (gidx >= 0) {
-                int cv_local = locals_add(locals, "__gcv");
+                int cv_local = locals_temp(locals, "__gcv");
                 emit_global_get(code, gidx);
                 emit_local_set(code, cv_local);
-                int env_local = locals_add(locals, "__gcenv");
+                int env_local = locals_temp(locals, "__gcenv");
                 emit_local_get(code, cv_local);
                 emit_i32(code, 8);
                 buf_byte(code, OP_I32_ADD);
@@ -3244,10 +3642,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
            field, then take the closure branch (extra arg) or the plain
            branch like the named path does. Without this the indirect
            call typed off `nargs`, but a closure expects `nargs+1`. */
-        int cv_local = locals_add(locals, "__icv");
+        int cv_local = locals_temp(locals, "__icv");
         compile_expr(callee, code, locals, ctx);
         emit_local_set(code, cv_local);
-        int env_local = locals_add(locals, "__icenv");
+        int env_local = locals_temp(locals, "__icenv");
         emit_local_get(code, cv_local);
         emit_i32(code, 8);
         buf_byte(code, OP_I32_ADD);
@@ -3295,6 +3693,33 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             }
         }
 
+        /* Type.method(...): called through its type, a method that takes
+           self gets it as the first argument; one that doesn't (a static
+           fn) gets the arguments as they are */
+        if (ctx->methods && node->method_call.obj &&
+            VAL_TAG(node->method_call.obj) == NODE_IDENT &&
+            locals_find(locals, node->method_call.obj->ident.name) < 0 &&
+            (wasm_is_class_name(node->method_call.obj->ident.name) ||
+             struct_layouts_find(ctx->structs, node->method_call.obj->ident.name) >= 0)) {
+            const char *tn = node->method_call.obj->ident.name;
+            MethodEntry *e = NULL;
+            for (int k = 0; k < ctx->methods->count; k++) {
+                MethodEntry *m = &ctx->methods->items[k];
+                if (m->struct_name && strcmp(m->struct_name, tn) == 0 &&
+                    strcmp(m->method_name, method) == 0) { e = m; break; }
+            }
+            if (e) {
+                int want = e->n_params;
+                for (int i = 0; i < nargs; i++) {
+                    compile_expr(node->method_call.args.items[i], code, locals, ctx);
+                    if (i >= want) buf_byte(code, OP_DROP);
+                }
+                for (int i = nargs; i < want; i++) emit_unset(code);
+                emit_call(code, USER_FUNC_BASE + e->fn_idx);
+                break;
+            }
+        }
+
         /* Check user-defined methods. Multiple impls of the same method
            name need runtime dispatch by the receiver's struct tag (or
            class instance type, stored alongside the value). A single
@@ -3330,7 +3755,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     compile_expr(node->method_call.args.items[i], code, locals, ctx);
                     if (i >= want) buf_byte(code, OP_DROP);
                 }
-                for (int i = nargs; i < want; i++) emit_null(code);
+                for (int i = nargs; i < want; i++) emit_unset(code);
                 emit_call(code, USER_FUNC_BASE + only->fn_idx);
                 break;
             }
@@ -3348,8 +3773,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 compile_expr(node->method_call.obj, code, locals, ctx);
                 emit_local_set(code, recv_local);
                 /* Stash args in locals so each branch reuses them */
-                int arg_locals[16];
-                for (int i = 0; i < nargs && i < 16; i++) {
+                int *arg_locals = xs_malloc(sizeof(int) * (size_t)(nargs + 1));
+                for (int i = 0; i < nargs; i++) {
                     snprintf(arg_name, sizeof arg_name, "__marg%d_%d", mid, i);
                     arg_locals[i] = locals_add(locals, arg_name);
                     compile_expr(node->method_call.args.items[i], code, locals, ctx);
@@ -3359,8 +3784,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                    For TAG_STRUCT: data_ptr + 4 -> str val.
                    For TAG_MAP (class instance): map_get(recv, "__class").
                    For others: null. The first match wins. */
-                int rname_local = locals_add(locals, "__mrnm");
-                int tag_local = locals_add(locals, "__mtag");
+                int rname_local = locals_temp(locals, "__mrnm");
+                int tag_local = locals_temp(locals, "__mtag");
                 emit_local_get(code, recv_local);
                 emit_call(code, RT_VAL_TAG);
                 emit_local_set(code, tag_local);
@@ -3393,18 +3818,15 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_local_set(code, rname_local);
 
                 /* Build a chain of `if rname == "X" then call X__method else ...` */
-                MethodEntry *defaults[16] = {0};
+                MethodEntry **defaults = xs_malloc(sizeof(MethodEntry *) * (size_t)(ctx->methods->count + 1));
+                MethodEntry **concretes = xs_malloc(sizeof(MethodEntry *) * (size_t)(ctx->methods->count + 1));
                 int n_defaults = 0;
                 int n_concrete = 0;
-                MethodEntry *concretes[16];
                 for (int k = 0; k < ctx->methods->count; k++) {
                     MethodEntry *e = &ctx->methods->items[k];
                     if (strcmp(e->method_name, method) != 0) continue;
-                    if (e->struct_name) {
-                        if (n_concrete < 16) concretes[n_concrete++] = e;
-                    } else {
-                        if (n_defaults < 16) defaults[n_defaults++] = e;
-                    }
+                    if (e->struct_name) concretes[n_concrete++] = e;
+                    else defaults[n_defaults++] = e;
                 }
                 /* Open if/else chain for each concrete impl */
                 int open = 0;
@@ -3420,8 +3842,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     if (wasm_method_takes_self(ctx, e->fn_idx)) emit_local_get(code, recv_local);
                     int want = wasm_method_args(ctx, e);
                     for (int i = 0; i < want; i++) {
-                        if (i < nargs && i < 16) emit_local_get(code, arg_locals[i]);
-                        else emit_null(code);
+                        if (i < nargs) emit_local_get(code, arg_locals[i]);
+                        else emit_unset(code);
                     }
                     emit_call(code, USER_FUNC_BASE + e->fn_idx);
                     buf_byte(code, OP_ELSE);
@@ -3432,8 +3854,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     if (wasm_method_takes_self(ctx, defaults[0]->fn_idx)) emit_local_get(code, recv_local);
                     int want = wasm_method_args(ctx, defaults[0]);
                     for (int i = 0; i < want; i++) {
-                        if (i < nargs && i < 16) emit_local_get(code, arg_locals[i]);
-                        else emit_null(code);
+                        if (i < nargs) emit_local_get(code, arg_locals[i]);
+                        else emit_unset(code);
                     }
                     emit_call(code, USER_FUNC_BASE + defaults[0]->fn_idx);
                 } else if (look) {
@@ -3443,7 +3865,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     call->method_call.obj = id;
                     call->method_call.method = xs_strdup(method);
                     call->method_call.args = nodelist_new();
-                    for (int i = 0; i < nargs && i < 16; i++) {
+                    for (int i = 0; i < nargs; i++) {
                         snprintf(arg_name, sizeof arg_name, "__marg%d_%d", mid, i);
                         Node *a = node_new(NODE_IDENT, span_zero());
                         a->ident.name = xs_strdup(arg_name);
@@ -3456,12 +3878,24 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                     emit_null(code);
                 }
                 for (int k = 0; k < open; k++) buf_byte(code, OP_END);
+                free(arg_locals);
+                free(defaults);
+                free(concretes);
                 break;
             }
         }
         /* Fallback: lookup by bare name (legacy code paths). */
         {
             int fidx = funcs_find(ctx->funcs, method);
+            /* only a method compiled under its bare name (self first);
+               a plain fn of that name isn't a method of the value */
+            if (fidx >= 0 && ctx->fn_infos) {
+                Node *fn = ((FuncInfo*)ctx->fn_infos)[fidx].node;
+                if (!fn || VAL_TAG(fn) != NODE_FN_DECL || fn->fn_decl.params.len == 0 ||
+                    !fn->fn_decl.params.items[0].name ||
+                    strcmp(fn->fn_decl.params.items[0].name, "self") != 0)
+                    fidx = -1;
+            }
             if (fidx >= 0) {
                 /* Call with obj as first arg (self) */
                 compile_expr(node->method_call.obj, code, locals, ctx);
@@ -3492,14 +3926,21 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_null(code);
             break;
         }
+        if (strcmp(method, "close") == 0 && nargs == 0) {
+            /* tasks run in turn here: by now every send has happened */
+            compile_expr(node->method_call.obj, code, locals, ctx);
+            buf_byte(code, OP_DROP);
+            emit_null(code);
+            break;
+        }
         if (strcmp(method, "recv") == 0 && nargs == 0) {
             /* shift the head: read item[0], shift the rest down, decrement
                len. payload layout: [cap, len, slot0, slot1, ...]. */
-            int rv  = locals_add(locals, "__rcv");
-            int dp  = locals_add(locals, "__rcdp");
-            int len = locals_add(locals, "__rclen");
-            int res = locals_add(locals, "__rcres");
-            int i   = locals_add(locals, "__rci");
+            int rv  = locals_temp(locals, "__rcv");
+            int dp  = locals_temp(locals, "__rcdp");
+            int len = locals_temp(locals, "__rclen");
+            int res = locals_temp(locals, "__rcres");
+            int i   = locals_temp(locals, "__rci");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_tee(code, rv);
             emit_call(code, RT_VAL_I32);
@@ -3575,10 +4016,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                arrays. Array payload layout: [cap, len, slot0, slot1, ...]
                where each slot holds a Value*. RT_ARR_LEN already knows
                to read dp + 4. */
-            int rv = locals_add(locals, "__popv");
-            int dp = locals_add(locals, "__popdp");
-            int len = locals_add(locals, "__poplen");
-            int res = locals_add(locals, "__popr");
+            int rv = locals_temp(locals, "__popv");
+            int dp = locals_temp(locals, "__popdp");
+            int len = locals_temp(locals, "__poplen");
+            int res = locals_temp(locals, "__popr");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_tee(code, rv);
             emit_call(code, RT_VAL_I32);
@@ -3621,12 +4062,12 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         if (strcmp(method, "upper") == 0) {
             /* String upper: copy string, convert a-z to A-Z */
             compile_expr(node->method_call.obj, code, locals, ctx);
-            int sv = locals_add(locals, "__ustr");
+            int sv = locals_temp(locals, "__ustr");
             emit_local_set(code, sv);
             /* Get data ptr and length */
             emit_local_get(code, sv);
             emit_call(code, RT_VAL_I32);
-            int sp = locals_add(locals, "__usrc");
+            int sp = locals_temp(locals, "__usrc");
             emit_local_set(code, sp);
             emit_local_get(code, sv);
             emit_i32(code, 8);
@@ -3634,18 +4075,18 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_I32_LOAD);
             buf_leb128_u(code, 2);
             buf_leb128_u(code, 0);
-            int slen = locals_add(locals, "__ulen");
+            int slen = locals_temp(locals, "__ulen");
             emit_local_set(code, slen);
             /* Allocate new buffer */
             emit_local_get(code, slen);
             emit_i32(code, 1);
             buf_byte(code, OP_I32_ADD);
             emit_call(code, RT_ALLOC);
-            int dp = locals_add(locals, "__udst");
+            int dp = locals_temp(locals, "__udst");
             emit_local_set(code, dp);
             /* Loop: copy and convert */
             emit_i32(code, 0);
-            int ui = locals_add(locals, "__ui");
+            int ui = locals_temp(locals, "__ui");
             emit_local_set(code, ui);
             buf_byte(code, OP_BLOCK); buf_byte(code, WASM_TYPE_VOID);
             buf_byte(code, OP_LOOP); buf_byte(code, WASM_TYPE_VOID);
@@ -3660,7 +4101,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_I32_LOAD8_U);
             buf_leb128_u(code, 0);
             buf_leb128_u(code, 0);
-            int ch = locals_add(locals, "__uch");
+            int ch = locals_temp(locals, "__uch");
             emit_local_set(code, ch);
             /* If a-z, subtract 32 */
             emit_local_get(code, ch);
@@ -3720,9 +4161,9 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             /* contains(x): strings -> substring search; ranges -> arithmetic
                membership; arrays -> linear scan with value-equality (also
                accepts a predicate fn). */
-            int rv = locals_add(locals, "__cnv");
-            int tg = locals_add(locals, "__cntag");
-            int needle = locals_add(locals, "__cnn");
+            int rv = locals_temp(locals, "__cnv");
+            int tg = locals_temp(locals, "__cntag");
+            int needle = locals_temp(locals, "__cnn");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, rv);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -3736,12 +4177,12 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_I32_EQ);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
             {
-                int dp = locals_add(locals, "__cndp");
-                int s = locals_add(locals, "__cns");
-                int e = locals_add(locals, "__cne");
-                int inc = locals_add(locals, "__cni");
-                int n = locals_add(locals, "__cnix");
-                int ok = locals_add(locals, "__cnok");
+                int dp = locals_temp(locals, "__cndp");
+                int s = locals_temp(locals, "__cns");
+                int e = locals_temp(locals, "__cne");
+                int inc = locals_temp(locals, "__cni");
+                int n = locals_temp(locals, "__cnix");
+                int ok = locals_temp(locals, "__cnok");
                 emit_local_get(code, rv);
                 emit_call(code, RT_VAL_I32);
                 emit_local_set(code, dp);
@@ -3797,11 +4238,11 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_I32_OR);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
             {
-                int len = locals_add(locals, "__cnlen");
-                int j = locals_add(locals, "__cnj");
-                int el = locals_add(locals, "__cnel");
-                int hit = locals_add(locals, "__cnhit");
-                int isfn = locals_add(locals, "__cnisfn");
+                int len = locals_temp(locals, "__cnlen");
+                int j = locals_temp(locals, "__cnj");
+                int el = locals_temp(locals, "__cnel");
+                int hit = locals_temp(locals, "__cnhit");
+                int isfn = locals_temp(locals, "__cnisfn");
                 emit_local_get(code, rv);
                 emit_call(code, RT_ARR_LEN);
                 emit_local_set(code, len);
@@ -3860,10 +4301,19 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_call(code, RT_VAL_NEW);
             }
             buf_byte(code, OP_ELSE);
-            /* fall through to string contains */
+            /* a map has its keys; anything else is a string search */
+            emit_local_get(code, tg);
+            emit_i32(code, TAG_MAP);
+            buf_byte(code, OP_I32_EQ);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+            emit_local_get(code, rv);
+            emit_local_get(code, needle);
+            emit_call(code, RT_MAP_HAS);
+            buf_byte(code, OP_ELSE);
             emit_local_get(code, rv);
             emit_local_get(code, needle);
             emit_call(code, RT_STR_CONTAINS);
+            buf_byte(code, OP_END);
             buf_byte(code, OP_END);
             buf_byte(code, OP_END);
             break;
@@ -3975,13 +4425,13 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             /* arr.sort(fn(a,b)) -> in-place insertion sort using the
                user comparator. Returns the same array. The runtime
                natives mutate-and-return; mirror that. */
-            int src = locals_add(locals, "__srt_src");
-            int fn  = locals_add(locals, "__srt_fn");
-            int len = locals_add(locals, "__srt_len");
-            int i   = locals_add(locals, "__srt_i");
-            int j   = locals_add(locals, "__srt_j");
-            int a   = locals_add(locals, "__srt_a");
-            int b   = locals_add(locals, "__srt_b");
+            int src = locals_temp(locals, "__srt_src");
+            int fn  = locals_temp(locals, "__srt_fn");
+            int len = locals_temp(locals, "__srt_len");
+            int i   = locals_temp(locals, "__srt_i");
+            int j   = locals_temp(locals, "__srt_j");
+            int a   = locals_temp(locals, "__srt_a");
+            int b   = locals_temp(locals, "__srt_b");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -4070,13 +4520,13 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             /* One-deep flatten: for each element, if it's an array, push
                its members; otherwise push the element directly. Mirrors
                interp + vm semantics. */
-            int src = locals_add(locals, "__flt_src");
-            int out = locals_add(locals, "__flt_out");
-            int len = locals_add(locals, "__flt_len");
-            int j   = locals_add(locals, "__flt_j");
-            int el  = locals_add(locals, "__flt_e");
-            int slen = locals_add(locals, "__flt_sln");
-            int sj  = locals_add(locals, "__flt_sj");
+            int src = locals_temp(locals, "__flt_src");
+            int out = locals_temp(locals, "__flt_out");
+            int len = locals_temp(locals, "__flt_len");
+            int j   = locals_temp(locals, "__flt_j");
+            int el  = locals_temp(locals, "__flt_e");
+            int slen = locals_temp(locals, "__flt_sln");
+            int sj  = locals_temp(locals, "__flt_sj");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             emit_call(code, RT_ARR_NEW);
@@ -4204,14 +4654,14 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
            already walk the map's slot order, so the resulting tuples
            come out in the same insertion order. */
         if ((strcmp(method, "entries") == 0) && nargs == 0) {
-            int ks  = locals_add(locals, "__en_ks");
-            int vs  = locals_add(locals, "__en_vs");
-            int ln  = locals_add(locals, "__en_ln");
-            int i   = locals_add(locals, "__en_i");
-            int out = locals_add(locals, "__en_o");
-            int tup = locals_add(locals, "__en_t");
+            int ks  = locals_temp(locals, "__en_ks");
+            int vs  = locals_temp(locals, "__en_vs");
+            int ln  = locals_temp(locals, "__en_ln");
+            int i   = locals_temp(locals, "__en_i");
+            int out = locals_temp(locals, "__en_o");
+            int tup = locals_temp(locals, "__en_t");
             compile_expr(node->method_call.obj, code, locals, ctx);
-            int mv = locals_add(locals, "__en_mv");
+            int mv = locals_temp(locals, "__en_mv");
             emit_local_tee(code, mv);
             emit_call(code, RT_MAP_KEYS);
             emit_local_set(code, ks);
@@ -4272,11 +4722,11 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         /* Higher-order array methods. Each emits an inline loop that
            uses RT_CALL1/RT_CALL2 to invoke the function value. */
         if (strcmp(method, "map") == 0 && nargs == 1) {
-            int src = locals_add(locals, "__map_src");
-            int fn  = locals_add(locals, "__map_fn");
-            int len = locals_add(locals, "__map_len");
-            int i   = locals_add(locals, "__map_i");
-            int out = locals_add(locals, "__map_out");
+            int src = locals_temp(locals, "__map_src");
+            int fn  = locals_temp(locals, "__map_fn");
+            int len = locals_temp(locals, "__map_len");
+            int i   = locals_temp(locals, "__map_i");
+            int out = locals_temp(locals, "__map_out");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -4313,12 +4763,12 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             break;
         }
         if (strcmp(method, "filter") == 0 && nargs == 1) {
-            int src = locals_add(locals, "__flt_src");
-            int fn  = locals_add(locals, "__flt_fn");
-            int len = locals_add(locals, "__flt_len");
-            int i   = locals_add(locals, "__flt_i");
-            int out = locals_add(locals, "__flt_out");
-            int el  = locals_add(locals, "__flt_e");
+            int src = locals_temp(locals, "__flt_src");
+            int fn  = locals_temp(locals, "__flt_fn");
+            int len = locals_temp(locals, "__flt_len");
+            int i   = locals_temp(locals, "__flt_i");
+            int out = locals_temp(locals, "__flt_out");
+            int el  = locals_temp(locals, "__flt_e");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -4360,14 +4810,74 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_local_get(code, out);
             break;
         }
+        if (strcmp(method, "partition") == 0 && nargs == 1) {
+            /* (the items f takes, the rest) */
+            int src = locals_temp(locals, "__pt_src");
+            int fn  = locals_temp(locals, "__pt_fn");
+            int len = locals_temp(locals, "__pt_len");
+            int i   = locals_temp(locals, "__pt_i");
+            int yes = locals_temp(locals, "__pt_yes");
+            int no  = locals_temp(locals, "__pt_no");
+            int el  = locals_temp(locals, "__pt_e");
+            int pr  = locals_temp(locals, "__pt_pair");
+            compile_expr(node->method_call.obj, code, locals, ctx);
+            emit_local_set(code, src);
+            compile_expr(node->method_call.args.items[0], code, locals, ctx);
+            emit_local_set(code, fn);
+            emit_call(code, RT_ARR_NEW); emit_local_set(code, yes);
+            emit_call(code, RT_ARR_NEW); emit_local_set(code, no);
+            emit_local_get(code, src);
+            emit_call(code, RT_ARR_LEN);
+            emit_local_set(code, len);
+            emit_i32(code, 0);
+            emit_local_set(code, i);
+            buf_byte(code, OP_BLOCK); buf_byte(code, WASM_TYPE_VOID);
+            buf_byte(code, OP_LOOP);  buf_byte(code, WASM_TYPE_VOID);
+            emit_local_get(code, i);
+            emit_local_get(code, len);
+            buf_byte(code, OP_I32_GE_S);
+            buf_byte(code, OP_BR_IF); buf_leb128_u(code, 1);
+            emit_local_get(code, src);
+            emit_i32(code, TAG_INT);
+            emit_local_get(code, i);
+            emit_call(code, RT_VAL_NEW);
+            emit_call(code, RT_ARR_GET);
+            emit_local_set(code, el);
+            emit_local_get(code, fn);
+            emit_local_get(code, el);
+            emit_call(code, RT_CALL1);
+            emit_call(code, RT_VAL_TRUTHY);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_VOID);
+            emit_local_get(code, yes);
+            emit_local_get(code, el);
+            emit_call(code, RT_ARR_PUSH);
+            buf_byte(code, OP_ELSE);
+            emit_local_get(code, no);
+            emit_local_get(code, el);
+            emit_call(code, RT_ARR_PUSH);
+            buf_byte(code, OP_END);
+            emit_local_get(code, i);
+            emit_i32(code, 1);
+            buf_byte(code, OP_I32_ADD);
+            emit_local_set(code, i);
+            buf_byte(code, OP_BR); buf_leb128_u(code, 0);
+            buf_byte(code, OP_END); buf_byte(code, OP_END);
+            emit_call(code, RT_ARR_NEW);
+            emit_local_set(code, pr);
+            emit_local_get(code, pr); emit_local_get(code, yes); emit_call(code, RT_ARR_PUSH);
+            emit_local_get(code, pr); emit_local_get(code, no); emit_call(code, RT_ARR_PUSH);
+            emit_local_get(code, pr);
+            emit_call(code, RT_TUPLE_NEW);
+            break;
+        }
         if ((strcmp(method, "reduce") == 0 || strcmp(method, "fold") == 0)
             && (nargs == 2 || nargs == 1)) {
             /* arr.reduce(init, fn(acc, x)) or arr.reduce(fn) using arr[0] as init. */
-            int src = locals_add(locals, "__red_src");
-            int fn  = locals_add(locals, "__red_fn");
-            int acc = locals_add(locals, "__red_acc");
-            int len = locals_add(locals, "__red_len");
-            int i   = locals_add(locals, "__red_i");
+            int src = locals_temp(locals, "__red_src");
+            int fn  = locals_temp(locals, "__red_fn");
+            int acc = locals_temp(locals, "__red_acc");
+            int len = locals_temp(locals, "__red_len");
+            int i   = locals_temp(locals, "__red_i");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             if (nargs == 2) {
@@ -4416,10 +4926,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         }
         if ((strcmp(method, "each") == 0 || strcmp(method, "for_each") == 0) &&
             nargs == 1) {
-            int src = locals_add(locals, "__ea_src");
-            int fn  = locals_add(locals, "__ea_fn");
-            int len = locals_add(locals, "__ea_len");
-            int i   = locals_add(locals, "__ea_i");
+            int src = locals_temp(locals, "__ea_src");
+            int fn  = locals_temp(locals, "__ea_fn");
+            int len = locals_temp(locals, "__ea_len");
+            int i   = locals_temp(locals, "__ea_i");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -4454,11 +4964,11 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         }
         if ((strcmp(method, "some") == 0 || strcmp(method, "any") == 0) &&
             nargs == 1) {
-            int src = locals_add(locals, "__sa_src");
-            int fn  = locals_add(locals, "__sa_fn");
-            int len = locals_add(locals, "__sa_len");
-            int i   = locals_add(locals, "__sa_i");
-            int res = locals_add(locals, "__sa_res");
+            int src = locals_temp(locals, "__sa_src");
+            int fn  = locals_temp(locals, "__sa_fn");
+            int len = locals_temp(locals, "__sa_len");
+            int i   = locals_temp(locals, "__sa_i");
+            int res = locals_temp(locals, "__sa_res");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -4502,11 +5012,11 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         }
         if ((strcmp(method, "every") == 0 || strcmp(method, "all") == 0) &&
             nargs == 1) {
-            int src = locals_add(locals, "__ev_src");
-            int fn  = locals_add(locals, "__ev_fn");
-            int len = locals_add(locals, "__ev_len");
-            int i   = locals_add(locals, "__ev_i");
-            int res = locals_add(locals, "__ev_res");
+            int src = locals_temp(locals, "__ev_src");
+            int fn  = locals_temp(locals, "__ev_fn");
+            int len = locals_temp(locals, "__ev_len");
+            int i   = locals_temp(locals, "__ev_i");
+            int res = locals_temp(locals, "__ev_res");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -4550,12 +5060,12 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             break;
         }
         if ((strcmp(method, "find") == 0) && nargs == 1) {
-            int src = locals_add(locals, "__fd_src");
-            int fn  = locals_add(locals, "__fd_fn");
-            int len = locals_add(locals, "__fd_len");
-            int i   = locals_add(locals, "__fd_i");
-            int el  = locals_add(locals, "__fd_e");
-            int res = locals_add(locals, "__fd_res");
+            int src = locals_temp(locals, "__fd_src");
+            int fn  = locals_temp(locals, "__fd_fn");
+            int len = locals_temp(locals, "__fd_len");
+            int i   = locals_temp(locals, "__fd_i");
+            int el  = locals_temp(locals, "__fd_e");
+            int res = locals_temp(locals, "__fd_res");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -4601,13 +5111,13 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             && nargs == 1) {
             /* If the arg is a function, use it as predicate; else compare
                with value-equality. Returns -1 on miss. */
-            int src = locals_add(locals, "__fi_src");
-            int needle = locals_add(locals, "__fi_n");
-            int len = locals_add(locals, "__fi_len");
-            int i   = locals_add(locals, "__fi_i");
-            int el  = locals_add(locals, "__fi_e");
-            int res = locals_add(locals, "__fi_r");
-            int isfn = locals_add(locals, "__fi_isfn");
+            int src = locals_temp(locals, "__fi_src");
+            int needle = locals_temp(locals, "__fi_n");
+            int len = locals_temp(locals, "__fi_len");
+            int i   = locals_temp(locals, "__fi_i");
+            int el  = locals_temp(locals, "__fi_e");
+            int res = locals_temp(locals, "__fi_r");
+            int isfn = locals_temp(locals, "__fi_isfn");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -4671,7 +5181,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         }
         if ((strcmp(method, "count") == 0) && nargs == 0) {
             compile_expr(node->method_call.obj, code, locals, ctx);
-            int t = locals_add(locals, "__cnt_l");
+            int t = locals_temp(locals, "__cnt_l");
             emit_call(code, RT_ARR_LEN);
             emit_local_set(code, t);
             emit_i32(code, TAG_INT);
@@ -4681,10 +5191,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         }
         if ((strcmp(method, "sum") == 0 || strcmp(method, "product") == 0) &&
             nargs == 0) {
-            int src = locals_add(locals, "__sm_src");
-            int len = locals_add(locals, "__sm_len");
-            int i   = locals_add(locals, "__sm_i");
-            int acc = locals_add(locals, "__sm_a");
+            int src = locals_temp(locals, "__sm_src");
+            int len = locals_temp(locals, "__sm_len");
+            int i   = locals_temp(locals, "__sm_i");
+            int acc = locals_temp(locals, "__sm_a");
             int is_prod = (strcmp(method, "product") == 0);
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, src);
@@ -4724,9 +5234,35 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                RT_STR_LEN for strings, arrays, tuples, and maps. For
                collections.Deque/Stack/Set (a map with a __deque/
                __stack/__set marker), delegate to the wrapped array. */
-            int rv = locals_add(locals, "__lr");
+            int rv = locals_temp(locals, "__lr");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, rv);
+            /* a value with no length has no .len() */
+            {
+                int lt = locals_temp(locals, "__lrt");
+                emit_local_get(code, rv);
+                emit_call(code, RT_VAL_TAG);
+                emit_local_set(code, lt);
+                emit_local_get(code, lt); emit_i32(code, TAG_NULL); buf_byte(code, OP_I32_EQ);
+                emit_local_get(code, lt); emit_i32(code, TAG_BOOL); buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_I32_OR);
+                emit_local_get(code, lt); emit_i32(code, TAG_INT); buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_I32_OR);
+                emit_local_get(code, lt); emit_i32(code, TAG_FLOAT); buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_I32_OR);
+                emit_local_get(code, lt); emit_i32(code, TAG_FUNC); buf_byte(code, OP_I32_EQ);
+                buf_byte(code, OP_I32_OR);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_VOID);
+                int ml = 0;
+                int mo = strtab_add_with_len(ctx->strtab, "no method 'len'", &ml);
+                emit_str_val(code, mo, ml);
+                emit_call(code, RT_RT_ERR);
+                buf_byte(code, OP_DROP);
+                /* the error is pending; measure something harmless */
+                emit_call(code, RT_ARR_NEW);
+                emit_local_set(code, rv);
+                buf_byte(code, OP_END);
+            }
             /* Marker check: if map has __deque/__stack/__set, len is
                the wrapped array's len. */
             emit_local_get(code, rv);
@@ -4765,7 +5301,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_I32_EQ);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
             /* range layout: payload -> arr-data-ptr; [start_val, end_val, inc_val] */
-            int dp = locals_add(locals, "__rldp");
+            int dp = locals_temp(locals, "__rldp");
             emit_local_get(code, rv);
             emit_call(code, RT_VAL_I32);
             emit_local_set(code, dp);
@@ -4788,7 +5324,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
             emit_call(code, RT_VAL_I32);
             buf_byte(code, OP_I32_ADD);
-            int rtmp = locals_add(locals, "__rl");
+            int rtmp = locals_temp(locals, "__rl");
             emit_local_set(code, rtmp);
             emit_i32(code, TAG_INT);
             emit_local_get(code, rtmp);
@@ -4802,7 +5338,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             break;
         }
         if ((strcmp(method, "start") == 0 || strcmp(method, "first") == 0) && nargs == 0) {
-            int rv = locals_add(locals, "__rsv");
+            int rv = locals_temp(locals, "__rsv");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_tee(code, rv);
             emit_call(code, RT_VAL_I32);
@@ -4812,7 +5348,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             break;
         }
         if ((strcmp(method, "end") == 0 || strcmp(method, "last") == 0) && nargs == 0) {
-            int rv = locals_add(locals, "__rev");
+            int rv = locals_temp(locals, "__rev");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_tee(code, rv);
             emit_call(code, RT_VAL_I32);
@@ -4825,14 +5361,14 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             /* Range is_empty: start > end (or start == end with !inclusive).
                Arrays / strings: len == 0. Just compute len via RT_STR_LEN's
                array-aware branch and check for 0. */
-            int rv = locals_add(locals, "__iev");
+            int rv = locals_temp(locals, "__iev");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_tee(code, rv);
             emit_call(code, RT_VAL_TAG);
             emit_i32(code, TAG_RANGE);
             buf_byte(code, OP_I32_EQ);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
-            int dp = locals_add(locals, "__iedp");
+            int dp = locals_temp(locals, "__iedp");
             emit_local_get(code, rv);
             emit_call(code, RT_VAL_I32);
             emit_local_set(code, dp);
@@ -4856,7 +5392,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_I32_ADD);
             emit_i32(code, 0);
             buf_byte(code, OP_I32_LE_S);
-            int ier = locals_add(locals, "__ier");
+            int ier = locals_temp(locals, "__ier");
             emit_local_set(code, ier);
             emit_i32(code, TAG_BOOL);
             emit_local_get(code, ier);
@@ -4866,7 +5402,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_call(code, RT_STR_LEN);
             emit_call(code, RT_VAL_I32);
             buf_byte(code, OP_I32_EQZ);
-            int ier2 = locals_add(locals, "__ier2");
+            int ier2 = locals_temp(locals, "__ier2");
             emit_local_set(code, ier2);
             emit_i32(code, TAG_BOOL);
             emit_local_get(code, ier2);
@@ -4877,19 +5413,19 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         if ((strcmp(method, "to_array") == 0 || strcmp(method, "to_a") == 0)
             && nargs == 0) {
             /* Range -> materialised int array. Arrays already are. */
-            int rv = locals_add(locals, "__tav");
+            int rv = locals_temp(locals, "__tav");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_tee(code, rv);
             emit_call(code, RT_VAL_TAG);
             emit_i32(code, TAG_RANGE);
             buf_byte(code, OP_I32_EQ);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
-            int dp = locals_add(locals, "__tadp");
-            int s = locals_add(locals, "__tas");
-            int e = locals_add(locals, "__tae");
-            int inc = locals_add(locals, "__tainc");
-            int out = locals_add(locals, "__taout");
-            int j = locals_add(locals, "__taj");
+            int dp = locals_temp(locals, "__tadp");
+            int s = locals_temp(locals, "__tas");
+            int e = locals_temp(locals, "__tae");
+            int inc = locals_temp(locals, "__tainc");
+            int out = locals_temp(locals, "__taout");
+            int j = locals_temp(locals, "__taj");
             emit_local_get(code, rv);
             emit_call(code, RT_VAL_I32);
             emit_local_set(code, dp);
@@ -4955,10 +5491,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 break;
             }
             compile_expr(node->method_call.obj, code, locals, ctx);
-            int rv = locals_add(locals, "__gnext_r");
+            int rv = locals_temp(locals, "__gnext_r");
             emit_local_set(code, rv);
             emit_call(code, RT_MAP_NEW);
-            int mv = locals_add(locals, "__gnext_m");
+            int mv = locals_temp(locals, "__gnext_m");
             emit_local_set(code, mv);
             emit_local_get(code, mv);
             {
@@ -4988,7 +5524,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         if (strcmp(method, "get") == 0 && nargs == 2) {
             /* Two-arg form: arr.get(idx, default) - if lookup yields null,
                return the default instead. */
-            int r = locals_add(locals, "__getr");
+            int r = locals_temp(locals, "__getr");
             compile_expr(node->method_call.obj, code, locals, ctx);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
             emit_call(code, RT_VAL_INDEX);
@@ -5013,10 +5549,10 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             /* Compare the receiver's tag-name (str, int, float, bool, etc.)
                against the argument string. Matches both the lowercase
                "str"/"int"/... and the canonical "String"/"Int"/... names. */
-            int rv = locals_add(locals, "__iav");
-            int tg = locals_add(locals, "__iat");
-            int arg = locals_add(locals, "__iaa");
-            int isa = locals_add(locals, "__iaok");
+            int rv = locals_temp(locals, "__iav");
+            int tg = locals_temp(locals, "__iat");
+            int arg = locals_temp(locals, "__iaa");
+            int isa = locals_temp(locals, "__iaok");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_set(code, rv);
             compile_expr(node->method_call.args.items[0], code, locals, ctx);
@@ -5077,7 +5613,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
              strcmp(method, "peek") == 0 ||
              strcmp(method, "top") == 0) && nargs == 0) {
             const char *markers[] = {"__deque", "__stack", "__set"};
-            int rv = locals_add(locals, "__cmrv");
+            int rv = locals_temp(locals, "__cmrv");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_tee(code, rv);
             emit_call(code, RT_VAL_TAG);
@@ -5093,7 +5629,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_call(code, RT_MAP_HAS);
                 emit_call(code, RT_VAL_TRUTHY);
                 buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
-                int items_local = locals_add(locals, "__citems");
+                int items_local = locals_temp(locals, "__citems");
                 emit_local_get(code, rv);
                 koff = strtab_add_with_len(ctx->strtab, markers[mi], &kl);
                 emit_str_val(code, koff, kl);
@@ -5131,8 +5667,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
            `obj.handle(x)` finds a stored `handle` function. Only one or
            two arity to keep it within RT_CALL1 / RT_CALL2's reach. */
         if (nargs <= 2) {
-            int recv = locals_add(locals, "__mxr");
-            int fn_v = locals_add(locals, "__mxfn");
+            int recv = locals_temp(locals, "__mxr");
+            int fn_v = locals_temp(locals, "__mxfn");
             compile_expr(node->method_call.obj, code, locals, ctx);
             emit_local_tee(code, recv);
             /* key = method name as a string val */
@@ -5167,7 +5703,15 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 compile_expr(node->method_call.args.items[i], code, locals, ctx);
                 buf_byte(code, OP_DROP);
             }
-            emit_null(code);
+            /* nothing callable by that name: the value has no such method */
+            {
+                char msg[200];
+                snprintf(msg, sizeof msg, "no method '%s'", method);
+                int ml = 0;
+                int mo = strtab_add_with_len(ctx->strtab, msg, &ml);
+                emit_str_val(code, mo, ml);
+                emit_call(code, RT_RT_ERR);
+            }
             buf_byte(code, OP_END);
             break;
         }
@@ -5177,7 +5721,14 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             compile_expr(node->method_call.args.items[i], code, locals, ctx);
             buf_byte(code, OP_DROP);
         }
-        emit_null(code);
+        {
+            char msg[200];
+            snprintf(msg, sizeof msg, "no method '%s'", method);
+            int ml = 0;
+            int mo = strtab_add_with_len(ctx->strtab, msg, &ml);
+            emit_str_val(code, mo, ml);
+            emit_call(code, RT_RT_ERR);
+        }
         break;
     }
 
@@ -5217,7 +5768,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             }
         }
         if (dur_kind >= 0) {
-            int obj_local = locals_add(locals, "__durobj");
+            int obj_local = locals_temp(locals, "__durobj");
             compile_expr(node->field.obj, code, locals, ctx);
             emit_local_tee(code, obj_local);
             emit_call(code, RT_VAL_TAG);
@@ -5226,7 +5777,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
             if (dur_kind == 0) {
                 /* ints are 64-bit: an int cell holding the ns */
-                int cell = locals_add(locals, "__nscell");
+                int cell = locals_temp(locals, "__nscell");
                 emit_i32(code, TAG_INT);
                 emit_local_get(code, obj_local);
                 emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
@@ -5284,7 +5835,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             /* Try compile-time struct field index first */
             int fidx = struct_field_index(ctx->structs, NULL, fname);
             if (fidx >= 0) {
-                int obj_local = locals_add(locals, "__fobj");
+                int obj_local = locals_temp(locals, "__fobj");
                 compile_expr(node->field.obj, code, locals, ctx);
                 emit_local_set(code, obj_local);
                 emit_struct_field_access(code, ctx, obj_local, fname, -1);
@@ -5294,7 +5845,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                    method table, return a TAG_FUNC value referencing
                    the bare fn. This is enough to make `type(c.method)`
                    report "fn" the way the interp/vm do. */
-                int res_local = locals_add(locals, "__fldr");
+                int res_local = locals_temp(locals, "__fldr");
                 compile_expr(node->field.obj, code, locals, ctx);
                 int slen = 0;
                 int foff = strtab_add_with_len(ctx->strtab, fname, &slen);
@@ -5351,7 +5902,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 char tagged[600];
                 snprintf(tagged, sizeof(tagged), "\x1e\x01\x1e%s", full);
                 emit_call(code, RT_ARR_NEW);
-                int arr_tmp = locals_add(locals, "__evar");
+                int arr_tmp = locals_temp(locals, "__evar");
                 emit_local_set(code, arr_tmp);
                 emit_local_get(code, arr_tmp);
                 {
@@ -5442,7 +5993,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     /* ---- Match expression ---- */
 
     case NODE_MATCH: {
-        int subject_idx = locals_add(locals, "__match_sub");
+        int subject_idx = locals_temp(locals, "__match_sub");
         compile_expr(node->match.subject, code, locals, ctx);
         emit_local_set(code, subject_idx);
 
@@ -5464,6 +6015,9 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             }
             buf_byte(code, OP_IF);
             buf_byte(code, WASM_TYPE_I32);
+            /* one if deeper per arm, for a break / continue in it */
+            ctx->break_depth++;
+            ctx->continue_depth++;
             compile_pattern_bindings(arm->pattern, subject_idx, code, locals, ctx);
             compile_block_expr(arm->body, code, locals, ctx);
             buf_byte(code, OP_ELSE);
@@ -5472,6 +6026,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         emit_null(code);
         for (int i = 0; i < node->match.arms.len; i++) {
             buf_byte(code, OP_END);
+            ctx->break_depth--;
+            ctx->continue_depth--;
         }
         break;
     }
@@ -5485,14 +6041,14 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     /* ---- Lambda ---- */
 
     case NODE_LAMBDA: {
-        int fn_info_idx = (node->lambda.is_generator >> 16) & 0xFFFF;
+        int fn_info_idx = node->lambda.is_generator >> 1;
         /* Check if this lambda has captures */
         FuncInfo *_fis = (FuncInfo*)ctx->fn_infos;
-        if (fn_info_idx < MAX_FUNCS && _fis && _fis[fn_info_idx].n_captures > 0) {
+        if (fn_info_idx < ctx->n_fn_infos && _fis && _fis[fn_info_idx].n_captures > 0) {
             FuncInfo *fi = &_fis[fn_info_idx];
             /* Create an environment map with captured values */
             emit_call(code, RT_MAP_NEW);
-            int env_tmp = locals_add(locals, "__cenv");
+            int env_tmp = locals_temp(locals, "__cenv");
             emit_local_set(code, env_tmp);
             for (int ci = 0; ci < fi->n_captures; ci++) {
                 emit_local_get(code, env_tmp);
@@ -5542,7 +6098,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                and is passed as the implicit first arg at the call site). */
             emit_val_new(code, TAG_FUNC, NUM_RT_FUNCS + fn_info_idx);
             {
-                int cv = locals_add(locals, "__cvtmp");
+                int cv = locals_temp(locals, "__cvtmp");
                 emit_local_tee(code, cv);
                 emit_i32(code, 8);
                 buf_byte(code, OP_I32_ADD);
@@ -5575,7 +6131,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
            Field access reads from `8 + idx*4`. */
         emit_i32(code, 8 + nf * 4);
         emit_call(code, RT_ALLOC);
-        int stmp = locals_add(locals, "__sinit");
+        int stmp = locals_temp(locals, "__sinit");
         emit_local_tee(code, stmp);
         /* Store n_fields */
         emit_i32(code, nf);
@@ -5626,23 +6182,24 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
 
     case NODE_LIST_COMP: {
         emit_call(code, RT_ARR_NEW);
-        int result_arr = locals_add(locals, "__lc_arr");
+        int result_arr = locals_temp(locals, "__lc_arr");
         emit_local_set(code, result_arr);
 
         /* Track per-clause loop index locals for proper increment */
-        int clause_i_locals[16];
+        locals_scope_begin(locals);
+        int *clause_i_locals = xs_calloc((size_t)node->list_comp.clause_pats.len + 1, sizeof(int));
 
-        for (int c = 0; c < node->list_comp.clause_pats.len && c < 16; c++) {
+        for (int c = 0; c < node->list_comp.clause_pats.len; c++) {
             Node *iter = node->list_comp.clause_iters.items[c];
             Node *pat = node->list_comp.clause_pats.items[c];
             const char *vname = "__lc_elem";
             if (pat && VAL_TAG(pat) == NODE_PAT_IDENT) vname = pat->pat_ident.name;
-            int elem_idx = locals_ensure(locals, vname);
+            int elem_idx = locals_declare_hidden(locals);
 
             /* Check if iterator is a range */
             if (iter && VAL_TAG(iter) == NODE_RANGE) {
-                int i_idx = locals_add(locals, "__lc_ri");
-                int end_idx = locals_add(locals, "__lc_re");
+                int i_idx = locals_temp(locals, "__lc_ri");
+                int end_idx = locals_temp(locals, "__lc_re");
                 clause_i_locals[c] = i_idx;
 
                 compile_expr(iter->range.start, code, locals, ctx);
@@ -5671,11 +6228,12 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_i32(code, TAG_INT);
                 emit_local_get(code, i_idx);
                 emit_call(code, RT_VAL_NEW);
+                locals_reveal(locals, elem_idx, vname);
                 emit_local_set(code, elem_idx);
             } else {
-                int arr_src = locals_add(locals, "__lc_src");
-                int i_idx = locals_add(locals, "__lc_i");
-                int len_idx = locals_add(locals, "__lc_len");
+                int arr_src = locals_temp(locals, "__lc_src");
+                int i_idx = locals_temp(locals, "__lc_i");
+                int len_idx = locals_temp(locals, "__lc_len");
                 clause_i_locals[c] = i_idx;
 
                 compile_expr(iter, code, locals, ctx);
@@ -5703,6 +6261,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_local_get(code, i_idx);
                 emit_call(code, RT_VAL_NEW);
                 emit_call(code, RT_ARR_GET);
+                locals_reveal(locals, elem_idx, vname);
                 emit_local_set(code, elem_idx);
             }
 
@@ -5737,6 +6296,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_END); /* loop */
             buf_byte(code, OP_END); /* block */
         }
+        locals_scope_end(locals);
+        free(clause_i_locals);
 
         emit_local_get(code, result_arr);
         break;
@@ -5746,20 +6307,21 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
 
     case NODE_MAP_COMP: {
         emit_call(code, RT_MAP_NEW);
-        int result_map = locals_add(locals, "__mc_map");
+        int result_map = locals_temp(locals, "__mc_map");
         emit_local_set(code, result_map);
 
-        int clause_i_locals[16];
-        for (int c = 0; c < node->map_comp.clause_pats.len && c < 16; c++) {
+        locals_scope_begin(locals);
+        int *clause_i_locals = xs_calloc((size_t)node->map_comp.clause_pats.len + 1, sizeof(int));
+        for (int c = 0; c < node->map_comp.clause_pats.len; c++) {
             Node *iter = node->map_comp.clause_iters.items[c];
             Node *pat  = node->map_comp.clause_pats.items[c];
             const char *vname = "__mc_elem";
             if (pat && VAL_TAG(pat) == NODE_PAT_IDENT) vname = pat->pat_ident.name;
-            int elem_idx = locals_ensure(locals, vname);
+            int elem_idx = locals_declare_hidden(locals);
 
             if (iter && VAL_TAG(iter) == NODE_RANGE) {
-                int i_idx   = locals_add(locals, "__mc_ri");
-                int end_idx = locals_add(locals, "__mc_re");
+                int i_idx   = locals_temp(locals, "__mc_ri");
+                int end_idx = locals_temp(locals, "__mc_re");
                 clause_i_locals[c] = i_idx;
 
                 compile_expr(iter->range.start, code, locals, ctx);
@@ -5782,11 +6344,12 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_i32(code, TAG_INT);
                 emit_local_get(code, i_idx);
                 emit_call(code, RT_VAL_NEW);
+                locals_reveal(locals, elem_idx, vname);
                 emit_local_set(code, elem_idx);
             } else {
-                int arr_src = locals_add(locals, "__mc_src");
-                int i_idx   = locals_add(locals, "__mc_i");
-                int len_idx = locals_add(locals, "__mc_len");
+                int arr_src = locals_temp(locals, "__mc_src");
+                int i_idx   = locals_temp(locals, "__mc_i");
+                int len_idx = locals_temp(locals, "__mc_len");
                 clause_i_locals[c] = i_idx;
 
                 compile_expr(iter, code, locals, ctx);
@@ -5809,6 +6372,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_local_get(code, i_idx);
                 emit_call(code, RT_VAL_NEW);
                 emit_call(code, RT_ARR_GET);
+                locals_reveal(locals, elem_idx, vname);
                 emit_local_set(code, elem_idx);
             }
 
@@ -5838,6 +6402,8 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_END); /* loop */
             buf_byte(code, OP_END); /* block */
         }
+        locals_scope_end(locals);
+        free(clause_i_locals);
 
         emit_local_get(code, result_map);
         break;
@@ -5956,7 +6522,7 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         compile_block_expr(node->try_.body, code, locals, ctx);
         ctx->no_err_check--;
         /* Check if error was thrown */
-        int try_result = locals_add(locals, "__try_r");
+        int try_result = locals_temp(locals, "__try_r");
         emit_local_set(code, try_result);
         emit_global_get(code, GLOBAL_ERR_FLAG);
         buf_byte(code, OP_IF);
@@ -5965,12 +6531,19 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         emit_global_set(code, GLOBAL_ERR_FLAG);
         if (node->try_.catch_arms.len > 0) {
             MatchArm *arm = &node->try_.catch_arms.items[0];
+            locals_scope_begin(locals);
             if (arm->pattern && VAL_TAG(arm->pattern) == NODE_PAT_IDENT) {
-                int eidx = locals_ensure(locals, arm->pattern->pat_ident.name);
+                int eidx = locals_declare(locals, arm->pattern->pat_ident.name);
                 emit_global_get(code, GLOBAL_ERR_VAL);
                 emit_local_set(code, eidx);
             }
+            /* the catch runs in an if: one level more to a loop's labels */
+            ctx->break_depth++;
+            ctx->continue_depth++;
             compile_block_expr(arm->body, code, locals, ctx);
+            locals_scope_end(locals);
+            ctx->break_depth--;
+            ctx->continue_depth--;
         } else {
             emit_null(code);
         }
@@ -6123,10 +6696,20 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
 
     case NODE_WHILE:
     case NODE_FOR:
-    case NODE_LOOP:
-        compile_stmt(node, code, locals, ctx);
+    case NODE_LOOP: {
+        /* a loop used as a value: what `break v` gives, else null */
+        static int lv_seq = 0;
+        char ln[32];
+        snprintf(ln, sizeof ln, "__lv%d", lv_seq++);
+        (void)ln;
+        int lv = locals_temp(locals, "__lv");
         emit_null(code);
+        emit_local_set(code, lv);
+        g_wloop_pending_bv = lv;
+        compile_stmt(node, code, locals, ctx);
+        emit_local_get(code, lv);
         break;
+    }
     case NODE_BREAK:
     case NODE_CONTINUE:
         compile_stmt(node, code, locals, ctx);
@@ -6171,18 +6754,32 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
         break;
 
     case NODE_PAT_LIT: {
+        /* a literal takes only its own kind of value: 1 isn't 1.0 */
+        if (pat->pat_lit.tag == 0 || pat->pat_lit.tag == 1) {
+            emit_local_get(code, subject_local);
+            emit_call(code, RT_VAL_TAG);
+            emit_i32(code, pat->pat_lit.tag == 0 ? TAG_INT : TAG_FLOAT);
+            buf_byte(code, OP_I32_EQ);
+        }
         emit_local_get(code, subject_local);
         switch (pat->pat_lit.tag) {
-        case 0: /* int */
-            emit_int_val(code, (int32_t)pat->pat_lit.ival);
+        case 0: { /* int, the full 64 bits */
+            Node lit;
+            memset(&lit, 0, sizeof lit);
+            lit.tag = NODE_LIT_INT;
+            lit.lit_int.ival = pat->pat_lit.ival;
+            compile_expr(&lit, code, locals, ctx);
             emit_call(code, RT_VAL_EQ);
             emit_call(code, RT_VAL_TRUTHY);
+            buf_byte(code, OP_I32_AND);
             break;
+        }
         case 1: /* float */
             emit_f64_const(code, pat->pat_lit.fval);
             emit_call(code, RT_VAL_NEW_F64);
             emit_call(code, RT_VAL_EQ);
             emit_call(code, RT_VAL_TRUTHY);
+            buf_byte(code, OP_I32_AND);
             break;
         case 2: { /* string */
             const char *s = pat->pat_lit.sval ? pat->pat_lit.sval : "";
@@ -6272,7 +6869,7 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
         buf_byte(code, OP_I32_AND);
         /* Check each element */
         for (int i = 0; i < pat->pat_tuple.elems.len; i++) {
-            int elem_local = locals_add(locals, "__ptup_e");
+            int elem_local = locals_temp(locals, "__ptup_e");
             emit_local_get(code, subject_local);
             emit_int_val(code, i);
             emit_call(code, RT_ARR_GET);
@@ -6313,7 +6910,7 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
         /* For each field pattern, check the field value */
         for (int i = 0; i < pat->pat_struct.fields.len; i++) {
             if (pat->pat_struct.fields.items[i].val) {
-                int flocal = locals_add(locals, "__pstf");
+                int flocal = locals_temp(locals, "__pstf");
                 const char *fn = pat->pat_struct.fields.items[i].key;
                 int sidx = -1;
                 if (pat->pat_struct.path) {
@@ -6351,12 +6948,9 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
             vtag = enum_variant_tag(ctx->enums, pat->pat_enum.path);
         }
         if (vtag >= 0) {
-            /* only an array has the slots to look at: anything else
-               (null, an int, ...) just doesn't match */
-            emit_local_get(code, subject_local);
-            emit_call(code, RT_VAL_TAG);
-            emit_i32(code, TAG_ARRAY);
-            buf_byte(code, OP_I32_EQ);
+            /* only an enum value has the slots to look at: anything else
+               (null, an int, a plain array ...) just doesn't match */
+            emit_is_enum_val(code, locals, subject_local);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
             emit_local_get(code, subject_local);
             emit_call(code, RT_ARR_LEN);
@@ -6417,11 +7011,15 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
     }
 
     case NODE_PAT_SLICE: {
-        /* Similar to tuple: check array type and length */
+        /* Similar to tuple: check array type and length (an enum value
+           is an array here too, but not one a slice pattern takes) */
         emit_local_get(code, subject_local);
         emit_call(code, RT_VAL_TAG);
         emit_i32(code, TAG_ARRAY);
         buf_byte(code, OP_I32_EQ);
+        emit_is_enum_val(code, locals, subject_local);
+        buf_byte(code, OP_I32_EQZ);
+        buf_byte(code, OP_I32_AND);
         if (pat->pat_slice.rest) {
             emit_local_get(code, subject_local);
             emit_call(code, RT_ARR_LEN);
@@ -6435,7 +7033,7 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
         }
         buf_byte(code, OP_I32_AND);
         for (int i = 0; i < pat->pat_slice.elems.len; i++) {
-            int el = locals_add(locals, "__psl_e");
+            int el = locals_temp(locals, "__psl_e");
             emit_local_get(code, subject_local);
             emit_int_val(code, i);
             emit_call(code, RT_ARR_GET);
@@ -6458,7 +7056,7 @@ static void compile_pattern_cond(Node *pat, int subject_local, WasmBuf *code,
             if (!k) continue;
             int kl = 0;
             int koff = strtab_add_with_len(ctx->strtab, k, &kl);
-            int v_local = locals_add(locals, "__pmv");
+            int v_local = locals_temp(locals, "__pmv");
             emit_local_get(code, subject_local);
             emit_str_val(code, koff, kl);
             emit_call(code, RT_MAP_GET);
@@ -6498,7 +7096,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
 
     switch (VAL_TAG(pat)) {
     case NODE_PAT_IDENT: {
-        int idx = locals_ensure(locals, pat->pat_ident.name);
+        int idx = locals_declare(locals, pat->pat_ident.name);
         emit_local_get(code, subject_local);
         emit_local_set(code, idx);
         break;
@@ -6506,7 +7104,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
 
     case NODE_PAT_CAPTURE: {
         if (pat->pat_capture.name) {
-            int idx = locals_ensure(locals, pat->pat_capture.name);
+            int idx = locals_declare(locals, pat->pat_capture.name);
             emit_local_get(code, subject_local);
             emit_local_set(code, idx);
         }
@@ -6516,7 +7114,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
 
     case NODE_PAT_TUPLE:
         for (int i = 0; i < pat->pat_tuple.elems.len; i++) {
-            int el = locals_add(locals, "__bt_e");
+            int el = locals_temp(locals, "__bt_e");
             emit_local_get(code, subject_local);
             emit_int_val(code, i);
             emit_call(code, RT_ARR_GET);
@@ -6527,7 +7125,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
 
     case NODE_PAT_STRUCT:
         for (int i = 0; i < pat->pat_struct.fields.len; i++) {
-            int fl = locals_add(locals, "__bs_f");
+            int fl = locals_temp(locals, "__bs_f");
             const char *fn = pat->pat_struct.fields.items[i].key;
             /* Try compile-time struct layout first: struct values store
                fields at `data_ptr + 8 + idx*4`, but RT_VAL_FIELD goes
@@ -6561,7 +7159,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
                 compile_pattern_bindings(pat->pat_struct.fields.items[i].val, fl, code, locals, ctx);
             } else {
                 /* Shorthand: field name is the binding */
-                int bidx = locals_ensure(locals, fn);
+                int bidx = locals_declare(locals, fn);
                 emit_local_get(code, fl);
                 emit_local_set(code, bidx);
             }
@@ -6572,7 +7170,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
         /* Subject layout is [path_str, ord_int, args...]; ctor args
            start at index 2. */
         for (int i = 0; i < pat->pat_enum.args.len; i++) {
-            int al = locals_add(locals, "__be_a");
+            int al = locals_temp(locals, "__be_a");
             emit_local_get(code, subject_local);
             emit_int_val(code, i + 2);
             emit_call(code, RT_ARR_GET);
@@ -6583,7 +7181,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
 
     case NODE_PAT_SLICE:
         for (int i = 0; i < pat->pat_slice.elems.len; i++) {
-            int el = locals_add(locals, "__bsl_e");
+            int el = locals_temp(locals, "__bsl_e");
             emit_local_get(code, subject_local);
             emit_int_val(code, i);
             emit_call(code, RT_ARR_GET);
@@ -6592,12 +7190,12 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
         }
         /* rest binding: collect remaining elements into a fresh array */
         if (pat->pat_slice.rest) {
-            int rest_idx = locals_ensure(locals, pat->pat_slice.rest);
+            int rest_idx = locals_declare(locals, pat->pat_slice.rest);
             int nfixed = pat->pat_slice.elems.len;
-            int ri  = locals_add(locals, "__rst_i");
-            int rn  = locals_add(locals, "__rst_n");
-            int ra  = locals_add(locals, "__rst_a");
-            int rel = locals_add(locals, "__rst_e");
+            int ri  = locals_temp(locals, "__rst_i");
+            int rn  = locals_temp(locals, "__rst_n");
+            int ra  = locals_temp(locals, "__rst_a");
+            int rel = locals_temp(locals, "__rst_e");
 
             /* rn = subject.len */
             emit_local_get(code, subject_local);
@@ -6665,7 +7263,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
             if (!k) continue;
             int kl = 0;
             int koff = strtab_add_with_len(ctx->strtab, k, &kl);
-            int v_local = locals_add(locals, "__bmv");
+            int v_local = locals_temp(locals, "__bmv");
             emit_local_get(code, subject_local);
             emit_str_val(code, koff, kl);
             emit_call(code, RT_MAP_GET);
@@ -6674,7 +7272,7 @@ static void compile_pattern_bindings(Node *pat, int subject_local, WasmBuf *code
                 compile_pattern_bindings(pat->pat_map.sub[i], v_local, code, locals, ctx);
             } else {
                 /* shorthand: bind under key name */
-                int bidx = locals_ensure(locals, k);
+                int bidx = locals_declare(locals, k);
                 emit_local_get(code, v_local);
                 emit_local_set(code, bidx);
             }
@@ -6713,10 +7311,17 @@ static int wasm_stmt_can_raise(Node *n) {
 }
 
 static void compile_stmt(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
+    locals_stmt_begin(locals);
     compile_stmt_raw(node, code, locals, ctx);
-    if (!node || ctx->no_err_check || !wasm_stmt_can_raise(node)) return;
-    emit_err_exit(code, ctx);
+    if (node && !ctx->no_err_check && wasm_stmt_can_raise(node)) emit_err_exit(code, ctx);
+    locals_stmt_end(locals);
 }
+
+/* the top-level statement of the program being compiled: its own
+   let / var / const is a global, while the same name declared anywhere
+   inside it (a block, a loop) is a local of main */
+static Node *g_wasm_top_stmt;
+static int wasm_is_top_decl(Node *n) { return n && n == g_wasm_top_stmt; }
 
 static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, CompilerCtx *ctx) {
     if (!node) return;
@@ -6728,7 +7333,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     case NODE_LET:
     case NODE_VAR: {
         if (node->let.name) {
-            int gidx = (ctx->cur_fn_idx == -1 && ctx->top_bindings) ?
+            int gidx = (ctx->cur_fn_idx == -1 && ctx->top_bindings && wasm_is_top_decl(node)) ?
                 top_bindings_find(ctx->top_bindings, node->let.name) : -1;
             if (gidx >= 0) {
                 if (node->let.value) compile_expr(node->let.value, code, locals, ctx);
@@ -6737,18 +7342,15 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 locals_retire(locals, node->let.name);
                 break;
             }
-            int idx = locals_ensure(locals, node->let.name);
-            if (node->let.value) {
-                compile_expr(node->let.value, code, locals, ctx);
-                emit_local_set(code, idx);
-            } else {
-                emit_null(code);
-                emit_local_set(code, idx);
-            }
+            /* the value first: `let x = x + 1` reads the x before it */
+            if (node->let.value) compile_expr(node->let.value, code, locals, ctx);
+            else emit_null(code);
+            int idx = locals_declare(locals, node->let.name);
+            emit_local_set(code, idx);
         } else if (node->let.pattern) {
             /* Destructuring let */
             if (node->let.value) {
-                int tmp = locals_add(locals, "__let_v");
+                int tmp = locals_temp(locals, "__let_v");
                 compile_expr(node->let.value, code, locals, ctx);
                 emit_local_set(code, tmp);
                 compile_pattern_bindings(node->let.pattern, tmp, code, locals, ctx);
@@ -6759,7 +7361,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
 
     case NODE_CONST: {
         if (node->const_.name) {
-            int gidx = (ctx->cur_fn_idx == -1 && ctx->top_bindings) ?
+            int gidx = (ctx->cur_fn_idx == -1 && ctx->top_bindings && wasm_is_top_decl(node)) ?
                 top_bindings_find(ctx->top_bindings, node->const_.name) : -1;
             if (gidx >= 0) {
                 if (node->const_.value) compile_expr(node->const_.value, code, locals, ctx);
@@ -6768,10 +7370,11 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 locals_retire(locals, node->const_.name);
                 break;
             }
-            int idx = locals_ensure(locals, node->const_.name);
             if (node->const_.value) {
                 compile_expr(node->const_.value, code, locals, ctx);
-                emit_local_set(code, idx);
+                emit_local_set(code, locals_declare(locals, node->const_.name));
+            } else {
+                locals_declare(locals, node->const_.name);
             }
         }
         break;
@@ -6788,7 +7391,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     /* ---- Return ---- */
 
     case NODE_RETURN: {
-        int ret_tmp = locals_add(locals, "__ret_tmp");
+        int ret_tmp = locals_temp(locals, "__ret_tmp");
         if (ctx->defers.count > 0) {
             if (node->ret.value) {
                 compile_expr(node->ret.value, code, locals, ctx);
@@ -6834,6 +7437,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     case NODE_WHILE: {
         int saved_break = ctx->break_depth;
         int saved_continue = ctx->continue_depth;
+        wloop_push(node->while_loop.label, saved_break, saved_continue);
         /* while: block(break) > loop > body
            From body: br 0 = loop (continue), br 1 = block (break) */
         ctx->break_depth = 1;
@@ -6854,6 +7458,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         buf_byte(code, OP_END); /* block */
         ctx->break_depth = saved_break;
         ctx->continue_depth = saved_continue;
+        wloop_pop();
         break;
     }
 
@@ -6862,6 +7467,8 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     case NODE_FOR: {
         int saved_break = ctx->break_depth;
         int saved_continue = ctx->continue_depth;
+        wloop_push(node->for_loop.label, saved_break, saved_continue);
+        locals_scope_begin(locals);
         const char *var_name = "__for_elem";
         if (node->for_loop.pattern && VAL_TAG(node->for_loop.pattern) == NODE_PAT_IDENT)
             var_name = node->for_loop.pattern->pat_ident.name;
@@ -6869,13 +7476,13 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         /* Check if iterator is a range */
         if (node->for_loop.iter && VAL_TAG(node->for_loop.iter) == NODE_RANGE) {
             Node *range = node->for_loop.iter;
-            int idx = locals_ensure(locals, var_name);
-            int end_idx = locals_add(locals, "__for_end");
+            int idx = locals_declare_hidden(locals);
+            int end_idx = locals_temp(locals, "__for_end");
 
             /* Initialize: get start and end as raw i32 */
             compile_expr(range->range.start, code, locals, ctx);
             emit_call(code, RT_VAL_I32);
-            int raw_start = locals_add(locals, "__for_rs");
+            int raw_start = locals_temp(locals, "__for_rs");
             emit_local_set(code, raw_start);
 
             compile_expr(range->range.end, code, locals, ctx);
@@ -6885,10 +7492,11 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 buf_byte(code, OP_I32_ADD);
             }
             emit_local_set(code, end_idx);
+            locals_reveal(locals, idx, var_name);
 
             /* Set loop variable to start value */
             emit_local_get(code, raw_start);
-            int raw_idx = locals_add(locals, "__for_ri");
+            int raw_idx = locals_temp(locals, "__for_ri");
             emit_local_set(code, raw_idx);
 
             /* Structure: block(break) > loop > block(continue) > body
@@ -6935,13 +7543,14 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                we lower it to an array of char strings up front so the
                body sees one code point per iteration; arrays / tuples
                / maps pass through unchanged. */
-            int elem_idx = locals_ensure(locals, var_name);
-            int arr_idx = locals_add(locals, "__for_arr");
-            int len_idx = locals_add(locals, "__for_len");
-            int i_idx = locals_add(locals, "__for_i");
+            int elem_idx = locals_declare_hidden(locals);
+            int arr_idx = locals_temp(locals, "__for_arr");
+            int len_idx = locals_temp(locals, "__for_len");
+            int i_idx = locals_temp(locals, "__for_i");
 
             compile_expr(node->for_loop.iter, code, locals, ctx);
             emit_local_set(code, arr_idx);
+            locals_reveal(locals, elem_idx, var_name);
             /* if type(arr) == "str": arr = arr.chars() */
             emit_local_get(code, arr_idx);
             emit_call(code, RT_VAL_TAG);
@@ -6952,6 +7561,8 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_call(code, RT_STR_CHARS);
             emit_local_set(code, arr_idx);
             buf_byte(code, OP_END);
+            /* a range held in a value: its numbers, as an array */
+            emit_range_values(code, locals, arr_idx);
             /* if type(arr) == "map": arr = arr.keys() so for-k-in-m walks the
                insertion-ordered key set, not the underlying k/v flat array. */
             emit_local_get(code, arr_idx);
@@ -7010,8 +7621,10 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_END); /* loop */
             buf_byte(code, OP_END); /* block */
         }
+        locals_scope_end(locals);
         ctx->break_depth = saved_break;
         ctx->continue_depth = saved_continue;
+        wloop_pop();
         break;
     }
 
@@ -7020,6 +7633,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     case NODE_LOOP: {
         int saved_break = ctx->break_depth;
         int saved_continue = ctx->continue_depth;
+        wloop_push(node->loop.label, saved_break, saved_continue);
         ctx->break_depth = 1;
         ctx->continue_depth = 0;
         buf_byte(code, OP_BLOCK);
@@ -7033,22 +7647,34 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         buf_byte(code, OP_END); /* block */
         ctx->break_depth = saved_break;
         ctx->continue_depth = saved_continue;
+        wloop_pop();
         break;
     }
 
     /* ---- Break ---- */
 
-    case NODE_BREAK:
+    case NODE_BREAK: {
+        int db = ctx->break_depth, dc = ctx->continue_depth;
+        int k = wloop_target(ctx, node->brk.label, &db, &dc);
+        if (node->brk.value) {
+            compile_expr(node->brk.value, code, locals, ctx);
+            if (k >= 0 && k < 128 && g_wloops[k].bv >= 0) emit_local_set(code, g_wloops[k].bv);
+            else buf_byte(code, OP_DROP);
+        }
         buf_byte(code, OP_BR);
-        buf_leb128_u(code, (uint32_t)ctx->break_depth);
+        buf_leb128_u(code, (uint32_t)db);
         break;
+    }
 
     /* ---- Continue ---- */
 
-    case NODE_CONTINUE:
+    case NODE_CONTINUE: {
+        int db = ctx->break_depth, dc = ctx->continue_depth;
+        wloop_target(ctx, node->cont.label, &db, &dc);
         buf_byte(code, OP_BR);
-        buf_leb128_u(code, (uint32_t)ctx->continue_depth);
+        buf_leb128_u(code, (uint32_t)dc);
         break;
+    }
 
     /* ---- If statement ---- */
 
@@ -7089,7 +7715,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
     /* ---- Match statement ---- */
 
     case NODE_MATCH: {
-        int subject_idx = locals_add(locals, "__match_sub");
+        int subject_idx = locals_temp(locals, "__match_sub");
         compile_expr(node->match.subject, code, locals, ctx);
         emit_local_set(code, subject_idx);
 
@@ -7103,6 +7729,10 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             }
             buf_byte(code, OP_IF);
             buf_byte(code, WASM_TYPE_VOID);
+            /* each arm is one if deeper: a break / continue in it goes
+               out through those */
+            ctx->break_depth++;
+            ctx->continue_depth++;
             compile_pattern_bindings(arm->pattern, subject_idx, code, locals, ctx);
             compile_block(arm->body, code, locals, ctx);
             buf_byte(code, OP_ELSE);
@@ -7110,6 +7740,8 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         buf_byte(code, OP_NOP);
         for (int i = 0; i < node->match.arms.len; i++) {
             buf_byte(code, OP_END);
+            ctx->break_depth--;
+            ctx->continue_depth--;
         }
         break;
     }
@@ -7130,12 +7762,19 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_global_set(code, GLOBAL_ERR_FLAG);
             if (node->try_.catch_arms.len > 0) {
                 MatchArm *arm = &node->try_.catch_arms.items[0];
+                locals_scope_begin(locals);
                 if (arm->pattern && VAL_TAG(arm->pattern) == NODE_PAT_IDENT) {
-                    int eidx = locals_ensure(locals, arm->pattern->pat_ident.name);
+                    int eidx = locals_declare(locals, arm->pattern->pat_ident.name);
                     emit_global_get(code, GLOBAL_ERR_VAL);
                     emit_local_set(code, eidx);
                 }
+                /* the catch runs in an if: one level more to a loop's labels */
+                ctx->break_depth++;
+                ctx->continue_depth++;
                 compile_block(arm->body, code, locals, ctx);
+                locals_scope_end(locals);
+                ctx->break_depth--;
+                ctx->continue_depth--;
             }
             buf_byte(code, OP_END);
         }
@@ -7185,22 +7824,22 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
            to a local so sibling closures can pick it up via the mutual-
            reference patch in compile_block. */
         if (!node->fn_decl.name || !node->fn_decl.name[0]) break;
-        int fn_idx = (node->fn_decl.is_generator >> 16) & 0xFFFF;
-        if (fn_idx <= 0) break;  /* top-level (idx 0 reserved for that) or untracked */
+        int fn_idx = node->fn_decl.is_generator >> 1;
+        if (fn_idx <= 0 || fn_idx >= ctx->n_fn_infos) break;  /* top-level (idx 0 reserved for that) or untracked */
         FuncInfo *_fis = (FuncInfo*)ctx->fn_infos;
         if (!_fis) break;
         FuncInfo *fi = &_fis[fn_idx];
         if (fi->n_captures == 0) {
             /* Bind a bare function value to a local so siblings find it. */
             emit_val_new(code, TAG_FUNC, NUM_RT_FUNCS + fn_idx);
-            int local_idx = locals_ensure(locals, node->fn_decl.name);
+            int local_idx = locals_declare(locals, node->fn_decl.name);
             emit_local_set(code, local_idx);
             break;
         }
         /* Build env map and tagged function value, then bind to a local
            with the fn's name. Mirrors the NODE_LAMBDA expr emit. */
         emit_call(code, RT_MAP_NEW);
-        int env_tmp = locals_add(locals, "__cenv");
+        int env_tmp = locals_temp(locals, "__cenv");
         emit_local_set(code, env_tmp);
         for (int ci = 0; ci < fi->n_captures; ci++) {
             emit_local_get(code, env_tmp);
@@ -7244,7 +7883,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_call(code, RT_MAP_SET);
         }
         emit_val_new(code, TAG_FUNC, NUM_RT_FUNCS + fn_idx);
-        int cv = locals_add(locals, "__nfdv");
+        int cv = locals_temp(locals, "__nfdv");
         emit_local_tee(code, cv);
         emit_i32(code, 8);
         buf_byte(code, OP_I32_ADD);
@@ -7253,7 +7892,7 @@ static void compile_stmt_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         buf_leb128_u(code, 2);
         buf_leb128_u(code, 0);
         emit_local_get(code, cv);
-        int local_idx = locals_ensure(locals, node->fn_decl.name);
+        int local_idx = locals_declare(locals, node->fn_decl.name);
         emit_local_set(code, local_idx);
         break;
     }
@@ -8287,6 +8926,32 @@ static void emit_rt_val_eq(WasmBuf *body) {
     emit_local_get(body, 1);
     emit_call(body, RT_VAL_TAG);
     emit_local_set(body, btag);
+    /* an int and a float: equal as numbers (1 == 1.0) */
+    emit_local_get(body, atag);
+    emit_i32(body, TAG_INT);
+    buf_byte(body, OP_I32_EQ);
+    emit_local_get(body, btag);
+    emit_i32(body, TAG_FLOAT);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_AND);
+    emit_local_get(body, atag);
+    emit_i32(body, TAG_FLOAT);
+    buf_byte(body, OP_I32_EQ);
+    emit_local_get(body, btag);
+    emit_i32(body, TAG_INT);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_i32(body, TAG_BOOL);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_F64);
+    emit_local_get(body, 1);
+    emit_call(body, RT_VAL_F64);
+    buf_byte(body, OP_F64_EQ);
+    emit_call(body, RT_VAL_NEW);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
     /* if atag != btag -> stays 0 */
     emit_local_get(body, atag);
     emit_local_get(body, btag);
@@ -8689,6 +9354,7 @@ static int g_wasm_bi_op_fn = -1;
 static int g_wasm_bi_tof_fn = -1;
 static int g_wasm_fmt_fn = -1;
 static int g_wasm_int_fn = -1;
+static int g_wasm_fmod_fn = -1;
 
 /* return __xs_bi_op(op, local 0, local 1); op < 0 takes the op from local 2 */
 static void emit_bi_forward(WasmBuf *body, int op) {
@@ -8752,6 +9418,12 @@ static void emit_rt_int_op(WasmBuf *body) {
     emit_local_get(body, y);
     buf_byte(body, 0x50); /* i64.eqz */
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 2); emit_i32(body, WASM_IOP_REM); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_inline_str(body, "modulo by zero", sc);
+    emit_call(body, RT_RT_ERR);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
     emit_inline_str(body, "division by zero", sc);
     emit_call(body, RT_RT_ERR);
     buf_byte(body, OP_RETURN);
@@ -9421,7 +10093,26 @@ static void emit_rt_val_cmp_floataware(WasmBuf *body, uint8_t f64_op,
    i32.div_s would give -3 for that case, which disagrees with the
    interp / vm Python-style behaviour. Adjust by subtracting 1 from the
    raw quotient when the remainder is nonzero and the signs disagree. */
+/* a float either side: IEEE, like the native backends */
+static void emit_float_either(WasmBuf *body) {
+    emit_tag_check(body, 0, TAG_FLOAT);
+    emit_tag_check(body, 1, TAG_FLOAT);
+    buf_byte(body, OP_I32_OR);
+}
+
 static void emit_rt_val_floordiv(WasmBuf *body) {
+    /* floats: floor(a / b), so x // 0.0 is an infinity */
+    emit_float_either(body);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_F64);
+    emit_local_get(body, 1);
+    emit_call(body, RT_VAL_F64);
+    buf_byte(body, OP_F64_DIV);
+    buf_byte(body, 0x9C); /* f64.floor */
+    emit_call(body, RT_VAL_NEW_F64);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
     /* two ints: 64-bit */
     emit_both_intlike(body);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
@@ -9478,6 +10169,16 @@ static void emit_rt_val_floordiv(WasmBuf *body) {
 /* Truncated modulus: sign of result matches the dividend (a), matching
    C's % operator. -7 % 2 = -1. i32.rem_s already does this. */
 static void emit_rt_val_truncmod(WasmBuf *body) {
+    /* floats: C's fmod, exactly (x % 0.0 is NaN) */
+    if (g_wasm_fmod_fn >= 0) {
+        emit_float_either(body);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_local_get(body, 0);
+        emit_local_get(body, 1);
+        emit_call(body, g_wasm_fmod_fn);
+        buf_byte(body, OP_RETURN);
+        buf_byte(body, OP_END);
+    }
     /* two ints: 64-bit */
     emit_both_intlike(body);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
@@ -11114,6 +11815,31 @@ static void emit_rt_val_to_str(WasmBuf *body) {
     int tag = 1;
     emit_local_set(body, tag);
 
+    /* a range: start..end / start..=end, from [start, end, inclusive] */
+    emit_local_get(body, tag);
+    emit_i32(body, TAG_RANGE);
+    buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    for (int part = 0; part < 3; part++) {
+        emit_local_get(body, 0);
+        emit_call(body, RT_VAL_I32);
+        emit_i32(body, part == 0 ? 8 : part == 1 ? 16 : 12);
+        buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I32_LOAD); buf_leb128_u(body, 2); buf_leb128_u(body, 0);
+        if (part == 1) {
+            emit_call(body, RT_VAL_I32);
+            buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+            emit_inline_str(body, "..=", tag);
+            buf_byte(body, OP_ELSE);
+            emit_inline_str(body, "..", tag);
+            buf_byte(body, OP_END);
+        } else {
+            emit_call(body, RT_VAL_TO_STR);
+        }
+        if (part > 0) emit_call(body, RT_STR_CAT);
+    }
+    buf_byte(body, OP_ELSE);
+
     /* structs, class instances and type values: $obj_to_str */
     emit_local_get(body, tag);
     emit_i32(body, TAG_STRUCT);
@@ -11218,14 +11944,19 @@ static void emit_rt_val_to_str(WasmBuf *body) {
         emit_i32(body, TAG_INT);
         buf_byte(body, OP_I32_EQ);
         buf_byte(body, OP_I32_AND);
-        /* Also require the path string to start with the 0x1e marker. */
+        /* Also require the path string to start with the 0x1e marker
+           (read only once slot 0 is known to be a string: an int's
+           payload is no address) */
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
         emit_local_get(body, s0v);
         emit_call(body, RT_VAL_I32);
         buf_byte(body, OP_I32_LOAD8_U);
         buf_leb128_u(body, 0); buf_leb128_u(body, 0);
         emit_i32(body, 0x1e);
         buf_byte(body, OP_I32_EQ);
-        buf_byte(body, OP_I32_AND);
+        buf_byte(body, OP_ELSE);
+        emit_i32(body, 0);
+        buf_byte(body, OP_END);
         buf_byte(body, OP_ELSE);
         emit_i32(body, 0);
         buf_byte(body, OP_END);
@@ -11587,6 +12318,7 @@ static void emit_rt_val_to_str(WasmBuf *body) {
     buf_byte(body, OP_END); /* bool */
     buf_byte(body, OP_END); /* string */
     buf_byte(body, OP_END); /* null tag */
+    buf_byte(body, OP_END); /* range */
     buf_byte(body, OP_END); /* null ptr */
 }
 
@@ -12379,6 +13111,22 @@ static void emit_rt_arr_remove(WasmBuf *body) {
 
 static void emit_rt_map_get(WasmBuf *body) {
     /* local 0=map, 1=key, 2=dp, 3=len, 4=i, 5=k_ptr */
+    /* nothing to look in unless it's a map (or an instance): its payload
+       isn't a pointer to entries */
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_TAG);
+    emit_local_set(body, 2);
+    emit_local_get(body, 2); emit_i32(body, TAG_MAP); buf_byte(body, OP_I32_NE);
+    emit_local_get(body, 2); emit_i32(body, TAG_STRUCT); buf_byte(body, OP_I32_NE);
+    buf_byte(body, OP_I32_AND);
+    emit_local_get(body, 2); emit_i32(body, TAG_CLASS); buf_byte(body, OP_I32_NE);
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_i32(body, TAG_NULL);
+    emit_i32(body, 0);
+    emit_call(body, RT_VAL_NEW);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
     /* Linear scan for matching key by comparing payloads */
     emit_local_get(body, 0);
     emit_call(body, RT_VAL_I32);
@@ -12845,6 +13593,92 @@ static void emit_rt_val_bit_not(WasmBuf *body) {
    `>>` by 32 or more settles at 0 / -1 instead of wrapping the count.
    locals: 2 = scratch for the error string */
 static void emit_rt_val_bitwise(WasmBuf *body, uint8_t op) {
+    int iop = op == OP_I32_AND ? WASM_IOP_AND : op == OP_I32_OR ? WASM_IOP_OR :
+              op == OP_I32_XOR ? WASM_IOP_XOR : op == OP_I32_SHL ? WASM_IOP_SHL : WASM_IOP_SHR;
+    /* a big int on either side (the other an int): the xs helpers */
+    emit_tag_check(body, 0, TAG_BIGINT);
+    emit_tag_check(body, 1, TAG_BIGINT);
+    buf_byte(body, OP_I32_OR);
+    emit_tag_check(body, 0, TAG_INT);
+    emit_tag_check(body, 0, TAG_BIGINT);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_I32_AND);
+    emit_tag_check(body, 1, TAG_INT);
+    emit_tag_check(body, 1, TAG_BIGINT);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_I32_AND);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    if (op == OP_I32_SHL || op == OP_I32_SHR_S) {
+        /* a big count, or a negative one */
+        emit_tag_check(body, 1, TAG_BIGINT);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_inline_str(body, "shift count too large", 2);
+        emit_call(body, RT_RT_ERR);
+        buf_byte(body, OP_RETURN);
+        buf_byte(body, OP_END);
+        emit_local_get(body, 1);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+        buf_byte(body, 0x53); /* i64.lt_s */
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_inline_str(body, "shift count cannot be negative", 2);
+        emit_call(body, RT_RT_ERR);
+        buf_byte(body, OP_RETURN);
+        buf_byte(body, OP_END);
+    }
+    emit_bi_forward(body, iop);
+    buf_byte(body, OP_END);
+    if (op == OP_I32_SHL) {
+        /* int << int: past 64 bits, the xs helpers make the big int */
+        emit_tag_check(body, 0, TAG_INT);
+        emit_tag_check(body, 1, TAG_INT);
+        buf_byte(body, OP_I32_AND);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        /* count in [0, 64) and (a << c) >> c == a, else a != 0 grows */
+        emit_local_get(body, 1);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+        buf_byte(body, 0x59); /* i64.ge_s: count >= 0 */
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_local_get(body, 0);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        buf_byte(body, 0x50); /* i64.eqz: a == 0 stays 0 */
+        buf_byte(body, OP_I32_EQZ);
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_local_get(body, 1);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 64);
+        buf_byte(body, 0x59); /* count >= 64 */
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_bi_forward(body, WASM_IOP_SHL);
+        buf_byte(body, OP_END);
+        /* ((a << c) >> c) != a */
+        emit_local_get(body, 0);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        emit_local_get(body, 1);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        buf_byte(body, 0x86); /* i64.shl */
+        emit_local_get(body, 1);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        buf_byte(body, 0x87); /* i64.shr_s */
+        emit_local_get(body, 0);
+        emit_i32(body, 8); buf_byte(body, OP_I32_ADD);
+        buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 0);
+        buf_byte(body, 0x52); /* i64.ne */
+        buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+        emit_bi_forward(body, WASM_IOP_SHL);
+        buf_byte(body, OP_END);
+        buf_byte(body, OP_END);
+        buf_byte(body, OP_END);
+        buf_byte(body, OP_END);
+    }
     emit_tag_check(body, 0, TAG_INT);
     emit_tag_check(body, 1, TAG_INT);
     buf_byte(body, OP_I32_AND);
@@ -13061,6 +13895,28 @@ static void emit_rt_i32_to_str(WasmBuf *body) {
    (i.e. not a UTF-8 continuation byte). */
 static void emit_rt_str_len(WasmBuf *body) {
     int ptr = 1, blen = 2, count = 3, i = 4, b = 5;
+    /* a value with no length (null, a number, a bool, a fn) has 0 */
+    emit_local_get(body, 0);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_TAG);
+    emit_local_set(body, b);
+    emit_local_get(body, b); emit_i32(body, TAG_NULL); buf_byte(body, OP_I32_EQ);
+    emit_local_get(body, b); emit_i32(body, TAG_BOOL); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
+    emit_local_get(body, b); emit_i32(body, TAG_INT); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
+    emit_local_get(body, b); emit_i32(body, TAG_FLOAT); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
+    emit_local_get(body, b); emit_i32(body, TAG_FUNC); buf_byte(body, OP_I32_EQ);
+    buf_byte(body, OP_I32_OR);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_VOID);
+    emit_i32(body, TAG_INT);
+    emit_i32(body, 0);
+    emit_call(body, RT_VAL_NEW);
+    buf_byte(body, OP_RETURN);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_END);
     emit_local_get(body, 0);
     buf_byte(body, OP_I32_EQZ);
     buf_byte(body, OP_IF);
@@ -15561,6 +16417,31 @@ static int is_top_level_fn(FuncMap *funcs, const char *name) {
 /* drops from out[] the names body binds itself (defined further down) */
 static void wasm_scrub_direct_binds(Node *body, char **out, int *n);
 
+/* identifiers under n: a bound on how many names it can capture */
+static void wasm_count_idents_cb(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (!n) return;
+    if (VAL_TAG(n) == NODE_IDENT) (*(int *)ud)++;
+    wv_children(n, wasm_count_idents_cb, ud);
+}
+static int wasm_count_idents(Node *n) {
+    int c = 0;
+    if (n) {
+        if (VAL_TAG(n) == NODE_IDENT) c++;
+        wv_children(n, wasm_count_idents_cb, &c);
+    }
+    return c;
+}
+
+/* functions under n: every fn, lambda and tag body gets a FuncInfo */
+static void wasm_count_fns_cb(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (!n) return;
+    if (VAL_TAG(n) == NODE_FN_DECL || VAL_TAG(n) == NODE_LAMBDA || VAL_TAG(n) == NODE_TAG_DECL)
+        (*(int *)ud)++;
+    wv_children(n, wasm_count_fns_cb, ud);
+}
+
 static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
                               char **out, int *n, int max) {
     if (!node || *n >= max) return;
@@ -15756,9 +16637,10 @@ static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
         Node *nb = is_lam ? node->lambda.body : node->fn_decl.body;
         ParamList *np = is_lam ? &node->lambda.params : &node->fn_decl.params;
         if (!nb) break;
-        char *tmp[256];
+        int tmax = wasm_count_idents(nb) + 1;
+        char **tmp = xs_malloc(sizeof(char *) * (size_t)tmax);
         int tn = 0;
-        collect_free_vars(nb, np, funcs, tmp, &tn, 256);
+        collect_free_vars(nb, np, funcs, tmp, &tn, tmax);
         wasm_scrub_direct_binds(nb, tmp, &tn);
         for (int i = 0; i < tn; i++) {
             int keep = 1;
@@ -15769,6 +16651,7 @@ static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
             if (keep && *n < max) out[(*n)++] = tmp[i];
             else free(tmp[i]);
         }
+        free(tmp);
         break;
     }
     default: break;
@@ -15781,7 +16664,105 @@ static void collect_nested_cb(Node **slot, void *ud) {
     c->count = collect_nested(*slot, c->out, c->max, c->funcs, c->count);
 }
 
+static int wv_is_fn(Node *n);
+/* the nodes collect_nested is inside of, innermost last */
+static Node **g_wcn_stack;
+static int g_wcn_n, g_wcn_cap;
+
+typedef struct { const char *name; int found; } WFnBinds;
+static void wasm_fn_binds_cb(Node **slot, void *ud) {
+    WFnBinds *b = ud;
+    Node *n = *slot;
+    if (!n || b->found || wv_is_fn(n)) return;
+    const char *nm = NULL;
+    if (VAL_TAG(n) == NODE_LET || VAL_TAG(n) == NODE_VAR) nm = n->let.name;
+    else if (VAL_TAG(n) == NODE_CONST) nm = n->const_.name;
+    else if (VAL_TAG(n) == NODE_PAT_IDENT) nm = n->pat_ident.name;
+    else if (VAL_TAG(n) == NODE_PAT_CAPTURE) nm = n->pat_capture.name;
+    if (nm && strcmp(nm, b->name) == 0) { b->found = 1; return; }
+    wv_children(n, wasm_fn_binds_cb, ud);
+}
+
+/* whether fn has name as a parameter or binds it in its own body */
+static int wasm_fn_binds(Node *fn, const char *name) {
+    ParamList *ps = VAL_TAG(fn) == NODE_LAMBDA ? &fn->lambda.params :
+                    VAL_TAG(fn) == NODE_FN_DECL ? &fn->fn_decl.params :
+                    VAL_TAG(fn) == NODE_TAG_DECL ? &fn->tag_decl.params : NULL;
+    for (int i = 0; ps && i < ps->len; i++)
+        if (ps->items[i].name && strcmp(ps->items[i].name, name) == 0) return 1;
+    Node *body = VAL_TAG(fn) == NODE_LAMBDA ? fn->lambda.body :
+                 VAL_TAG(fn) == NODE_FN_DECL ? fn->fn_decl.body :
+                 VAL_TAG(fn) == NODE_TAG_DECL ? fn->tag_decl.body : NULL;
+    if (!body) return 0;
+    WFnBinds b = { name, 0 };
+    wasm_fn_binds_cb(&body, &b);
+    return b.found;
+}
+
+/* whether a pattern binds name */
+static int wasm_pat_binds(Node *pat, const char *name) {
+    if (!pat) return 0;
+    WFnBinds b = { name, 0 };
+    wasm_fn_binds_cb(&pat, &b);
+    return b.found;
+}
+
+/* whether an enclosing node other than a function declares name for
+   the code inside it: a block's own let / var / const / fn, a for
+   loop's pattern, a match arm's or a catch's */
+static int wasm_scope_binds(Node *a, const char *name) {
+    switch (VAL_TAG(a)) {
+    case NODE_BLOCK:
+        for (int i = 0; i < a->block.stmts.len; i++) {
+            Node *st = a->block.stmts.items[i];
+            if (!st) continue;
+            const char *nm = (VAL_TAG(st) == NODE_LET || VAL_TAG(st) == NODE_VAR) ? st->let.name :
+                             VAL_TAG(st) == NODE_CONST ? st->const_.name :
+                             VAL_TAG(st) == NODE_FN_DECL ? st->fn_decl.name : NULL;
+            if (nm && strcmp(nm, name) == 0) return 1;
+            if ((VAL_TAG(st) == NODE_LET || VAL_TAG(st) == NODE_VAR) && st->let.pattern &&
+                wasm_pat_binds(st->let.pattern, name)) return 1;
+        }
+        return 0;
+    case NODE_FOR:
+        return wasm_pat_binds(a->for_loop.pattern, name);
+    case NODE_MATCH:
+        for (int i = 0; i < a->match.arms.len; i++)
+            if (wasm_pat_binds(a->match.arms.items[i].pattern, name)) return 1;
+        return 0;
+    case NODE_TRY:
+        for (int i = 0; i < a->try_.catch_arms.len; i++)
+            if (wasm_pat_binds(a->try_.catch_arms.items[i].pattern, name)) return 1;
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+/* after a FuncInfo's captures are final: which of them something around
+   it binds (the function itself is on top of the stack) */
+static void wasm_mark_local_captures(FuncInfo *fi) {
+    fi->cap_local = xs_calloc((size_t)fi->n_captures + 1, 1);
+    for (int ci = 0; ci < fi->n_captures; ci++)
+        for (int k = g_wcn_n - 2; k >= 0 && !fi->cap_local[ci]; k--) {
+            Node *a = g_wcn_stack[k];
+            if (wv_is_fn(a) ? wasm_fn_binds(a, fi->captures[ci])
+                            : wasm_scope_binds(a, fi->captures[ci]))
+                fi->cap_local[ci] = 1;
+        }
+}
+
+static int collect_nested_at(Node *node, FuncInfo *out, int max, FuncMap *funcs, int count);
 static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, int count) {
+    if (!node) return count;
+    W_GROW(g_wcn_stack, g_wcn_cap, g_wcn_n);
+    g_wcn_stack[g_wcn_n++] = node;
+    count = collect_nested_at(node, out, max, funcs, count);
+    g_wcn_n--;
+    return count;
+}
+
+static int collect_nested_at(Node *node, FuncInfo *out, int max, FuncMap *funcs, int count) {
     if (!node || count >= max) return count;
 
     if (VAL_TAG(node) == NODE_LAMBDA) {
@@ -15792,16 +16773,19 @@ static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, in
         out[count].node = node;
         /* Detect captured (free) variables */
         out[count].n_captures = 0;
+        int cap_max = wasm_count_idents(node->lambda.body) + 1;
+        out[count].captures = xs_malloc(sizeof(char *) * (size_t)cap_max);
         collect_free_vars(node->lambda.body, &node->lambda.params, funcs,
-                          out[count].captures, &out[count].n_captures, MAX_CAPTURES);
+                          out[count].captures, &out[count].n_captures, cap_max);
         wasm_scrub_direct_binds(node->lambda.body, out[count].captures, &out[count].n_captures);
+        wasm_mark_local_captures(&out[count]);
         /* If there are captures, add __env as first hidden param */
         if (out[count].n_captures > 0)
             out[count].n_params = node->lambda.params.len + 1;
         else
             out[count].n_params = node->lambda.params.len;
         /* Stash the func index in node for later retrieval */
-        node->lambda.is_generator = (node->lambda.is_generator & 1) | ((count) << 16);
+        node->lambda.is_generator = (node->lambda.is_generator & 1) | ((count) << 1);
         count++;
         /* Also scan lambda body for nested lambdas */
         count = collect_nested(node->lambda.body, out, max, funcs, count);
@@ -15825,14 +16809,17 @@ static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, in
             funcs_add(funcs, fname);
             out[count].node = node;
             out[count].n_captures = 0;
+            int cap_max = wasm_count_idents(node->fn_decl.body) + 1;
+            out[count].captures = xs_malloc(sizeof(char *) * (size_t)cap_max);
             collect_free_vars(node->fn_decl.body, &node->fn_decl.params, funcs,
-                              out[count].captures, &out[count].n_captures, MAX_CAPTURES);
+                              out[count].captures, &out[count].n_captures, cap_max);
             wasm_scrub_direct_binds(node->fn_decl.body, out[count].captures, &out[count].n_captures);
+            wasm_mark_local_captures(&out[count]);
             if (out[count].n_captures > 0)
                 out[count].n_params = node->fn_decl.params.len + 1;
             else
                 out[count].n_params = node->fn_decl.params.len;
-            node->fn_decl.is_generator = (node->fn_decl.is_generator & 1) | ((count) << 16);
+            node->fn_decl.is_generator = (node->fn_decl.is_generator & 1) | ((count) << 1);
             count++;
         }
         count = collect_nested(node->fn_decl.body, out, max, funcs, count);
@@ -15897,16 +16884,22 @@ static int collect_nested(Node *node, FuncInfo *out, int max, FuncMap *funcs, in
         count = collect_nested(node->binop.left, out, max, funcs, count);
         count = collect_nested(node->binop.right, out, max, funcs, count);
         break;
+    /* the conditions and the iterator too: a lambda in one is a
+       function like any other */
     case NODE_IF:
+        count = collect_nested(node->if_expr.cond, out, max, funcs, count);
         count = collect_nested(node->if_expr.then, out, max, funcs, count);
         if (node->if_expr.else_branch)
             count = collect_nested(node->if_expr.else_branch, out, max, funcs, count);
+        count = collect_nested_list(&node->if_expr.elif_conds, out, max, funcs, count);
         count = collect_nested_list(&node->if_expr.elif_thens, out, max, funcs, count);
         break;
     case NODE_FOR:
+        count = collect_nested(node->for_loop.iter, out, max, funcs, count);
         count = collect_nested(node->for_loop.body, out, max, funcs, count);
         break;
     case NODE_WHILE:
+        count = collect_nested(node->while_loop.cond, out, max, funcs, count);
         count = collect_nested(node->while_loop.body, out, max, funcs, count);
         break;
     case NODE_RETURN:
@@ -16240,6 +17233,121 @@ static void wasm_derive_use_alias(const char *path, char *out, size_t cap) {
     if (out[0] == '\0') snprintf(out, cap, "_mod");
 }
 
+/* i32 1 if the value in local v is an enum value (an array whose slot 0
+   is the marked path string, \x1e\x01\x1e...), else 0 */
+static void emit_is_enum_val(WasmBuf *code, LocalMap *locals, int v) {
+    int s0 = locals_temp(locals, "__ise0");
+    emit_local_get(code, v);
+    emit_call(code, RT_VAL_TAG);
+    emit_i32(code, TAG_ARRAY);
+    buf_byte(code, OP_I32_EQ);
+    buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+    emit_local_get(code, v);
+    emit_call(code, RT_ARR_LEN);
+    emit_i32(code, 2);
+    buf_byte(code, OP_I32_GE_S);
+    buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+    emit_local_get(code, v);
+    emit_int_val(code, 0);
+    emit_call(code, RT_ARR_GET);
+    emit_local_tee(code, s0);
+    emit_call(code, RT_VAL_TAG);
+    emit_i32(code, TAG_STRING);
+    buf_byte(code, OP_I32_EQ);
+    buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+    /* length (the cell's extra word) at least 3 */
+    emit_local_get(code, s0);
+    emit_i32(code, 8); buf_byte(code, OP_I32_ADD);
+    buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+    emit_i32(code, 3);
+    buf_byte(code, OP_I32_GE_S);
+    buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+    /* the first three bytes, little-endian: 1e 01 1e */
+    emit_local_get(code, s0);
+    emit_call(code, RT_VAL_I32);
+    buf_byte(code, OP_I32_LOAD16_U); buf_leb128_u(code, 0); buf_leb128_u(code, 0);
+    emit_i32(code, 0x011e);
+    buf_byte(code, OP_I32_EQ);
+    emit_local_get(code, s0);
+    emit_call(code, RT_VAL_I32);
+    buf_byte(code, OP_I32_LOAD8_U); buf_leb128_u(code, 0); buf_leb128_u(code, 2);
+    emit_i32(code, 0x1e);
+    buf_byte(code, OP_I32_EQ);
+    buf_byte(code, OP_I32_AND);
+    buf_byte(code, OP_ELSE); emit_i32(code, 0); buf_byte(code, OP_END);
+    buf_byte(code, OP_ELSE); emit_i32(code, 0); buf_byte(code, OP_END);
+    buf_byte(code, OP_ELSE); emit_i32(code, 0); buf_byte(code, OP_END);
+    buf_byte(code, OP_ELSE); emit_i32(code, 0); buf_byte(code, OP_END);
+}
+
+/* If the value in local v is a range ([start, end, inclusive] behind a
+   range tag), replace it with an array of its numbers. */
+static void emit_range_values(WasmBuf *code, LocalMap *locals, int v) {
+    int dp = locals_temp(locals, "__rvdp");
+    int k = locals_temp(locals, "__rvk");
+    int e = locals_temp(locals, "__rve");
+    int out = locals_temp(locals, "__rvout");
+    emit_local_get(code, v);
+    emit_call(code, RT_VAL_TAG);
+    emit_i32(code, TAG_RANGE);
+    buf_byte(code, OP_I32_EQ);
+    buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_VOID);
+    emit_local_get(code, v);
+    emit_call(code, RT_VAL_I32);
+    emit_local_set(code, dp);
+    for (int slot = 0; slot < 2; slot++) {
+        emit_local_get(code, dp);
+        emit_i32(code, 8 + 4 * slot);
+        buf_byte(code, OP_I32_ADD);
+        buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+        emit_call(code, RT_VAL_I32);
+        emit_local_set(code, slot == 0 ? k : e);
+    }
+    /* inclusive: one more */
+    emit_local_get(code, e);
+    emit_local_get(code, dp);
+    emit_i32(code, 16);
+    buf_byte(code, OP_I32_ADD);
+    buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+    emit_call(code, RT_VAL_I32);
+    buf_byte(code, OP_I32_ADD);
+    emit_local_set(code, e);
+    emit_call(code, RT_ARR_NEW);
+    emit_local_set(code, out);
+    buf_byte(code, OP_BLOCK); buf_byte(code, WASM_TYPE_VOID);
+    buf_byte(code, OP_LOOP); buf_byte(code, WASM_TYPE_VOID);
+    emit_local_get(code, k);
+    emit_local_get(code, e);
+    buf_byte(code, OP_I32_GE_S);
+    buf_byte(code, OP_BR_IF); buf_leb128_u(code, 1);
+    emit_local_get(code, out);
+    emit_i32(code, TAG_INT);
+    emit_local_get(code, k);
+    emit_call(code, RT_VAL_NEW);
+    emit_call(code, RT_ARR_PUSH);
+    emit_local_get(code, k);
+    emit_i32(code, 1);
+    buf_byte(code, OP_I32_ADD);
+    emit_local_set(code, k);
+    buf_byte(code, OP_BR); buf_leb128_u(code, 0);
+    buf_byte(code, OP_END); buf_byte(code, OP_END);
+    emit_local_get(code, out);
+    emit_local_set(code, v);
+    buf_byte(code, OP_END);
+}
+
+/* wasm has a square root instruction and nothing more: the rest of
+   the floating point comes from methods.c */
+static const char *const g_wasm_libm[] = { "sqrt", NULL };
+/* the builtin methods this target does itself; methods.c has the rest */
+static const char *const g_wasm_native_methods[] = {
+    "abs", "any", "bytes", "ceil", "chars", "clone", "concat", "contains", "copy", "delete",
+    "end", "ends_with", "entries", "find_index", "first", "flat", "flatten", "floor", "get",
+    "graphemes", "has", "is_a", "is_empty", "keys", "len", "length", "partition",
+    "pop", "product", "push", "remove", "round", "size", "sort", "sqrt", "start",
+    "starts_with", "to_str", "to_string", "values", NULL
+};
+
 static WasmUseMod *wasm_load_use_module(const char *resolved) {
     for (int i = 0; i < g_n_wasm_use_mods; i++)
         if (g_wasm_use_mods[i].path && strcmp(g_wasm_use_mods[i].path, resolved) == 0)
@@ -16261,6 +17369,10 @@ static WasmUseMod *wasm_load_use_module(const char *resolved) {
     }
     { const char *ce = lower_classes(prog);
       if (ce) fprintf(stderr, "xs --emit wasm: %s: %s not supported on this target\n", resolved, ce); }
+    lower_operators(prog);
+    lower_methods(prog, g_wasm_native_methods, g_wasm_libm);
+    lower_calls(prog, 1);
+    lower_finally(prog);
     int slot = g_n_wasm_use_mods++;
     g_wasm_use_mods[slot].path       = path_owned;
     g_wasm_use_mods[slot].prog       = prog;
@@ -17227,6 +18339,33 @@ static Node *wasm_build_json_helpers(void) {
    CREATE TABLE / INSERT INTO, query handles SELECT * with an optional
    `WHERE col = value` clause. Implemented in xs source so the parser
    is robust and the wasm side stays one map of three lambdas. */
+/* A task (what spawn gives) and its await. Tasks run in turn here, so
+   a task holds what its body gave, or the error it threw. */
+static int g_wasm_tasks_used;
+static Node *wasm_build_task_helpers(void) {
+    static const char *src =
+        "fn __xs_task_done(v) { return #{\"__xs_task\": true, \"_result\": v} }\n"
+        "fn __xs_task_fail(e) { return #{\"__xs_task\": true, \"_error\": e} }\n"
+        "fn __xs_await(t) {\n"
+        "    if type(t) == \"map\" and t.has(\"__xs_task\") {\n"
+        "        if t.has(\"_error\") { throw t[\"_error\"] }\n"
+        "        return t[\"_result\"]\n"
+        "    }\n"
+        "    return t\n"
+        "}\n";
+    Lexer lex; lexer_init(&lex, src, "<wasm-task-helpers>");
+    TokenArray ta = lexer_tokenize(&lex);
+    Parser p; parser_init(&p, &ta, "<wasm-task-helpers>");
+    Node *prog = parser_parse(&p);
+    token_array_free(&ta);
+    comment_list_free(&lex.comments);
+    if (!prog || p.had_error) {
+        if (prog) node_free(prog);
+        return NULL;
+    }
+    return prog;
+}
+
 static Node *wasm_build_repeat_helper(void) {
     static const char *src =
         "fn __xs_array_repeat(v, n) {\n"
@@ -17428,19 +18567,42 @@ static Node *wasm_build_bigint_helpers(void) {
         "}\n"
         "\n"
         "fn __xs_bi_pow2(n) {\n"
-        "    var r = 1\n"
+        "    return 2 ** n\n"
+        "}\n"
+        "\n"
+        "-- & | ^ as on two's complement numbers, 32 bits at a time\n"
+        "fn __xs_bi_bits(op, a, b) {\n"
+        "    let m = 4294967296\n"
+        "    let x = if a < 0 { -a } else { a }\n"
+        "    let y = if b < 0 { -b } else { b }\n"
+        "    var big = m\n"
+        "    var n = 1\n"
+        "    while big <= x or big <= y {\n"
+        "        big = big * m\n"
+        "        n = n + 1\n"
+        "    }\n"
+        "    big = big * m\n"
+        "    var xa = if a < 0 { big + a } else { a }\n"
+        "    var xb = if b < 0 { big + b } else { b }\n"
+        "    var r = 0\n"
+        "    var p = 1\n"
         "    var i = 0\n"
-        "    while i < n {\n"
-        "        r = r * 2\n"
+        "    while i <= n {\n"
+        "        let wa = xa % m\n"
+        "        let wb = xb % m\n"
+        "        let w = if op == 5 { wa & wb } else if op == 6 { wa | wb } else { wa ^ wb }\n"
+        "        r = r + w * p\n"
+        "        p = p * m\n"
+        "        xa = xa / m\n"
+        "        xb = xb / m\n"
         "        i = i + 1\n"
         "    }\n"
+        "    if r >= big / 2 { r = r - big }\n"
         "    return r\n"
         "}\n"
         "\n"
         "fn __xs_bi_op(op, a, b) {\n"
-        "    if op == 5 or op == 6 or op == 7 {\n"
-        "        throw #{\"kind\": \"type mismatch\", \"message\": \"bitwise operators past 64 bits are not supported by --emit wasm\"}\n"
-        "    }\n"
+        "    if op == 5 or op == 6 or op == 7 { return __xs_bi_bits(op, a, b) }\n"
         "    if op == 8 { return __xs_bi_op(2, a, __xs_bi_pow2(b)) }\n"
         "    if op == 9 { return __xs_bi_op(14, a, __xs_bi_pow2(b)) }\n"
         "    let sa = str(a)\n"
@@ -17605,6 +18767,25 @@ static Node *wasm_build_bigint_helpers(void) {
         "        i = i - 1\n"
         "    }\n"
         "    return s\n"
+        "}\n"
+        "\n"
+        "fn __xs_fmod(a, b) {\n"
+        "    var r = a * 1.0\n"
+        "    var m = b * 1.0\n"
+        "    if r != r or m != m or m == 0.0 or r - r != 0.0 { return 0.0 / 0.0 }\n"
+        "    if m - m != 0.0 { return r }\n"
+        "    let neg = r < 0.0 or (r == 0.0 and 1.0 / r < 0.0)\n"
+        "    if r < 0.0 { r = -r }\n"
+        "    if m < 0.0 { m = -m }\n"
+        "    if r < m { return if neg { -r } else { r } }\n"
+        "    var t = m\n"
+        "    while t <= r - t { t = t + t }\n"
+        "    while true {\n"
+        "        if r >= t { r = r - t }\n"
+        "        if t == m { break }\n"
+        "        t = t * 0.5\n"
+        "    }\n"
+        "    return if neg { -r } else { r }\n"
         "}\n"
         "\n"
         "fn __xs_fmt_float(f) {\n"
@@ -18136,7 +19317,30 @@ static void wasm_rename_main_refs(Node *n) {
 static Node *lower_node(Node *n);
 static void lower_nodelist(NodeList *l) {
     if (!l) return;
-    for (int i = 0; i < l->len; i++) l->items[i] = lower_node(l->items[i]);
+    for (int i = 0; i < l->len; i++) {
+        Node *st = l->items[i];
+        /* a spawn whose value nobody keeps just runs, here and now: an
+           error in it goes on to the code around, as nothing awaits it */
+        Node *sp = st && VAL_TAG(st) == NODE_EXPR_STMT ? st->expr_stmt.expr : st;
+        if (sp && VAL_TAG(sp) == NODE_SPAWN) {
+            Node *inner = lower_node(sp->spawn_.expr);
+            sp->spawn_.expr = NULL;
+            if (sp == st) { node_free(st); l->items[i] = inner; }
+            else { node_free(sp); st->expr_stmt.expr = inner; }
+            continue;
+        }
+        l->items[i] = lower_node(st);
+    }
+}
+
+/* f(arg) as a node */
+static Node *mk_call1(const char *f, Node *arg, Span sp) {
+    Node *c = node_new(NODE_CALL, sp);
+    c->call.callee = mk_ident(f);
+    c->call.args = nodelist_new();
+    nodelist_push(&c->call.args, arg);
+    c->call.kwargs = nodepairlist_new();
+    return c;
 }
 static void lower_nodepairlist(NodePairList *l) {
     if (!l) return;
@@ -18150,16 +19354,33 @@ static Node *lower_node(Node *n) {
     if (!n) return NULL;
     switch (VAL_TAG(n)) {
     case NODE_AWAIT: {
+        /* a task that failed raises its error at the await */
         Node *inner = lower_node(n->await_.expr);
+        Span sp = n->span;
         n->await_.expr = NULL;
         node_free(n);
-        return inner;
+        g_wasm_tasks_used = 1;
+        return mk_call1("__xs_await", inner, sp);
     }
     case NODE_SPAWN: {
+        /* Tasks run in turn, so this one runs now; what it gives, or
+           the error it throws, waits in its task for the await:
+           try { __xs_task_done(B) } catch __se { __xs_task_fail(__se) } */
         Node *inner = lower_node(n->spawn_.expr);
+        Span sp = n->span;
         n->spawn_.expr = NULL;
         node_free(n);
-        return inner;
+        g_wasm_tasks_used = 1;
+        Node *t = node_new(NODE_TRY, sp);
+        t->try_.body = mk_call1("__xs_task_done", inner, sp);
+        t->try_.catch_arms = matcharmlist_new();
+        MatchArm arm = {0};
+        arm.pattern = node_new(NODE_PAT_IDENT, sp);
+        arm.pattern->pat_ident.name = xs_strdup("__se");
+        arm.body = mk_call1("__xs_task_fail", mk_ident("__se"), sp);
+        matcharmlist_push(&t->try_.catch_arms, arm);
+        t->try_.finally_block = NULL;
+        return t;
     }
     case NODE_NURSERY: {
         Node *body = lower_node(n->nursery_.body);
@@ -19483,7 +20704,7 @@ static int wasm_program_has_generators(Node *n) {
 static Node *wasm_build_generator_helpers(void) {
     static const char *gen_src =
         "fn __gen_iter(g) {\n"
-        "    if type(g) == \"map\" {\n"
+        "    if type(g) == \"generator\" {\n"
         "        let items = g[\"__items\"]\n"
         "        if items != null { return items }\n"
         "    }\n"
@@ -19762,7 +20983,6 @@ static void wasm_pre_lower_collections(Node *n) {
    ======================================================================== */
 
 #define WASM_ACTOR_MAX_UPVALS 32
-#define WASM_ACTOR_MAX_PER_FN 8
 
 typedef struct {
     char *names[WASM_ACTOR_MAX_UPVALS];
@@ -20445,6 +21665,15 @@ static Node *replace_spawn_for(Node *n, ActorSpawnMap *maps, int n_maps) {
    (caller splices them into the program). */
 static int g_wasm_nested_actor_seq = 0;
 
+/* push onto a growable node worklist */
+static void wl_push(Node ***w, int *n, int *cap, Node *x) {
+    if (*n == *cap) {
+        *cap = *cap ? *cap * 2 : 64;
+        *w = xs_realloc(*w, (size_t)*cap * sizeof(Node *));
+    }
+    (*w)[(*n)++] = x;
+}
+
 static void process_fn_body_for_actors(Node *body_node, NodeList *out_classes,
                                        NameSet *enclosing_decls)
 {
@@ -20456,7 +21685,8 @@ static void process_fn_body_for_actors(Node *body_node, NodeList *out_classes,
     /* Helper: walk every block-level stmt in body_node, but skip
        nested fn/lambda bodies. Build an array of pointers-to-stmt
        slots so we can mutate in place. */
-    Node *actors[WASM_ACTOR_MAX_PER_FN];
+    Node **actors = NULL;
+    int actors_cap = 0;
     int  n_actors = 0;
 
     /* Inline traversal: gather actor decl pointers */
@@ -20465,45 +21695,47 @@ static void process_fn_body_for_actors(Node *body_node, NodeList *out_classes,
     /* Local lambda-like function via macro: not portable, so write it
        out explicitly with an explicit stack. */
 
-    /* Use a 64-slot worklist; covers nested blocks plenty. */
-    Node *work[64];
+    Node **work = NULL;
+    int work_cap = 0;
     int work_n = 0;
-    work[work_n++] = stmts_owner;
-    while (work_n > 0 && n_actors < WASM_ACTOR_MAX_PER_FN) {
+    wl_push(&work, &work_n, &work_cap, stmts_owner);
+    while (work_n > 0) {
         Node *cur = work[--work_n];
         if (!cur) continue;
         switch (VAL_TAG(cur)) {
         case NODE_ACTOR_DECL:
+            W_GROW(actors, actors_cap, n_actors);
             actors[n_actors++] = cur;
             break;
         case NODE_BLOCK:
-            for (int i = 0; i < cur->block.stmts.len && work_n < 64; i++)
-                work[work_n++] = cur->block.stmts.items[i];
-            if (work_n < 64) work[work_n++] = cur->block.expr;
+            for (int i = 0; i < cur->block.stmts.len; i++)
+                wl_push(&work, &work_n, &work_cap, cur->block.stmts.items[i]);
+            wl_push(&work, &work_n, &work_cap, cur->block.expr);
             break;
         case NODE_IF:
-            if (work_n < 64) work[work_n++] = cur->if_expr.then;
-            for (int i = 0; i < cur->if_expr.elif_thens.len && work_n < 64; i++)
-                work[work_n++] = cur->if_expr.elif_thens.items[i];
-            if (work_n < 64) work[work_n++] = cur->if_expr.else_branch;
+            wl_push(&work, &work_n, &work_cap, cur->if_expr.then);
+            for (int i = 0; i < cur->if_expr.elif_thens.len; i++)
+                wl_push(&work, &work_n, &work_cap, cur->if_expr.elif_thens.items[i]);
+            wl_push(&work, &work_n, &work_cap, cur->if_expr.else_branch);
             break;
         case NODE_WHILE:
-            if (work_n < 64) work[work_n++] = cur->while_loop.body;
+            wl_push(&work, &work_n, &work_cap, cur->while_loop.body);
             break;
         case NODE_FOR:
-            if (work_n < 64) work[work_n++] = cur->for_loop.body;
+            wl_push(&work, &work_n, &work_cap, cur->for_loop.body);
             break;
         case NODE_LOOP:
-            if (work_n < 64) work[work_n++] = cur->loop.body;
+            wl_push(&work, &work_n, &work_cap, cur->loop.body);
             break;
         default: break;
         }
     }
 
-    if (n_actors == 0) return;
+    free(work);
+    if (n_actors == 0) { free(actors); return; }
 
     /* Per-actor upvalue collection. */
-    NameSet upvals[WASM_ACTOR_MAX_PER_FN];
+    NameSet *upvals = xs_malloc(sizeof(NameSet) * (size_t)(unsigned)n_actors);
     for (int k = 0; k < n_actors; k++) nameset_init(&upvals[k]);
 
     /* Union of all upvalues -> what to box in enclosing fn. */
@@ -20546,7 +21778,7 @@ static void process_fn_body_for_actors(Node *body_node, NodeList *out_classes,
     nameset_free(&actor_names);
 
     /* Build the class decls + spawn replacement table. */
-    ActorSpawnMap maps[WASM_ACTOR_MAX_PER_FN];
+    ActorSpawnMap *maps = xs_malloc(sizeof(ActorSpawnMap) * (size_t)(unsigned)n_actors);
     for (int k = 0; k < n_actors; k++) {
         char cls_name[128];
         snprintf(cls_name, sizeof(cls_name), "__actor_%s_%d",
@@ -20570,9 +21802,10 @@ static void process_fn_body_for_actors(Node *body_node, NodeList *out_classes,
     /* Wrap declarations: walk body recursively, but only top-level
        stmts of fn body / nested blocks (no nested fns). */
     {
-        Node *w[64];
+        Node **w = NULL;
+        int w_cap = 0;
         int w_n = 0;
-        w[w_n++] = body_node;
+        wl_push(&w, &w_n, &w_cap, body_node);
         while (w_n > 0) {
             Node *cur = w[--w_n];
             if (!cur) continue;
@@ -20593,31 +21826,33 @@ static void process_fn_body_for_actors(Node *body_node, NodeList *out_classes,
                         nodelist_push(&arr->lit_array.elems, expr);
                         s->let.value = arr;
                     }
-                    if (w_n < 64) w[w_n++] = s;
+                    wl_push(&w, &w_n, &w_cap, s);
                 }
-                if (w_n < 64) w[w_n++] = cur->block.expr;
+                wl_push(&w, &w_n, &w_cap, cur->block.expr);
             } else if (tag == NODE_IF) {
-                if (w_n < 64) w[w_n++] = cur->if_expr.then;
-                for (int i = 0; i < cur->if_expr.elif_thens.len && w_n < 64; i++)
-                    w[w_n++] = cur->if_expr.elif_thens.items[i];
-                if (w_n < 64) w[w_n++] = cur->if_expr.else_branch;
+                wl_push(&w, &w_n, &w_cap, cur->if_expr.then);
+                for (int i = 0; i < cur->if_expr.elif_thens.len; i++)
+                    wl_push(&w, &w_n, &w_cap, cur->if_expr.elif_thens.items[i]);
+                wl_push(&w, &w_n, &w_cap, cur->if_expr.else_branch);
             } else if (tag == NODE_WHILE) {
-                if (w_n < 64) w[w_n++] = cur->while_loop.body;
+                wl_push(&w, &w_n, &w_cap, cur->while_loop.body);
             } else if (tag == NODE_FOR) {
-                if (w_n < 64) w[w_n++] = cur->for_loop.body;
+                wl_push(&w, &w_n, &w_cap, cur->for_loop.body);
             } else if (tag == NODE_LOOP) {
-                if (w_n < 64) w[w_n++] = cur->loop.body;
+                wl_push(&w, &w_n, &w_cap, cur->loop.body);
             }
         }
+        free(w);
     }
 
     /* Replace each NODE_ACTOR_DECL stmt in the body with an empty
        expr-stmt (null). We do this before the ident-rewrite so the
        actor's body doesn't pick up double rewriting. */
     {
-        Node *w[64];
+        Node **w = NULL;
+        int w_cap = 0;
         int w_n = 0;
-        w[w_n++] = body_node;
+        wl_push(&w, &w_n, &w_cap, body_node);
         while (w_n > 0) {
             Node *cur = w[--w_n];
             if (!cur) continue;
@@ -20628,24 +21863,25 @@ static void process_fn_body_for_actors(Node *body_node, NodeList *out_classes,
                     if (!s) continue;
                     if (VAL_TAG(s) == NODE_ACTOR_DECL) {
                         cur->block.stmts.items[i] = mk_expr_stmt(mk_null_lit());
-                    } else if (w_n < 64) {
-                        w[w_n++] = s;
+                    } else {
+                        wl_push(&w, &w_n, &w_cap, s);
                     }
                 }
-                if (w_n < 64) w[w_n++] = cur->block.expr;
+                wl_push(&w, &w_n, &w_cap, cur->block.expr);
             } else if (tag == NODE_IF) {
-                if (w_n < 64) w[w_n++] = cur->if_expr.then;
-                for (int i = 0; i < cur->if_expr.elif_thens.len && w_n < 64; i++)
-                    w[w_n++] = cur->if_expr.elif_thens.items[i];
-                if (w_n < 64) w[w_n++] = cur->if_expr.else_branch;
+                wl_push(&w, &w_n, &w_cap, cur->if_expr.then);
+                for (int i = 0; i < cur->if_expr.elif_thens.len; i++)
+                    wl_push(&w, &w_n, &w_cap, cur->if_expr.elif_thens.items[i]);
+                wl_push(&w, &w_n, &w_cap, cur->if_expr.else_branch);
             } else if (tag == NODE_WHILE) {
-                if (w_n < 64) w[w_n++] = cur->while_loop.body;
+                wl_push(&w, &w_n, &w_cap, cur->while_loop.body);
             } else if (tag == NODE_FOR) {
-                if (w_n < 64) w[w_n++] = cur->for_loop.body;
+                wl_push(&w, &w_n, &w_cap, cur->for_loop.body);
             } else if (tag == NODE_LOOP) {
-                if (w_n < 64) w[w_n++] = cur->loop.body;
+                wl_push(&w, &w_n, &w_cap, cur->loop.body);
             }
         }
+        free(w);
     }
 
     /* Now do the ident -> ident[0] rewrite across the body. The
@@ -20664,15 +21900,19 @@ static void process_fn_body_for_actors(Node *body_node, NodeList *out_classes,
     }
     for (int k = 0; k < n_actors; k++) nameset_free(&upvals[k]);
     nameset_free(&boxed);
+    free(maps);
+    free(upvals);
+    free(actors);
 }
 
 /* Build a NameSet of names declared at the body level (let/var/const).
    This is the set of candidate upvalues for any nested actor. */
 static void collect_body_decls(Node *body, NameSet *out) {
     if (!body) return;
-    Node *w[64];
+    Node **w = NULL;
+    int w_cap = 0;
     int w_n = 0;
-    w[w_n++] = body;
+    wl_push(&w, &w_n, &w_cap, body);
     while (w_n > 0) {
         Node *cur = w[--w_n];
         if (!cur) continue;
@@ -20686,22 +21926,23 @@ static void collect_body_decls(Node *body, NameSet *out) {
                     s->let.name) {
                     nameset_add(out, s->let.name);
                 }
-                if (w_n < 64) w[w_n++] = s;
+                wl_push(&w, &w_n, &w_cap, s);
             }
-            if (w_n < 64) w[w_n++] = cur->block.expr;
+            wl_push(&w, &w_n, &w_cap, cur->block.expr);
         } else if (tag == NODE_IF) {
-            if (w_n < 64) w[w_n++] = cur->if_expr.then;
-            for (int i = 0; i < cur->if_expr.elif_thens.len && w_n < 64; i++)
-                w[w_n++] = cur->if_expr.elif_thens.items[i];
-            if (w_n < 64) w[w_n++] = cur->if_expr.else_branch;
+            wl_push(&w, &w_n, &w_cap, cur->if_expr.then);
+            for (int i = 0; i < cur->if_expr.elif_thens.len; i++)
+                wl_push(&w, &w_n, &w_cap, cur->if_expr.elif_thens.items[i]);
+            wl_push(&w, &w_n, &w_cap, cur->if_expr.else_branch);
         } else if (tag == NODE_WHILE) {
-            if (w_n < 64) w[w_n++] = cur->while_loop.body;
+            wl_push(&w, &w_n, &w_cap, cur->while_loop.body);
         } else if (tag == NODE_FOR) {
-            if (w_n < 64) w[w_n++] = cur->for_loop.body;
+            wl_push(&w, &w_n, &w_cap, cur->for_loop.body);
         } else if (tag == NODE_LOOP) {
-            if (w_n < 64) w[w_n++] = cur->loop.body;
+            wl_push(&w, &w_n, &w_cap, cur->loop.body);
         }
     }
+    free(w);
 }
 
 /* Top-level driver: scan the program for fn/lambda decls that contain
@@ -20716,10 +21957,11 @@ static void wasm_lower_nested_actors(Node *program) {
        potentially-nested fns). */
     NodeList *stmts = &program->program.stmts;
     /* Use a stack to descend into nested fn/lambda bodies as well. */
-    Node *stack[256];
+    Node **stack = NULL;
+    int stack_cap = 0;
     int sp = 0;
     for (int i = 0; i < stmts->len; i++) {
-        if (stmts->items[i]) stack[sp++] = stmts->items[i];
+        if (stmts->items[i]) wl_push(&stack, &sp, &stack_cap, stmts->items[i]);
     }
     while (sp > 0) {
         Node *n = stack[--sp];
@@ -20736,7 +21978,7 @@ static void wasm_lower_nested_actors(Node *program) {
                     nameset_add(&decls, n->fn_decl.params.items[p].name);
             process_fn_body_for_actors(n->fn_decl.body, &new_classes, &decls);
             nameset_free(&decls);
-            if (n->fn_decl.body && sp < 256) stack[sp++] = n->fn_decl.body;
+            if (n->fn_decl.body) wl_push(&stack, &sp, &stack_cap, n->fn_decl.body);
             break;
         }
         case NODE_LAMBDA: {
@@ -20748,62 +21990,63 @@ static void wasm_lower_nested_actors(Node *program) {
                     nameset_add(&decls, n->lambda.params.items[p].name);
             process_fn_body_for_actors(n->lambda.body, &new_classes, &decls);
             nameset_free(&decls);
-            if (n->lambda.body && sp < 256) stack[sp++] = n->lambda.body;
+            if (n->lambda.body) wl_push(&stack, &sp, &stack_cap, n->lambda.body);
             break;
         }
         case NODE_BLOCK:
-            for (int i = 0; i < n->block.stmts.len && sp < 256; i++)
-                if (n->block.stmts.items[i]) stack[sp++] = n->block.stmts.items[i];
-            if (n->block.expr && sp < 256) stack[sp++] = n->block.expr;
+            for (int i = 0; i < n->block.stmts.len; i++)
+                if (n->block.stmts.items[i]) wl_push(&stack, &sp, &stack_cap, n->block.stmts.items[i]);
+            if (n->block.expr) wl_push(&stack, &sp, &stack_cap, n->block.expr);
             break;
         case NODE_IF:
-            if (n->if_expr.then && sp < 256) stack[sp++] = n->if_expr.then;
-            for (int i = 0; i < n->if_expr.elif_thens.len && sp < 256; i++)
-                if (n->if_expr.elif_thens.items[i]) stack[sp++] = n->if_expr.elif_thens.items[i];
-            if (n->if_expr.else_branch && sp < 256) stack[sp++] = n->if_expr.else_branch;
+            if (n->if_expr.then) wl_push(&stack, &sp, &stack_cap, n->if_expr.then);
+            for (int i = 0; i < n->if_expr.elif_thens.len; i++)
+                if (n->if_expr.elif_thens.items[i]) wl_push(&stack, &sp, &stack_cap, n->if_expr.elif_thens.items[i]);
+            if (n->if_expr.else_branch) wl_push(&stack, &sp, &stack_cap, n->if_expr.else_branch);
             break;
         case NODE_WHILE:
-            if (n->while_loop.body && sp < 256) stack[sp++] = n->while_loop.body;
+            if (n->while_loop.body) wl_push(&stack, &sp, &stack_cap, n->while_loop.body);
             break;
         case NODE_FOR:
-            if (n->for_loop.body && sp < 256) stack[sp++] = n->for_loop.body;
+            if (n->for_loop.body) wl_push(&stack, &sp, &stack_cap, n->for_loop.body);
             break;
         case NODE_LOOP:
-            if (n->loop.body && sp < 256) stack[sp++] = n->loop.body;
+            if (n->loop.body) wl_push(&stack, &sp, &stack_cap, n->loop.body);
             break;
         case NODE_LET: case NODE_VAR:
-            if (n->let.value && sp < 256) stack[sp++] = n->let.value;
+            if (n->let.value) wl_push(&stack, &sp, &stack_cap, n->let.value);
             break;
         case NODE_CONST:
-            if (n->const_.value && sp < 256) stack[sp++] = n->const_.value;
+            if (n->const_.value) wl_push(&stack, &sp, &stack_cap, n->const_.value);
             break;
         case NODE_EXPR_STMT:
-            if (n->expr_stmt.expr && sp < 256) stack[sp++] = n->expr_stmt.expr;
+            if (n->expr_stmt.expr) wl_push(&stack, &sp, &stack_cap, n->expr_stmt.expr);
             break;
         case NODE_RETURN:
-            if (n->ret.value && sp < 256) stack[sp++] = n->ret.value;
+            if (n->ret.value) wl_push(&stack, &sp, &stack_cap, n->ret.value);
             break;
         case NODE_CALL:
-            if (n->call.callee && sp < 256) stack[sp++] = n->call.callee;
-            for (int i = 0; i < n->call.args.len && sp < 256; i++)
-                if (n->call.args.items[i]) stack[sp++] = n->call.args.items[i];
+            if (n->call.callee) wl_push(&stack, &sp, &stack_cap, n->call.callee);
+            for (int i = 0; i < n->call.args.len; i++)
+                if (n->call.args.items[i]) wl_push(&stack, &sp, &stack_cap, n->call.args.items[i]);
             break;
         case NODE_METHOD_CALL:
-            if (n->method_call.obj && sp < 256) stack[sp++] = n->method_call.obj;
-            for (int i = 0; i < n->method_call.args.len && sp < 256; i++)
-                if (n->method_call.args.items[i]) stack[sp++] = n->method_call.args.items[i];
+            if (n->method_call.obj) wl_push(&stack, &sp, &stack_cap, n->method_call.obj);
+            for (int i = 0; i < n->method_call.args.len; i++)
+                if (n->method_call.args.items[i]) wl_push(&stack, &sp, &stack_cap, n->method_call.args.items[i]);
             break;
         case NODE_CLASS_DECL:
-            for (int i = 0; i < n->class_decl.members.len && sp < 256; i++)
-                if (n->class_decl.members.items[i]) stack[sp++] = n->class_decl.members.items[i];
+            for (int i = 0; i < n->class_decl.members.len; i++)
+                if (n->class_decl.members.items[i]) wl_push(&stack, &sp, &stack_cap, n->class_decl.members.items[i]);
             break;
         case NODE_IMPL_DECL:
-            for (int i = 0; i < n->impl_decl.members.len && sp < 256; i++)
-                if (n->impl_decl.members.items[i]) stack[sp++] = n->impl_decl.members.items[i];
+            for (int i = 0; i < n->impl_decl.members.len; i++)
+                if (n->impl_decl.members.items[i]) wl_push(&stack, &sp, &stack_cap, n->impl_decl.members.items[i]);
             break;
         default: break;
         }
     }
+    free(stack);
 
     /* Prepend the new class decls to the program's top-level stmts. */
     if (new_classes.len > 0) {
@@ -21249,6 +22492,7 @@ static void wasm_lower_program(Node *program, const char *src_filename) {
     g_wasm_json_helpers_added = 0;
     g_wasm_db_helpers_added = 0;
     g_wasm_repeat_used = 0;
+    g_wasm_tasks_used = 0;
     for (int i = 0; i < g_n_wasm_ns_names; i++) free(g_wasm_ns_names[i]);
     g_n_wasm_ns_names = 0;
     for (int i = 0; i < g_n_eff_ops; i++) {
@@ -21417,9 +22661,9 @@ static void wasm_lower_program(Node *program, const char *src_filename) {
     g_wasm_n_class_names = 0;
     for (int i = 0; i < program->program.stmts.len; i++) {
         Node *st = program->program.stmts.items[i];
-        if (st && VAL_TAG(st) == NODE_CLASS_DECL && st->class_decl.name &&
-            g_wasm_n_class_names < WASM_MAX_CLASS_NAMES)
-        {
+        if (st && VAL_TAG(st) == NODE_CLASS_DECL && st->class_decl.name) {
+            W_GROW(g_wasm_class_decls, g_wasm_class_decls_cap, g_wasm_n_class_names);
+            W_GROW(g_wasm_class_names, g_wasm_class_names_cap, g_wasm_n_class_names);
             g_wasm_class_decls[g_wasm_n_class_names] = st;
             g_wasm_class_names[g_wasm_n_class_names++] = xs_strdup(st->class_decl.name);
         }
@@ -21502,6 +22746,23 @@ static void wasm_lower_program(Node *program, const char *src_filename) {
             helpers->program.stmts.items = NULL;
             helpers->program.stmts.len = 0;
             helpers->program.stmts.cap = 0;
+            node_free(helpers);
+            free(program->program.stmts.items);
+            program->program.stmts = combined;
+        }
+    }
+    if (g_wasm_tasks_used) {
+        /* lowering met a spawn or an await: the task helpers go first */
+        Node *helpers = wasm_build_task_helpers();
+        if (helpers && VAL_TAG(helpers) == NODE_PROGRAM) {
+            NodeList combined = nodelist_new();
+            for (int i = 0; i < helpers->program.stmts.len; i++)
+                nodelist_push(&combined, helpers->program.stmts.items[i]);
+            for (int i = 0; i < program->program.stmts.len; i++)
+                nodelist_push(&combined, program->program.stmts.items[i]);
+            free(helpers->program.stmts.items);
+            helpers->program.stmts.items = NULL;
+            helpers->program.stmts.len = 0;
             node_free(helpers);
             free(program->program.stmts.items);
             program->program.stmts = combined;
@@ -21880,6 +23141,15 @@ static void wt_uses(Node **slot, void *ud) {
     wv_children(n, wt_uses, ud);
 }
 
+/* the lambdas try bodies became: part of their function as far as a
+   `defer` is concerned (it runs when the function returns) */
+static Node *g_try_lambdas[1024];
+static int g_n_try_lambdas;
+static int wt_is_try_lambda(Node *n) {
+    for (int i = 0; i < g_n_try_lambdas; i++) if (g_try_lambdas[i] == n) return 1;
+    return 0;
+}
+
 static void wt_walk(Node **slot, void *ud) {
     Node *n = *slot;
     if (VAL_TAG(n) == NODE_TRY && n->try_.body) {
@@ -21890,6 +23160,7 @@ static void wt_walk(Node **slot, void *ud) {
         if (!flow && !use.hit) {
             Node *call = node_new(NODE_CALL, span_zero());
             call->call.callee = mk_lambda(0, NULL, n->try_.body);
+            if (g_n_try_lambdas < 1024) g_try_lambdas[g_n_try_lambdas++] = call->call.callee;
             call->call.args = nodelist_new();
             call->call.kwargs = nodepairlist_new();
             n->try_.body = mk_block(nodelist_new(), call);
@@ -21899,6 +23170,7 @@ static void wt_walk(Node **slot, void *ud) {
 }
 
 static void wasm_lower_try_bodies(Node *program) {
+    g_n_try_lambdas = 0;
     WSet dels;
     ws_init(&dels);
     wv_children(program, wt_dels, &dels);
@@ -21924,14 +23196,14 @@ static void wasm_lower_try_bodies(Node *program) {
    their yields have to stay in the function itself. */
 static void wd_find(Node **slot, void *ud) {
     Node *n = *slot;
-    if (wv_is_fn(n)) return;
+    if (wv_is_fn(n) && !wt_is_try_lambda(n)) return;
     if (VAL_TAG(n) == NODE_DEFER) { *(int *)ud = 1; return; }
     wv_children(n, wd_find, ud);
 }
 
 static void wd_replace(Node **slot, void *ud) {
     Node *n = *slot;
-    if (wv_is_fn(n)) return;
+    if (wv_is_fn(n) && !wt_is_try_lambda(n)) return;
     if (VAL_TAG(n) == NODE_DEFER) {
         Node *body = n->defer_.body ? n->defer_.body : mk_null_lit();
         wv_children(body, wd_replace, ud);
@@ -21993,7 +23265,7 @@ static void wd_lower_fn(Node *fn) {
 
 static void wd_walk(Node **slot, void *ud) {
     Node *n = *slot;
-    if (wv_is_fn(n)) wd_lower_fn(n);
+    if (wv_is_fn(n) && !wt_is_try_lambda(n)) wd_lower_fn(n);
     wv_children(n, wd_walk, ud);
 }
 
@@ -22274,8 +23546,325 @@ static void bx_walk(Node **slot, void *ud) {
     wv_children(n, bx_walk, ud);
 }
 
+/* the same for top-level code: what it declares in a nested block is a
+   local of the module's start function (a name declared at the top
+   level itself is a global, which closures share already) */
+static void bx_box_top(Node *program) {
+    BoxScan bs;
+    ws_init(&bs.decl); ws_init(&bs.bad);
+    ws_init(&bs.assigned); ws_init(&bs.captured);
+    WSet globals;
+    ws_init(&globals);
+    for (int i = 0; i < program->program.stmts.len; i++) {
+        Node *st = program->program.stmts.items[i];
+        if (!st) continue;
+        if ((VAL_TAG(st) == NODE_LET || VAL_TAG(st) == NODE_VAR) && st->let.name)
+            ws_add(&globals, st->let.name);
+        if (VAL_TAG(st) == NODE_CONST && st->const_.name) ws_add(&globals, st->const_.name);
+        if (VAL_TAG(st) == NODE_FN_DECL && st->fn_decl.name) ws_add(&globals, st->fn_decl.name);
+        if (wv_is_fn(st)) continue;
+        if (VAL_TAG(st) == NODE_LET || VAL_TAG(st) == NODE_VAR) {
+            if (st->let.value) bx_scan(&st->let.value, &bs);
+            continue;
+        }
+        bx_scan(&program->program.stmts.items[i], &bs);
+    }
+    WSet boxed;
+    ws_init(&boxed);
+    for (int i = 0; i < bs.decl.n; i++) {
+        const char *nm = bs.decl.names[i];
+        if (ws_has(&bs.captured, nm) && ws_has(&bs.assigned, nm) &&
+            !ws_has(&bs.bad, nm) && !ws_has(&globals, nm))
+            ws_add(&boxed, nm);
+    }
+    if (boxed.n > 0) {
+        for (int i = 0; i < program->program.stmts.len; i++) {
+            Node **st = &program->program.stmts.items[i];
+            if (!*st || wv_is_fn(*st)) continue;
+            if (VAL_TAG(*st) == NODE_LET || VAL_TAG(*st) == NODE_VAR) {
+                if ((*st)->let.value) bx_rewrite(&(*st)->let.value, &boxed);
+                continue;
+            }
+            bx_rewrite(st, &boxed);
+        }
+    }
+    ws_free(&boxed);
+    ws_free(&globals);
+    ws_free(&bs.decl); ws_free(&bs.bad);
+    ws_free(&bs.assigned); ws_free(&bs.captured);
+}
+
+/* ---- sugar the code generator doesn't take ----
+   x[a..b] is x.slice(a, b) (b + 1 for ..=); [p, ...xs, q] builds the
+   array one value at a time, as a for loop over xs gives them; a
+   comprehension clause with a pattern gets a plain name, the pattern
+   bound from it in each expression after it; and `for k, v in x` walks
+   __xs_p_pairs(x) (a map's (key, value) pairs). */
+static int g_sugar_seq;
+
+static Node *sg_pat_ident(const char *name) {
+    Node *p = node_new(NODE_PAT_IDENT, span_zero());
+    p->pat_ident.name = xs_strdup(name);
+    return p;
+}
+
+/* { let <pat> = name; e } */
+static Node *sg_bind(Node *pat, const char *name, Node *e) {
+    if (!e) return e;
+    Node *let = node_new(NODE_LET, span_zero());
+    let->let.pattern = c_clone_node(pat);
+    let->let.value = mk_ident(name);
+    NodeList st = nodelist_new();
+    nodelist_push(&st, let);
+    return mk_block(st, e);
+}
+
+static void sg_comp(NodeList *pats, NodeList *iters, NodeList *conds, Node **outs[], int n_outs) {
+    for (int i = 0; i < pats->len; i++) {
+        Node *p = pats->items[i];
+        /* the loop below walks arrays and range literals; anything else
+           (a range value, a string, a map, a generator) goes through a
+           for loop into an array first, and a tuple pattern over a map
+           takes its (key, value) pairs */
+        if (i < iters->len && iters->items[i] && VAL_TAG(iters->items[i]) != NODE_RANGE &&
+            VAL_TAG(iters->items[i]) != NODE_LIT_ARRAY) {
+            Node *a[1] = { iters->items[i] };
+            if (p && VAL_TAG(p) == NODE_PAT_TUPLE) a[0] = mk_call_named("__xs_p_pairs", a, 1);
+            iters->items[i] = mk_call_named("__xs_p_items", a, 1);
+        }
+        if (!p || VAL_TAG(p) == NODE_PAT_IDENT) continue;
+        char nm[32];
+        snprintf(nm, sizeof nm, "__cp%d", g_sugar_seq++);
+        for (int j = i; j < conds->len; j++)
+            if (conds->items[j]) conds->items[j] = sg_bind(p, nm, conds->items[j]);
+        for (int j = i + 1; j < iters->len; j++)
+            iters->items[j] = sg_bind(p, nm, iters->items[j]);
+        for (int k = 0; k < n_outs; k++) *outs[k] = sg_bind(p, nm, *outs[k]);
+        pats->items[i] = sg_pat_ident(nm);
+        node_free(p);
+    }
+}
+
+static void sg_rewrite(Node **slot, void *ud) {
+    Node *n = *slot;
+    wv_children(n, sg_rewrite, ud);
+    switch (VAL_TAG(n)) {
+    case NODE_INDEX: {
+        Node *r = n->index.index;
+        if (!r || VAL_TAG(r) != NODE_RANGE) return;
+        Node *end = r->range.end;
+        if (end && r->range.inclusive) {
+            Node *b = node_new(NODE_BINOP, n->span);
+            memcpy(b->binop.op, "+", 2);
+            b->binop.left = end;
+            b->binop.right = mk_int_lit(1);
+            end = b;
+        }
+        Node *args[2] = { r->range.start ? r->range.start : mk_null_lit(), end ? end : mk_null_lit() };
+        Node *mc = mk_method_call(n->index.obj, "slice", args, 2);
+        r->range.start = r->range.end = NULL;
+        n->index.obj = NULL;
+        node_free(n);
+        *slot = mc;
+        return;
+    }
+    case NODE_LIT_ARRAY: {
+        if (n->lit_array.repeat_val) return;
+        int spread = 0;
+        for (int i = 0; i < n->lit_array.elems.len; i++)
+            if (n->lit_array.elems.items[i] && VAL_TAG(n->lit_array.elems.items[i]) == NODE_SPREAD) spread = 1;
+        if (!spread) return;
+        char acc[32];
+        snprintf(acc, sizeof acc, "__sp%d", g_sugar_seq++);
+        NodeList st = nodelist_new();
+        Node *empty = node_new(NODE_LIT_ARRAY, n->span);
+        empty->lit_array.elems = nodelist_new();
+        nodelist_push(&st, mk_let(acc, empty, 1));
+        for (int i = 0; i < n->lit_array.elems.len; i++) {
+            Node *el = n->lit_array.elems.items[i];
+            if (el && VAL_TAG(el) == NODE_SPREAD) {
+                char x[32];
+                snprintf(x, sizeof x, "__sx%d", g_sugar_seq++);
+                Node *push_x[1] = { mk_ident(x) };
+                NodeList body = nodelist_new();
+                Node *es = node_new(NODE_EXPR_STMT, n->span);
+                es->expr_stmt.expr = mk_method_call(mk_ident(acc), "push", push_x, 1);
+                nodelist_push(&body, es);
+                Node *f = node_new(NODE_FOR, n->span);
+                f->for_loop.pattern = sg_pat_ident(x);
+                f->for_loop.iter = el->spread.expr;
+                f->for_loop.body = mk_block(body, NULL);
+                el->spread.expr = NULL;
+                node_free(el);
+                nodelist_push(&st, f);
+            } else {
+                Node *push_e[1] = { el };
+                Node *es = node_new(NODE_EXPR_STMT, n->span);
+                es->expr_stmt.expr = mk_method_call(mk_ident(acc), "push", push_e, 1);
+                nodelist_push(&st, es);
+            }
+        }
+        n->lit_array.elems.len = 0;
+        node_free(n);
+        *slot = mk_block(st, mk_ident(acc));
+        return;
+    }
+    case NODE_LIST_COMP: {
+        Node **outs[1] = { &n->list_comp.element };
+        sg_comp(&n->list_comp.clause_pats, &n->list_comp.clause_iters,
+                &n->list_comp.clause_conds, outs, 1);
+        return;
+    }
+    case NODE_MAP_COMP: {
+        Node **outs[2] = { &n->map_comp.key, &n->map_comp.value };
+        sg_comp(&n->map_comp.clause_pats, &n->map_comp.clause_iters,
+                &n->map_comp.clause_conds, outs, 2);
+        return;
+    }
+    case NODE_CALL:
+        /* float(text) is strtod's work, and {v:spec} printf's (methods.c) */
+        if (n->call.callee && VAL_TAG(n->call.callee) == NODE_IDENT &&
+            strcmp(n->call.callee->ident.name, "float") == 0 && n->call.args.len == 1) {
+            free(n->call.callee->ident.name);
+            n->call.callee->ident.name = xs_strdup("__xs_p_float");
+        }
+        if (n->call.callee && VAL_TAG(n->call.callee) == NODE_IDENT &&
+            strcmp(n->call.callee->ident.name, "__xs_fmt") == 0 && n->call.args.len == 2) {
+            free(n->call.callee->ident.name);
+            n->call.callee->ident.name = xs_strdup("__xs_p_fmt");
+        }
+        return;
+    case NODE_UNARY:
+        /* ~x on a big int (methods.c) */
+        if (strcmp(n->unary.op, "~") == 0 && n->unary.expr) {
+            Node *a[1] = { n->unary.expr };
+            n->unary.expr = NULL;
+            node_free(n);
+            *slot = mk_call_named("__xs_p_bnot", a, 1);
+        }
+        return;
+    case NODE_BINOP:
+        /* a ** b past ints (methods.c) */
+        if (strcmp(n->binop.op, "**") == 0) {
+            Node *a[2] = { n->binop.left, n->binop.right };
+            n->binop.left = n->binop.right = NULL;
+            node_free(n);
+            *slot = mk_call_named("__xs_p_pow", a, 2);
+        }
+        return;
+    case NODE_FOR:
+        if (n->for_loop.pattern && VAL_TAG(n->for_loop.pattern) == NODE_PAT_TUPLE &&
+            n->for_loop.pattern->pat_tuple.elems.len == 2 && n->for_loop.iter) {
+            Node *a[1] = { n->for_loop.iter };
+            n->for_loop.iter = mk_call_named("__xs_p_pairs", a, 1);
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+static void wasm_lower_sugar(Node *program) {
+    wv_children(program, sg_rewrite, NULL);
+}
+
+/* ---- struct literals in full ----
+   A struct value here has a slot for each field the literal names, so a
+   literal gets every field of its struct, in declaration order: the
+   ones it gives (worked out first, in the order written), then from
+   `...base`, then the field's default, then null. And P::f(args) on a
+   struct or class is P.f(args). */
+typedef struct { Node *decls[256]; int n; WSet types; int seq; } SiCtx;
+
+static Node *si_decl(SiCtx *c, const char *name) {
+    for (int i = 0; i < c->n; i++)
+        if (strcmp(c->decls[i]->struct_decl.name, name) == 0) return c->decls[i];
+    return NULL;
+}
+
+static void si_collect(Node **slot, void *ud) {
+    SiCtx *c = ud;
+    Node *n = *slot;
+    if (VAL_TAG(n) == NODE_STRUCT_DECL && n->struct_decl.name && c->n < 256) {
+        c->decls[c->n++] = n;
+        ws_add(&c->types, n->struct_decl.name);
+    }
+    if (VAL_TAG(n) == NODE_CLASS_DECL && n->class_decl.name) ws_add(&c->types, n->class_decl.name);
+    wv_children(n, si_collect, ud);
+}
+
+static void si_rewrite(Node **slot, void *ud) {
+    SiCtx *c = ud;
+    Node *n = *slot;
+    wv_children(n, si_rewrite, ud);
+    if (VAL_TAG(n) == NODE_CALL && n->call.callee && VAL_TAG(n->call.callee) == NODE_SCOPE &&
+        n->call.callee->scope.nparts == 2 && ws_has(&c->types, n->call.callee->scope.parts[0]) &&
+        n->call.kwargs.len == 0) {
+        Node *mc = node_new(NODE_METHOD_CALL, n->span);
+        mc->method_call.obj = mk_ident(n->call.callee->scope.parts[0]);
+        mc->method_call.method = xs_strdup(n->call.callee->scope.parts[1]);
+        mc->method_call.args = n->call.args;
+        mc->method_call.kwargs = nodepairlist_new();
+        n->call.args = nodelist_new();
+        node_free(n);
+        *slot = mc;
+        return;
+    }
+    if (VAL_TAG(n) != NODE_STRUCT_INIT || !n->struct_init.path) return;
+    Node *d = si_decl(c, n->struct_init.path);
+    if (!d) return;
+    NodePairList *given = &n->struct_init.fields;
+    NodeList stmts = nodelist_new();
+    char nm[48];
+    /* the values given, in the order written */
+    char **tmp = xs_calloc((size_t)(given->len ? given->len : 1), sizeof(char *));
+    for (int i = 0; i < given->len; i++) {
+        snprintf(nm, sizeof nm, "__sf%d", c->seq++);
+        tmp[i] = xs_strdup(nm);
+        nodelist_push(&stmts, mk_let(nm, given->items[i].val, 0));
+        given->items[i].val = NULL;
+    }
+    char base[48] = {0};
+    if (n->struct_init.rest) {
+        snprintf(base, sizeof base, "__sb%d", c->seq++);
+        nodelist_push(&stmts, mk_let(base, n->struct_init.rest, 0));
+        n->struct_init.rest = NULL;
+    }
+    NodePairList out = nodepairlist_new();
+    for (int f = 0; f < d->struct_decl.fields.len; f++) {
+        const char *fname = d->struct_decl.fields.items[f].key;
+        Node *v = NULL;
+        for (int i = 0; i < given->len; i++)
+            if (strcmp(given->items[i].key, fname) == 0) v = mk_ident(tmp[i]);
+        if (!v && base[0]) {
+            v = node_new(NODE_FIELD, n->span);
+            v->field.obj = mk_ident(base);
+            v->field.name = xs_strdup(fname);
+        }
+        if (!v && d->struct_decl.fields.items[f].val)
+            v = c_clone_node(d->struct_decl.fields.items[f].val);
+        if (!v) v = mk_null_lit();
+        nodepairlist_push(&out, fname, v);
+    }
+    for (int i = 0; i < given->len; i++) { free(given->items[i].key); free(tmp[i]); }
+    free(tmp);
+    free(given->items);
+    n->struct_init.fields = out;
+    *slot = mk_block(stmts, n);
+}
+
+static void wasm_complete_struct_inits(Node *program) {
+    SiCtx c;
+    memset(&c, 0, sizeof c);
+    ws_init(&c.types);
+    wv_children(program, si_collect, &c);
+    if (c.n || c.types.n) wv_children(program, si_rewrite, &c);
+    ws_free(&c.types);
+}
+
 static void wasm_box_shared_captures(Node *program) {
     wv_children(program, bx_walk, NULL);
+    if (VAL_TAG(program) == NODE_PROGRAM) bx_box_top(program);
 }
 
 int transpile_wasm(Node *program, const char *filename, const char *out_path) {
@@ -22288,6 +23877,11 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
        verdicts where lowering hid an effect. */
     purity_analyze(program);
     const char *cls_err = lower_classes(program);
+    wasm_lower_sugar(program);
+    lower_operators(program);
+    lower_methods(program, g_wasm_native_methods, g_wasm_libm);
+    lower_calls(program, 1);
+    lower_finally(program);
     if (cls_err) {
         fprintf(stderr, "xs --emit wasm: %s not supported on this target. "
                 "Use --vm or --emit js.\n", cls_err);
@@ -22326,6 +23920,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
 
     /* try bodies and `defer` bodies become closures, and locals a closure
        shares with its function get a cell (see each pass). */
+    wasm_complete_struct_inits(program);
     wasm_lower_try_bodies(program);
     wasm_lower_defers(program);
     wasm_box_shared_captures(program);
@@ -22391,8 +23986,10 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
     method_table_init(&methods);
 
     /* Collect user function declarations */
-    FuncInfo fn_infos[MAX_FUNCS] = {0};
-    int n_funcs = collect_functions(program, fn_infos, MAX_FUNCS, &funcs, &methods);
+    int fn_infos_max = 1;
+    wv_children(program, wasm_count_fns_cb, &fn_infos_max);
+    FuncInfo *fn_infos = calloc((size_t)fn_infos_max, sizeof(FuncInfo));
+    int n_funcs = collect_functions(program, fn_infos, fn_infos_max, &funcs, &methods);
     {
         int f = funcs_find(&funcs, "__xs_bi_op");
         g_wasm_bi_op_fn = f >= 0 ? USER_FUNC_BASE + f : -1;
@@ -22402,6 +23999,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         g_wasm_fmt_fn = f >= 0 ? USER_FUNC_BASE + f : -1;
         f = funcs_find(&funcs, "__xs_int");
         g_wasm_int_fn = f >= 0 ? USER_FUNC_BASE + f : -1;
+        f = funcs_find(&funcs, "__xs_fmod");
+        g_wasm_fmod_fn = f >= 0 ? USER_FUNC_BASE + f : -1;
     }
 
     int has_main = (funcs_find(&funcs, "main") >= 0);
@@ -22414,6 +24013,9 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
     }
 
     int total_user_funcs = n_funcs + (has_main ? 0 : 1);
+    g_wasm_fhelp_n = 0;
+    g_wasm_fhelp_inline = 0;
+    g_wasm_fhelp_base = USER_FUNC_BASE + total_user_funcs;
 
     /* Pre-compile function bodies */
     WasmBuf *compiled_funcs = calloc((size_t)total_user_funcs, sizeof(WasmBuf));
@@ -22440,6 +24042,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         ctx.continue_depth = 0;
         ctx.no_err_check = 0;
         ctx.fn_infos = fn_infos;
+        ctx.n_fn_infos = n_funcs;
         ctx.cur_fn_idx = i;
         ctx.top_bindings = &top_bindings;
         ctx.methods = &methods;
@@ -22475,6 +24078,27 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         if (is_tag_body) {
             locals_add(&locals, "__block");
         }
+        /* a parameter the caller didn't pass takes its default, or null;
+           an explicit null stays null */
+        for (int p = 0; p < params->len; p++) {
+            const char *pname = params->items[p].name;
+            if (!pname) continue;
+            int pidx = locals_find(&locals, pname);
+            if (pidx < 0) continue;
+            emit_local_get(&body, pidx);
+            emit_call(&body, RT_VAL_TAG);
+            emit_i32(&body, TAG_UNSET);
+            buf_byte(&body, OP_I32_EQ);
+            buf_byte(&body, OP_IF); buf_byte(&body, WASM_TYPE_VOID);
+            if (params->items[p].default_val)
+                compile_expr(params->items[p].default_val, &body, &locals, &ctx);
+            else if (params->items[p].variadic)
+                emit_call(&body, RT_ARR_NEW);
+            else
+                emit_null(&body);
+            emit_local_set(&body, pidx);
+            buf_byte(&body, OP_END);
+        }
 
         /* Compile body */
         if (fn_body) {
@@ -22503,6 +24127,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         local_counts[i] = locals.n_locals;
         compiled_funcs[i] = body;
         locals_free(&locals);
+        free(ctx.defers.stmts);
     }
 
     /* Synthesized main function */
@@ -22526,6 +24151,7 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         ctx.continue_depth = 0;
         ctx.no_err_check = 0;
         ctx.fn_infos = fn_infos;
+        ctx.n_fn_infos = n_funcs;
         ctx.cur_fn_idx = -1;
         ctx.top_bindings = &top_bindings;
         ctx.methods = &methods;
@@ -22537,7 +24163,9 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
                 if (s && VAL_TAG(s) != NODE_FN_DECL && VAL_TAG(s) != NODE_STRUCT_DECL &&
                     VAL_TAG(s) != NODE_ENUM_DECL && VAL_TAG(s) != NODE_CLASS_DECL &&
                     VAL_TAG(s) != NODE_IMPL_DECL && VAL_TAG(s) != NODE_TRAIT_DECL) {
+                    g_wasm_top_stmt = s;
                     compile_stmt(s, &body, &locals, &ctx);
+                    g_wasm_top_stmt = NULL;
                 }
             }
         }
@@ -22550,7 +24178,46 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
         local_counts[mi] = locals.n_locals;
         compiled_funcs[mi] = body;
         locals_free(&locals);
+        free(ctx.defers.stmts);
     }
+
+    /* the shared-field helpers: (obj) -> value, (obj, value) -> value */
+    int n_field_helpers = g_wasm_fhelp_n;
+    if (n_field_helpers > 0) {
+        int nt = total_user_funcs + n_field_helpers;
+        compiled_funcs = xs_realloc(compiled_funcs, (size_t)nt * sizeof(WasmBuf));
+        local_counts = xs_realloc(local_counts, (size_t)nt * sizeof(int));
+        param_counts = xs_realloc(param_counts, (size_t)nt * sizeof(int));
+        CompilerCtx hctx;
+        memset(&hctx, 0, sizeof hctx);
+        hctx.funcs = &funcs;
+        hctx.strtab = &strtab;
+        hctx.structs = &struct_layouts;
+        hctx.enums = &enum_layouts;
+        hctx.fn_infos = fn_infos;
+        hctx.n_fn_infos = n_funcs;
+        hctx.cur_fn_idx = -1;
+        hctx.top_bindings = &top_bindings;
+        hctx.methods = &methods;
+        g_wasm_fhelp_inline = 1;
+        for (int h = 0; h < n_field_helpers; h++) {
+            WasmBuf body;
+            buf_init(&body);
+            int is_set = g_wasm_fhelp[h].is_set;
+            emit_struct_field_access_inline(&body, &hctx, 0, g_wasm_fhelp[h].fname, is_set ? 1 : -1);
+            if (is_set) emit_local_get(&body, 1);
+            buf_byte(&body, OP_END);
+            int fi = total_user_funcs + h;
+            compiled_funcs[fi] = body;
+            param_counts[fi] = is_set ? 2 : 1;
+            local_counts[fi] = is_set ? 2 : 1;
+        }
+        g_wasm_fhelp_inline = 0;
+        for (int h = 0; h < n_field_helpers; h++) free(g_wasm_fhelp[h].fname);
+        g_wasm_fhelp_n = 0;
+        total_user_funcs += n_field_helpers;
+    }
+    g_wasm_fhelp_base = 0;
 
     /* Heap starts after the string data segment, aligned to 16 */
     int heap_start = (strtab.total_len + 15) & ~15;
@@ -22895,6 +24562,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
             /* Synthesized main: () -> void = type 7 */
             buf_leb128_u(&sec, 7);
         }
+        for (int h = 0; h < n_field_helpers; h++)
+            buf_leb128_u(&sec, (uint32_t)arity_to_type(param_counts[total_user_funcs - n_field_helpers + h]));
 
         buf_section(&output, 3, &sec);
         buf_free(&sec);
@@ -23379,5 +25048,16 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
     enum_layouts_free(&enum_layouts);
     top_bindings_free(&top_bindings);
     method_table_free(&methods);
+    for (int i = 0; i < fn_infos_max; i++) {
+        for (int c = 0; c < fn_infos[i].n_captures; c++) free(fn_infos[i].captures[c]);
+        free(fn_infos[i].captures);
+        free(fn_infos[i].cap_local);
+    }
+    free(fn_infos);
+    for (int i = 0; i < strtab.count; i++) free((char *)strtab.strs[i]);
+    free(strtab.strs);
+    free(strtab.offsets);
+    free(strtab.lengths);
+    free(strtab.hash);
     return 0;
 }

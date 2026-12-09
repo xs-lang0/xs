@@ -111,6 +111,15 @@ scrub() {
         -e 's/0x[0-9a-fA-F]+/<ptr>/g'
 }
 
+# A program that runs away (a backend that loops where it should stop)
+# fails its file instead of stalling the whole matrix. `timeout` isn't on
+# every system; without it programs just run.
+if command -v timeout > /dev/null 2>&1; then
+    limited() { timeout -s KILL 120 "$@"; }
+else
+    limited() { "$@"; }
+fi
+
 run_file() {
     local f="$1"
     local name=${f#tests/}
@@ -122,7 +131,7 @@ run_file() {
     # diffing them as part of the matrix would just flag noise between
     # backends that do or don't bother re-running the linter.
     local interp_out interp_rc
-    interp_out=$(./xs --interp "$f" 2>"$tmp/interp_err.txt"); interp_rc=$?
+    interp_out=$(limited ./xs --interp "$f" 2>"$tmp/interp_err.txt"); interp_rc=$?
     local base
     base=$(echo "$interp_out" | scrub)
 
@@ -146,7 +155,7 @@ $(diff <(echo "$base") <(echo "$g") | head -12 | sed 's/^/    /')"
 
     # VM is always required.
     local vm_out vm_rc
-    vm_out=$(./xs --vm "$f" 2>"$tmp/vm_err.txt"); vm_rc=$?
+    vm_out=$(limited ./xs --vm "$f" 2>"$tmp/vm_err.txt"); vm_rc=$?
     compare "vm" "$vm_out" "$vm_rc"
     backends_run=$((backends_run + 1))
 
@@ -154,7 +163,7 @@ $(diff <(echo "$base") <(echo "$g") | head -12 | sed 's/^/    /')"
     # message printed when the JIT can't emit code on this host).
     if [ $skip_jit -eq 0 ]; then
         local jit_out jit_rc jit_err
-        jit_out=$(./xs --jit "$f" 2>"$tmp/jit_err.txt"); jit_rc=$?
+        jit_out=$(limited ./xs --jit "$f" 2>"$tmp/jit_err.txt"); jit_rc=$?
         jit_err=$(cat "$tmp/jit_err.txt" 2>/dev/null)
         if echo "$jit_err" | grep -q "falling back to VM"; then
             :  # transparent fallback, not a separate backend
@@ -170,12 +179,12 @@ $(diff <(echo "$base") <(echo "$g") | head -12 | sed 's/^/    /')"
         if ./xs --emit c "$f" > "$tmp/prog.c" 2>"$tmp/emit_c_err.txt"; then
             if gcc -o "$tmp/prog_c0" "$tmp/prog.c" -lm -lpthread 2>"$tmp/gcc0.txt"; then
                 local c0_out c0_rc
-                c0_out=$("$tmp/prog_c0" 2>"$tmp/c0_err.txt"); c0_rc=$?
+                c0_out=$(limited "$tmp/prog_c0" 2>"$tmp/c0_err.txt"); c0_rc=$?
                 compare "c -O0" "$c0_out" "$c0_rc"
                 backends_run=$((backends_run + 1))
                 if gcc -O2 -o "$tmp/prog_c2" "$tmp/prog.c" -lm -lpthread 2>"$tmp/gcc2.txt"; then
                     local c2_out c2_rc
-                    c2_out=$("$tmp/prog_c2" 2>"$tmp/c2_err.txt"); c2_rc=$?
+                    c2_out=$(limited "$tmp/prog_c2" 2>"$tmp/c2_err.txt"); c2_rc=$?
                     compare "c -O2" "$c2_out" "$c2_rc"
                     backends_run=$((backends_run + 1))
                 else
@@ -199,7 +208,7 @@ $(head -6 "$tmp/emit_c_err.txt" | sed 's/^/    /')"
     if [ $skip_js -eq 0 ] && [ $have_node -eq 1 ]; then
         if ./xs --emit js "$f" > "$tmp/prog.js" 2>"$tmp/emit_js_err.txt"; then
             local js_out js_rc
-            js_out=$(node "$tmp/prog.js" 2>"$tmp/js_err.txt"); js_rc=$?
+            js_out=$(limited node "$tmp/prog.js" 2>"$tmp/js_err.txt"); js_rc=$?
             compare "js" "$js_out" "$js_rc"
             backends_run=$((backends_run + 1))
         else
@@ -213,7 +222,7 @@ $(head -6 "$tmp/emit_js_err.txt" | sed 's/^/    /')"
     if [ $skip_wasm -eq 0 ] && [ $have_wasmtime -eq 1 ]; then
         if ./xs --emit wasm "$f" > "$tmp/prog.wasm" 2>"$tmp/emit_wasm_err.txt"; then
             local wa_out wa_rc
-            wa_out=$(wasmtime "$tmp/prog.wasm" 2>"$tmp/wasm_err.txt"); wa_rc=$?
+            wa_out=$(limited wasmtime "$tmp/prog.wasm" 2>"$tmp/wasm_err.txt"); wa_rc=$?
             compare "wasm" "$wa_out" "$wa_rc"
             backends_run=$((backends_run + 1))
         else

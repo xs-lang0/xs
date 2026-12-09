@@ -1,0 +1,41 @@
+-- bug104: shifts past 63 bits, bitwise operators on big ints and integer
+-- powers that overflow 64 bits gave wrong answers outside the
+-- interpreter: the VM wrapped, C and wasm truncated, and JS mixed
+-- doubles in.
+
+let b = 1 << 70
+assert_eq(repr(b), "1180591620717411303424")
+assert_eq(repr(b << 2), "4722366482869645213696")
+assert_eq(repr(b >> 3), "147573952589676412928")
+assert_eq(repr(b & (b - 1)), "0")
+assert_eq(repr(b | 1), "1180591620717411303425")
+assert_eq(repr(b ^ b), "0")
+assert_eq(repr(~b), "-1180591620717411303425")
+assert_eq(repr(-b & 255), "0")
+assert_eq(repr((-b) >> 60), "-1024")
+assert_eq(repr(-1 & b), "1180591620717411303424")
+assert_eq(repr((1 << 64) | -1), "-1")
+assert_eq(repr(0 << 99), "0")
+assert_eq(repr(-3 << 64), "-55340232221128654848")
+assert_eq(repr(5 << 62), "23058430092136939520")
+assert_eq(repr(1 << 63), "9223372036854775808")
+assert_eq(repr((1 << 63) >> 63), "1")
+assert_eq(repr(~0), "-1")
+assert_eq(repr(~(-1)), "0")
+assert_eq(repr(6 & 3), "2")
+assert_eq(repr(6 | 3), "7")
+assert_eq(repr(6 ^ 3), "5")
+assert_eq(repr(-7 >> 1), "-4")
+
+assert_eq(repr(2 ** 62), "4611686018427387904")
+assert_eq(repr(2 ** 63), "9223372036854775808")
+assert_eq(repr(2 ** 64), "18446744073709551616")
+assert_eq(repr(3 ** 40), "12157665459056928801")
+assert_eq(repr((-2) ** 63), "-9223372036854775808")
+assert_eq(repr(10 ** 20), "100000000000000000000")
+assert_eq(repr(2 ** -1), "0.5")
+assert_eq(repr(2.0 ** 0.5), "1.4142135623730951")
+assert_eq(repr(pow(2, 70)), "1.1805916207174113e+21")
+assert_eq(repr(9223372036854775807 + 1), "9223372036854775808")
+assert_eq(repr(-9223372036854775807 - 2), "-9223372036854775809")
+assert_eq(repr(4611686018427387904 * 4), "18446744073709551616")
