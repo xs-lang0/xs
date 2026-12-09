@@ -1655,6 +1655,46 @@ static int c_loop_push(const char *label) {
 }
 static void c_loop_pop(void) { if (g_c_nloops > 0) g_c_nloops--; }
 
+/* `a + b + c + ...` nests one call per operator, and clang won't take
+   code nested more than 256 brackets deep. A long run of one operator
+   folds into a temp instead, left to right as it would have run. */
+static int c_emit_long_chain(SB *s, Node *n, int depth) {
+    static const char *const ops[] = { "+", "-", "*", "/", "%", "++", "//", "&", "|", "^",
+                                       "<<", ">>", NULL };
+    const char *op = n->binop.op;
+    int ok = 0;
+    for (int k = 0; ops[k]; k++) if (strcmp(op, ops[k]) == 0) ok = 1;
+    if (!ok) return 0;
+    int len = 0;
+    Node *c = n;
+    while (VAL_TAG(c) == NODE_BINOP && strcmp(c->binop.op, op) == 0) { len++; c = c->binop.left; }
+    if (len < 64) return 0;
+    Node **rights = xs_malloc(sizeof(Node *) * (size_t)len);
+    Node *base = n;
+    for (int k = len - 1; k >= 0; k--) {
+        rights[k] = base->binop.right;
+        base = base->binop.left;
+    }
+    char tname[32];
+    snprintf(tname, sizeof tname, "__ch%d", defer_label_counter++);
+    Node *id = mkc_ident(tname);
+    sb_printf(s, "({ xs_val %s = ", tname);
+    emit_expr(s, base, depth);
+    sb_add(s, "; ");
+    for (int k = 0; k < len; k++) {
+        Node step = *n;
+        step.binop.left = id;
+        step.binop.right = rights[k];
+        sb_printf(s, "%s = ", tname);
+        emit_expr(s, &step, depth);
+        sb_add(s, "; ");
+    }
+    sb_printf(s, "%s; })", tname);
+    node_free(id);
+    free(rights);
+    return 1;
+}
+
 static void emit_expr(SB *s, Node *n, int depth) {
     if (!n) { sb_add(s, "XS_NULL"); return; }
     switch (VAL_TAG(n)) {
@@ -1957,6 +1997,7 @@ static void emit_expr(SB *s, Node *n, int depth) {
     }
     case NODE_BINOP: {
         const char *op = n->binop.op;
+        if (c_emit_long_chain(s, n, depth)) break;
         /* operands become C call arguments, whose order C leaves open:
            when both can have effects, the left one runs first into a temp */
         if (!c_is_leaf(n->binop.left) && !c_is_leaf(n->binop.right) &&

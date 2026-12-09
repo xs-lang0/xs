@@ -73,7 +73,8 @@ and a long list of crashes, leaks and silent miscompiles went with it.
   `defer` made inside a `try` ran when the `try` ended; recursion
   deeper than 64 `try`s or 256 calls jumped to the wrong handler;
   programs with more than 128 functions or lambdas didn't compile; a
-  block value with a `let` repeated in a sibling block didn't compile.
+  block value with a `let` repeated in a sibling block didn't compile,
+  and neither did a run of a few hundred of one operator under clang.
 - WebAssembly: a block's variable wrote the top-level one of the same
   name, and a loop variable stayed visible after its loop; a closure
   read a top-level variable instead of the parameter it captured; more
