@@ -598,7 +598,7 @@ static Value *mp_unpack_bin_raw(MsgPackReader *r, uint32_t len) {
     if (!mp_reader_ensure(r, len)) return xs_null();
     Value *arr = xs_array_new();
     for (uint32_t i = 0; i < len; i++)
-        array_push(arr->arr, xs_int(r->data[r->pos + i]));
+        array_take(arr->arr, xs_int(r->data[r->pos + i]));
     r->pos += len;
     return arr;
 }
@@ -674,7 +674,7 @@ static Value *mp_unpack_ext_raw(MsgPackReader *r, uint32_t len) {
         if (!mp_reader_ensure(r, len)) return xs_null();
         Value *arr = xs_array_new();
         for (uint32_t i = 0; i < len; i++)
-            array_push(arr->arr, xs_int(r->data[r->pos + i]));
+            array_take(arr->arr, xs_int(r->data[r->pos + i]));
         r->pos += len;
         return arr;
     }
@@ -872,7 +872,7 @@ Value *mp_encode(Value *v) {
     /* return as array of bytes */
     Value *result = xs_array_new();
     for (size_t i = 0; i < buf.len; i++)
-        array_push(result->arr, xs_int(buf.data[i]));
+        array_take(result->arr, xs_int(buf.data[i]));
     mp_buf_free(&buf);
     return result;
 }
@@ -913,7 +913,7 @@ Value *mp_encode_stream(Value *values) {
 
     Value *result = xs_array_new();
     for (size_t i = 0; i < buf.len; i++)
-        array_push(result->arr, xs_int(buf.data[i]));
+        array_take(result->arr, xs_int(buf.data[i]));
     mp_buf_free(&buf);
     return result;
 }
@@ -1056,7 +1056,7 @@ static Value *native_mp_pack_int(Interp *interp, Value **args, int argc) {
     mp_pack_int(&buf, VAL_INT(args[0]));
     Value *result = xs_array_new();
     for (size_t i = 0; i < buf.len; i++)
-        array_push(result->arr, xs_int(buf.data[i]));
+        array_take(result->arr, xs_int(buf.data[i]));
     mp_buf_free(&buf);
     return result;
 }
@@ -1071,7 +1071,7 @@ static Value *native_mp_pack_float(Interp *interp, Value **args, int argc) {
     mp_pack_float(&buf, val);
     Value *result = xs_array_new();
     for (size_t i = 0; i < buf.len; i++)
-        array_push(result->arr, xs_int(buf.data[i]));
+        array_take(result->arr, xs_int(buf.data[i]));
     mp_buf_free(&buf);
     return result;
 }
@@ -1084,7 +1084,7 @@ static Value *native_mp_pack_str(Interp *interp, Value **args, int argc) {
     mp_pack_str(&buf, args[0]->s, (uint32_t)strlen(args[0]->s));
     Value *result = xs_array_new();
     for (size_t i = 0; i < buf.len; i++)
-        array_push(result->arr, xs_int(buf.data[i]));
+        array_take(result->arr, xs_int(buf.data[i]));
     mp_buf_free(&buf);
     return result;
 }

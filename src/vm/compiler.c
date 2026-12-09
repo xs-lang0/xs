@@ -15,8 +15,6 @@
    No-op when compiling a normal script. */
 int g_compile_for_module = 0;
 
-#define MAX_LOCALS   256
-#define MAX_UPVALUES 256
 
 typedef struct Local {
     char  name[128];
@@ -28,11 +26,11 @@ typedef struct Local {
 
 typedef struct CompilerScope {
     XSProto              *proto;
-    Local                 locals[MAX_LOCALS];
-    int                   n_locals;
+    Local                *locals;
+    int                   n_locals, cap_locals;
     int                   scope_depth;
-    UVDesc                uv_descs[MAX_UPVALUES];
-    int                   n_upvalues;
+    UVDesc               *uv_descs;
+    int                   n_upvalues, cap_upvalues;
     struct CompilerScope *enclosing;
     /* actor method state write-back */
     char                **actor_state_names;
@@ -40,6 +38,14 @@ typedef struct CompilerScope {
     /* `return f(...)` calls outside any try; they become TAIL_CALLs
        once the body is done, if it turned out to have no defer */
     int                   try_nest;
+    /* tries this function is inside of, innermost last: what a jump
+       out of them has to close and run on the way */
+    struct TryCtx {
+        int   loop_depth;   /* c->loop_depth when the try began */
+        int   open;         /* handler entries it has on the VM's try stack */
+        Node *finally;
+    }                     tries[64];
+    int                   n_tries;
     int                  *tail_pcs;
     int                   n_tail, cap_tail;
 } CompilerScope;
@@ -76,7 +82,18 @@ static void scope_push(Compiler *c, CompilerScope *s, XSProto *proto) {
 }
 
 static void scope_pop(Compiler *c) {
-    c->current = c->current->enclosing;
+    CompilerScope *s = c->current;
+    c->current = s->enclosing;
+    free(s->locals);
+    free(s->uv_descs);
+}
+
+static Local *local_slot_new(CompilerScope *s) {
+    if (s->n_locals == s->cap_locals) {
+        s->cap_locals = s->cap_locals ? s->cap_locals * 2 : 32;
+        s->locals = xs_realloc(s->locals, (size_t)s->cap_locals * sizeof(Local));
+    }
+    return &s->locals[s->n_locals++];
 }
 
 static void emit(Compiler *c, Instruction instr);
@@ -105,11 +122,7 @@ static void scope_end(Compiler *c) {
 }
 
 static int local_add(CompilerScope *scope, const char *name) {
-    if (scope->n_locals >= MAX_LOCALS) {
-        fprintf(stderr, "too many locals\n");
-        return 0;
-    }
-    Local *l = &scope->locals[scope->n_locals++];
+    Local *l = local_slot_new(scope);
     strncpy(l->name, name, sizeof(l->name) - 1);
     l->name[sizeof(l->name) - 1] = '\0';
     l->slot        = scope->proto->nlocals++;
@@ -135,9 +148,9 @@ static int local_for_decl(CompilerScope *scope, const char *name) {
             /* something in between (a match arm's binding, say) took the
                name since; point the name back at the reserved slot so the
                code after this declaration reads what it assigns */
-            if (scope->n_locals >= MAX_LOCALS) return scope->locals[i].slot;
-            Local *l = &scope->locals[scope->n_locals++];
-            *l = scope->locals[i];
+            Local copy = scope->locals[i];
+            Local *l = local_slot_new(scope);
+            *l = copy;
             l->depth = scope->scope_depth;
             return l->slot;
         }
@@ -159,9 +172,9 @@ static int upvalue_add(CompilerScope *scope, int is_local, int index) {
         if (scope->uv_descs[i].is_local == is_local &&
             scope->uv_descs[i].index    == index)
             return i;
-    if (scope->n_upvalues >= MAX_UPVALUES) {
-        fprintf(stderr, "too many upvalues\n");
-        return 0;
+    if (scope->n_upvalues == scope->cap_upvalues) {
+        scope->cap_upvalues = scope->cap_upvalues ? scope->cap_upvalues * 2 : 16;
+        scope->uv_descs = xs_realloc(scope->uv_descs, (size_t)scope->cap_upvalues * sizeof(UVDesc));
     }
     scope->uv_descs[scope->n_upvalues].is_local = is_local;
     scope->uv_descs[scope->n_upvalues].index    = index;
@@ -256,12 +269,28 @@ static void loop_pop_patch_breaks(Compiler *c) {
     }
 }
 
-static void loop_add_break(Compiler *c, int patch_idx) {
-    if (c->loop_depth <= 0) return;
-    LoopCtx *lc = &c->loop_stack[c->loop_depth - 1];
-    if (lc->n_break_patches < MAX_BREAK_PATCHES)
-        lc->break_patches[lc->n_break_patches++] = patch_idx;
+static void compile_node(Compiler *c, Node *n, int want_value);
+
+/* Leaving tries early (return, `?`, break, continue): close the handler
+   entries each one still has open and run its finally, innermost first.
+   target_loop is the loop index a break/continue goes to; -1 leaves
+   every try in the function. A finally is compiled with its own try
+   already gone, so a jump inside it only passes the outer ones. */
+static void emit_try_exits(Compiler *c, int target_loop) {
+    CompilerScope *cs = c->current;
+    int saved = cs->n_tries;
+    for (int i = saved - 1; i >= 0; i--) {
+        struct TryCtx *t = &cs->tries[i];
+        if (target_loop >= 0 && t->loop_depth <= target_loop) break;
+        for (int k = 0; k < t->open; k++) emit(c, MAKE_A(OP_TRY_END, 0, 0));
+        if (t->finally) {
+            cs->n_tries = i;
+            compile_node(c, t->finally, 0);
+        }
+    }
+    cs->n_tries = saved;
 }
+
 
 /* name resolution */
 
@@ -417,7 +446,7 @@ static void compile_sub_pattern_tos(Compiler *c, Node *sub,
         case 3: emit(c, MAKE_A(sub->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
         default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
         }
-        emit(c, MAKE_A(OP_EQ, 0, 0));
+        emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
         if (*n_fail < max_fails)
             fail_jumps[(*n_fail)++] = emit_jump(c, OP_JUMP_IF_FALSE);
     } else if (VAL_TAG(sub) == NODE_PAT_TUPLE) {
@@ -572,6 +601,7 @@ static int compile_fn(Compiler *c, const char *name,
                 inner->param_names[i] = xs_strdup(pname ? pname : "");
             }
             inner->n_params = total_params;
+            inner->takes_self = strcmp(inner->param_names[0], "self") == 0;
         }
     }
 
@@ -580,10 +610,8 @@ static int compile_fn(Compiler *c, const char *name,
         for (int i = 0; i < total_params; i++) {
             if (params->items[i].default_val && !params->items[i].variadic) {
                 int slot = i;
-                emit_a(c, OP_LOAD_LOCAL, slot);
-                emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
-                emit(c, MAKE_A(OP_EQ, 0, 0));
-                int skip = emit_jump(c, OP_JUMP_IF_FALSE);
+                emit(c, MAKE_A(OP_ARG_GIVEN, slot, 0));
+                int skip = emit_jump(c, OP_JUMP_IF_TRUE);
                 compile_node(c, params->items[i].default_val, 1);
                 emit_a(c, OP_STORE_LOCAL, slot);
                 patch_jump(c, skip);
@@ -746,10 +774,14 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                     emit_a(c, OP_LOAD_LOCAL, sp_len);
                     emit(c, MAKE_A(OP_LT, 0, 0));
                     int j_exit = emit_jump(c, OP_JUMP_IF_FALSE);
-                    emit_a(c, OP_LOAD_LOCAL, arr_slot);
+                    /* the item first, so a generator or channel that
+                       runs out leaves through ITER_GET with nothing
+                       else on the stack */
                     emit_a(c, OP_LOAD_LOCAL, sp_slot);
                     emit_a(c, OP_LOAD_LOCAL, sp_idx);
-                    emit(c, MAKE_A(OP_ITER_GET, 0, 0));
+                    int j_done = emit_jump(c, OP_ITER_GET);
+                    emit_a(c, OP_LOAD_LOCAL, arr_slot);
+                    emit(c, MAKE_A(OP_SWAP, 0, 0));
                     {
                         int pi = emit_global_name(c, "push");
                         emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)pi));
@@ -762,6 +794,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                     int back_off = loop_top - (c->current->proto->chunk.len + 1);
                     emit(c, MAKE_A(OP_JUMP, 0, (uint16_t)(int16_t)back_off));
                     patch_jump(c, j_exit);
+                    patch_jump(c, j_done);
                 } else {
                     emit_a(c, OP_LOAD_LOCAL, arr_slot);
                     compile_node(c, elem, 1);
@@ -936,6 +969,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             emit(c, MAKE_A(OP_SWAP, 0, 0));
             emit(c, MAKE_B(OP_CALL, 0, 0, 1));
             int ok_jump = emit_jump(c, OP_JUMP_IF_FALSE);
+            emit_try_exits(c, -1);
             if (c->current->actor_state_names && c->current->actor_nstate > 0) {
                 for (int si = 0; si < c->current->actor_nstate; si++) {
                     int slot = local_resolve(c->current, c->current->actor_state_names[si]);
@@ -1238,6 +1272,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                 cs->tail_pcs[cs->n_tail++] = ch->len - 1;
             }
         }
+        emit_try_exits(c, -1);
         /* actor method: write back state fields before returning */
         if (c->current->actor_state_names && c->current->actor_nstate > 0) {
             for (int si = 0; si < c->current->actor_nstate; si++) {
@@ -1301,10 +1336,14 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                     emit_a(c, OP_LOAD_LOCAL, sp_len);
                     emit(c, MAKE_A(OP_LT, 0, 0));
                     int j_exit = emit_jump(c, OP_JUMP_IF_FALSE);
-                    emit_a(c, OP_LOAD_LOCAL, arr_slot);
+                    /* the item first, so a generator or channel that
+                       runs out leaves through ITER_GET with nothing
+                       else on the stack */
                     emit_a(c, OP_LOAD_LOCAL, sp_slot);
                     emit_a(c, OP_LOAD_LOCAL, sp_idx);
-                    emit(c, MAKE_A(OP_ITER_GET, 0, 0));
+                    int j_done = emit_jump(c, OP_ITER_GET);
+                    emit_a(c, OP_LOAD_LOCAL, arr_slot);
+                    emit(c, MAKE_A(OP_SWAP, 0, 0));
                     {
                         int pi = emit_global_name(c, "push");
                         emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)pi));
@@ -1317,6 +1356,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                     int back_off = loop_top - (c->current->proto->chunk.len + 1);
                     emit(c, MAKE_A(OP_JUMP, 0, (uint16_t)(int16_t)back_off));
                     patch_jump(c, j_exit);
+                    patch_jump(c, j_done);
                 } else {
                     emit_a(c, OP_LOAD_LOCAL, arr_slot);
                     compile_node(c, an, 1);
@@ -1801,20 +1841,21 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         if (n->brk.value) {
             compile_node(c, n->brk.value, 1);
         }
-        int idx = emit_jump(c, OP_JUMP);
-        if (n->brk.label && c->loop_depth > 0) {
-            int found_label = 0;
+        int target = c->loop_depth - 1;
+        if (n->brk.label) {
             for (int li = c->loop_depth - 1; li >= 0; li--) {
                 if (c->loop_stack[li].label[0] && strcmp(c->loop_stack[li].label, n->brk.label) == 0) {
-                    if (c->loop_stack[li].n_break_patches < MAX_BREAK_PATCHES)
-                        c->loop_stack[li].break_patches[c->loop_stack[li].n_break_patches++] = idx;
-                    found_label = 1;
+                    target = li;
                     break;
                 }
             }
-            if (!found_label) loop_add_break(c, idx);
-        } else {
-            loop_add_break(c, idx);
+        }
+        if (target >= 0) emit_try_exits(c, target);
+        int idx = emit_jump(c, OP_JUMP);
+        if (target >= 0) {
+            LoopCtx *lc = &c->loop_stack[target];
+            if (lc->n_break_patches < MAX_BREAK_PATCHES)
+                lc->break_patches[lc->n_break_patches++] = idx;
         }
         return;
     }
@@ -1828,6 +1869,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             }
         }
         if (target_depth >= 0) {
+            emit_try_exits(c, target_depth);
             int top = c->loop_stack[target_depth].continue_target;
             if (top == 0) {
                 /* continue target not yet known (for loop), defer via continue_patches */
@@ -1882,7 +1924,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                 case 3: emit(c, MAKE_A(pat->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
                 default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
                 }
-                emit(c, MAKE_A(OP_EQ, 0, 0));
+                emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
                 j_next = emit_jump(c, OP_JUMP_IF_FALSE);
             } else if (VAL_TAG(pat) == NODE_PAT_RANGE || VAL_TAG(pat) == NODE_RANGE) {
                 Node *start = (VAL_TAG(pat) == NODE_PAT_RANGE)
@@ -1891,43 +1933,35 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                     ? pat->pat_range.end   : pat->range.end;
                 int incl = (VAL_TAG(pat) == NODE_PAT_RANGE)
                     ? pat->pat_range.inclusive : pat->range.inclusive;
-                compile_node(c, start, 1);
                 emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                emit(c, MAKE_A(OP_LTE, 0, 0));
-                int jf_lo = emit_jump(c, OP_JUMP_IF_FALSE);
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                compile_node(c, end_n, 1);
-                emit(c, incl ? MAKE_A(OP_LTE, 0, 0) : MAKE_A(OP_LT, 0, 0));
-                int jf_hi = emit_jump(c, OP_JUMP_IF_FALSE);
+                if (start) compile_node(c, start, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+                if (end_n) compile_node(c, end_n, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+                emit(c, MAKE_A(OP_IN_RANGE, incl, 0));
+                int jf_range = emit_jump(c, OP_JUMP_IF_FALSE);
                 if (arm->guard) {
                     compile_node(c, arm->guard, 1);
                     int jf_guard = emit_jump(c, OP_JUMP_IF_FALSE);
                     compile_node(c, arm->body, want_value);
                     arm_jumps[n_arm_jumps++] = emit_jump(c, OP_JUMP);
-                    patch_jump(c, jf_lo);
-                    patch_jump(c, jf_hi);
+                    patch_jump(c, jf_range);
                     patch_jump(c, jf_guard);
                 } else {
                     compile_node(c, arm->body, want_value);
                     arm_jumps[n_arm_jumps++] = emit_jump(c, OP_JUMP);
-                    patch_jump(c, jf_lo);
-                    patch_jump(c, jf_hi);
+                    patch_jump(c, jf_range);
                 }
                 continue; /* handled */
             } else if (VAL_TAG(pat) == NODE_PAT_CAPTURE) {
                 Node *sub = pat->pat_capture.pattern;
                 if (sub && VAL_TAG(sub) == NODE_PAT_RANGE) {
-                    Node *start = sub->range.start;
-                    Node *end_n = sub->range.end;
-                    int incl = sub->range.inclusive;
-                    compile_node(c, start, 1);
+                    Node *start = sub->pat_range.start;
+                    Node *end_n = sub->pat_range.end;
+                    int incl = sub->pat_range.inclusive;
                     emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                    emit(c, MAKE_A(OP_LTE, 0, 0));
+                    if (start) compile_node(c, start, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+                    if (end_n) compile_node(c, end_n, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+                    emit(c, MAKE_A(OP_IN_RANGE, incl, 0));
                     int jf_start = emit_jump(c, OP_JUMP_IF_FALSE);
-                    emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                    compile_node(c, end_n, 1);
-                    emit(c, incl ? MAKE_A(OP_LTE, 0, 0) : MAKE_A(OP_LT, 0, 0));
-                    int jf_end = emit_jump(c, OP_JUMP_IF_FALSE);
                     if (pat->pat_capture.name) {
                         int bs = local_add(c->current, pat->pat_capture.name);
                         emit_a(c, OP_LOAD_LOCAL, subj_slot);
@@ -1940,7 +1974,6 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                     compile_node(c, arm->body, want_value);
                     arm_jumps[n_arm_jumps++] = emit_jump(c, OP_JUMP);
                     patch_jump(c, jf_start);
-                    patch_jump(c, jf_end);
                     if (j_next >= 0) patch_jump(c, j_next);
                     continue; /* handled */
                 } else if (!sub || VAL_TAG(sub) == NODE_PAT_WILD) {
@@ -2060,7 +2093,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                         case 3: emit(c, MAKE_A(lf->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
                         default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
                         }
-                        emit(c, MAKE_A(OP_EQ, 0, 0));
+                        emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
                         if (n_hit < 64)
                             hit_jumps[n_hit++] = emit_jump(c, OP_JUMP_IF_TRUE);
                     } else if (VAL_TAG(lf) == NODE_PAT_ENUM) {
@@ -2150,7 +2183,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                         case 3: emit(c, MAKE_A(elem_pat->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
                         default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
                         }
-                        emit(c, MAKE_A(OP_EQ, 0, 0));
+                        emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
                         j_next = emit_jump(c, OP_JUMP_IF_FALSE);
                     } else if (VAL_TAG(elem_pat) == NODE_PAT_WILD) {
                         /* nothing to do */
@@ -2647,24 +2680,37 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
 
     // --- try/catch/finally
     case NODE_TRY: {
-        /* If there's a finally block, register it as a defer first so
-           any path out of the body (return/throw/break/continue/normal
-           fall-through) runs the finally. The deferred code lives at
-           defer_finally; OP_DEFER_PUSH skips over it on the regular
-           forward path. After the try body + catch, we explicitly
-           OP_DEFER_RUN it so the finally fires on the success path too. */
-        c->current->try_nest++;
-        int defer_jmp = -1;
-        if (n->try_.finally_block) {
-            defer_jmp = emit_jump(c, OP_DEFER_PUSH);
-            compile_node(c, n->try_.finally_block, 0);
-            emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
-            emit(c, MAKE_A(OP_RETURN, 0, 0));
-            patch_jump(c, defer_jmp);
+        /* try B catch e C finally F compiles as
+
+               TRY_BEGIN all          (only with a finally)
+               TRY_BEGIN catch
+               B
+               TRY_END
+               JUMP done
+           catch: CATCH; C
+           done:  TRY_END; F; JUMP end
+           all:   CATCH; F; rethrow
+           end:
+
+           so F runs once on every way out: falling through, a throw
+           from B or C, and (through emit_try_exits) return, `?`, break
+           and continue, each of which runs it in place before leaving. */
+        CompilerScope *cs = c->current;
+        Node *fin = n->try_.finally_block;
+        cs->try_nest++;
+        int ti = cs->n_tries < 64 ? cs->n_tries++ : -1;
+        struct TryCtx *t = ti >= 0 ? &cs->tries[ti] : NULL;
+        if (t) { t->loop_depth = c->loop_depth; t->open = 0; t->finally = fin; }
+        int all_start = -1;
+        if (fin) {
+            all_start = emit_jump(c, OP_TRY_BEGIN);
+            if (t) t->open++;
         }
         int try_start = emit_jump(c, OP_TRY_BEGIN);
+        if (t) t->open++;
         compile_node(c, n->try_.body, want_value);
         emit(c, MAKE_A(OP_TRY_END, 0, 0));
+        if (t) t->open--;
         int over_catch = emit_jump(c, OP_JUMP);
         patch_jump(c, try_start);
         emit(c, MAKE_A(OP_CATCH, 0, 0));
@@ -2685,20 +2731,30 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                 compile_node(c, arm->body, want_value);
             else if (want_value)
                 emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
-        } else if (n->try_.finally_block) {
-            /* Bare try/finally with no catch: re-throw whatever the
-               body raised so an outer handler still sees it. The
-               finally runs first because it's already deferred. */
+        } else if (fin) {
+            /* no catch: the error goes on to the outer handler, which
+               runs the finally and throws it again */
             emit(c, MAKE_A(OP_THROW, 0, 0));
         } else {
             emit(c, MAKE_A(OP_POP, 0, 0));
             if (want_value) emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
         }
         patch_jump(c, over_catch);
-        if (n->try_.finally_block) {
-            emit(c, MAKE_A(OP_DEFER_RUN, 0, 0));
+        if (ti >= 0) cs->n_tries = ti;
+        if (fin) {
+            emit(c, MAKE_A(OP_TRY_END, 0, 0));
+            compile_node(c, fin, 0);
+            int to_end = emit_jump(c, OP_JUMP);
+            patch_jump(c, all_start);
+            emit(c, MAKE_A(OP_CATCH, 0, 0));
+            int exc_slot = local_add_hidden(c);
+            emit_a(c, OP_STORE_LOCAL, exc_slot);
+            compile_node(c, fin, 0);
+            emit_a(c, OP_LOAD_LOCAL, exc_slot);
+            emit(c, MAKE_A(OP_THROW, 0, 0));
+            patch_jump(c, to_end);
         }
-        c->current->try_nest--;
+        cs->try_nest--;
         return;
     }
 
@@ -2720,7 +2776,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         int n_clauses = n->list_comp.clause_iters.len;
         if (n_clauses > 32) n_clauses = 32;
         int loop_tops[32];
-        int exit_jumps[32];
+        int exit_jumps[32], iter_gets[32];
         int idx_slots[32];
         int len_slots[32];
         int iter_slots[32];
@@ -2751,11 +2807,15 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             emit_a(c, OP_LOAD_LOCAL, len_slots[ci]);
             emit(c, MAKE_A(OP_GTE, 0, 0));
             exit_jumps[ci] = emit_jump(c, OP_JUMP_IF_TRUE);
+            /* a scope per item, as for a `for` loop: a closure made in
+               the element keeps the item it was made for */
+            scope_begin(c);
 
             emit_a(c, OP_LOAD_LOCAL, iter_slots[ci]);
             emit_a(c, OP_LOAD_LOCAL, idx_slots[ci]);
             int want_pairs = (cpat && VAL_TAG(cpat) == NODE_PAT_TUPLE) ? 1 : 0;
-            emit(c, MAKE_A(OP_ITER_GET, want_pairs, 0));
+            /* a generator or channel that runs out leaves here */
+            iter_gets[ci] = emit_jump_a(c, OP_ITER_GET, want_pairs);
 
             const char *cpat_name = NULL;
             if (cpat && VAL_TAG(cpat) == NODE_PAT_IDENT) cpat_name = cpat->pat_ident.name;
@@ -2804,6 +2864,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
 
         for (int ci = n_clauses - 1; ci >= 0; ci--) {
             if (cond_skips[ci] >= 0) patch_jump(c, cond_skips[ci]);
+            scope_end(c);
             emit_a(c, OP_LOAD_LOCAL, idx_slots[ci]);
             emit_const(c, xs_int(1));
             emit(c, MAKE_A(OP_ADD, 0, 0));
@@ -2812,6 +2873,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             emit(c, MAKE_A(OP_JUMP, 0,
                 (uint16_t)(int16_t)(loop_tops[ci] - back - 1)));
             patch_jump(c, exit_jumps[ci]);
+            patch_jump(c, iter_gets[ci]);
         }
 
         if (want_value)
@@ -2828,7 +2890,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
 
         int n_clauses = n->map_comp.clause_iters.len;
         if (n_clauses > 32) n_clauses = 32;
-        int loop_tops[32], exit_jumps[32], idx_slots[32];
+        int loop_tops[32], exit_jumps[32], iter_gets[32], idx_slots[32];
         int len_slots[32], iter_slots[32], cond_skips[32];
         for (int i = 0; i < 32; i++) cond_skips[i] = -1;
 
@@ -2854,11 +2916,15 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             emit_a(c, OP_LOAD_LOCAL, len_slots[ci]);
             emit(c, MAKE_A(OP_GTE, 0, 0));
             exit_jumps[ci] = emit_jump(c, OP_JUMP_IF_TRUE);
+            /* a scope per item, as for a `for` loop: a closure made in
+               the element keeps the item it was made for */
+            scope_begin(c);
 
             emit_a(c, OP_LOAD_LOCAL, iter_slots[ci]);
             emit_a(c, OP_LOAD_LOCAL, idx_slots[ci]);
             int want_pairs = (cpat && VAL_TAG(cpat) == NODE_PAT_TUPLE) ? 1 : 0;
-            emit(c, MAKE_A(OP_ITER_GET, want_pairs, 0));
+            /* a generator or channel that runs out leaves here */
+            iter_gets[ci] = emit_jump_a(c, OP_ITER_GET, want_pairs);
 
             const char *cpat_name = NULL;
             if (cpat && VAL_TAG(cpat) == NODE_PAT_IDENT) cpat_name = cpat->pat_ident.name;
@@ -2904,6 +2970,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
 
         for (int ci = n_clauses - 1; ci >= 0; ci--) {
             if (cond_skips[ci] >= 0) patch_jump(c, cond_skips[ci]);
+            scope_end(c);
             emit_a(c, OP_LOAD_LOCAL, idx_slots[ci]);
             emit_const(c, xs_int(1));
             emit(c, MAKE_A(OP_ADD, 0, 0));
@@ -2912,6 +2979,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             emit(c, MAKE_A(OP_JUMP, 0,
                 (uint16_t)(int16_t)(loop_tops[ci] - back - 1)));
             patch_jump(c, exit_jumps[ci]);
+            patch_jump(c, iter_gets[ci]);
         }
 
         if (want_value)
@@ -3308,7 +3376,10 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         block_param.pattern = bp;
         paramlist_push(&augmented, block_param);
         int idx = compile_fn(c, n->tag_decl.name, &augmented, n->tag_decl.body);
-        (void)idx;
+        /* the params are the tag's own; only the list and the
+           __block pattern were made here */
+        node_free(bp);
+        free(augmented.items);
         emit_make_closure(c, idx);
         if (want_value) emit(c, MAKE_A(OP_DUP, 0, 0));
         compile_name_store(c, n->tag_decl.name);

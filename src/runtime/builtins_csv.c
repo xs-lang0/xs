@@ -23,11 +23,11 @@ static Value *csv_parse_row(const char *s, int *pos2, char delim) {
                 else buf[ri++]=s[(*pos2)++];
             }
             if (s[*pos2]=='"') (*pos2)++;
-            buf[ri]='\0'; array_push(row->arr,xs_str(buf)); free(buf);
+            buf[ri]='\0'; array_take(row->arr, xs_str(buf)); free(buf);
         } else {
             /* unquoted field */
             while (s[*pos2]&&s[*pos2]!=delim&&s[*pos2]!='\n'&&s[*pos2]!='\r') (*pos2)++;
-            array_push(row->arr,xs_str_n(s+start,*pos2-start));
+            array_take(row->arr, xs_str_n(s+start,*pos2-start));
         }
         if (s[*pos2]==delim) (*pos2)++;
         else break;
@@ -118,9 +118,9 @@ static Value *native_csv_stringify_with_headers(Interp *ig, Value **a, int n) {
     if (n<2||VAL_TAG(a[0])!=XS_ARRAY||VAL_TAG(a[1])!=XS_ARRAY) return xs_str("");
     /* Build a new array with headers prepended */
     Value *all=xs_array_new();
-    array_push(all->arr,value_incref(a[0]));
+    array_push(all->arr, a[0]);
     XSArray *rows=a[1]->arr;
-    for (int j=0;j<rows->len;j++) array_push(all->arr,value_incref(rows->items[j]));
+    for (int j=0;j<rows->len;j++) array_push(all->arr, rows->items[j]);
     Value *args2[1]={all};
     Value *r=native_csv_stringify(ig,args2,1);
     value_decref(all); return r;

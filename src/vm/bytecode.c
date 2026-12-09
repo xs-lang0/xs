@@ -122,6 +122,9 @@ const char *bytecode_op_name(Opcode op) {
         [OP_CALL] = "CALL",
         [OP_TAIL_CALL] = "TAIL_CALL",
         [OP_CALL_KW] = "CALL_KW",
+        [OP_ARG_GIVEN] = "ARG_GIVEN",
+        [OP_IN_RANGE] = "IN_RANGE",
+        [OP_EQ_STRICT] = "EQ_STRICT",
         [OP_RETURN] = "RETURN",
         [OP_SWAP] = "SWAP",
         [OP_BAND] = "BAND",
@@ -186,7 +189,9 @@ const char *bytecode_op_name(Opcode op) {
    header: "XSC\0" (4 bytes) + version u16
    per proto (recursive):
      name_len u16, name bytes
-     arity u16, nlocals u16, n_upvalues u16
+     arity u16 (signed: a variadic fn's is negative), nlocals u16,
+     n_upvalues u16, source file, purity u8 (v3+),
+     flags u8 (v4+: 1 generator, 2 variadic), n_params u16 + names (v4+)
      n_code u32, code (n_code * 4 bytes)
      n_consts u16, per const: tag u8 + payload
      n_uv_descs u16, per desc: is_local u8 + index u16
@@ -255,6 +260,11 @@ static void proto_write(FILE *f, XSProto *p) {
     /* per-proto purity bit (v3+). Reader honours it when the file
        header advertised v3 and defaults to 0 for older files. */
     write_u8(f, (uint8_t)(p->is_pure ? 1 : 0));
+    /* v4: what a call needs to know about the fn */
+    write_u8(f, (uint8_t)((p->is_generator ? 1 : 0) | (p->is_variadic ? 2 : 0)));
+    write_u16(f, (uint16_t)(p->param_names ? p->n_params : 0));
+    for (int i = 0; p->param_names && i < p->n_params; i++)
+        write_str(f, p->param_names[i]);
     /* code */
     write_u32(f, (uint32_t)p->chunk.len);
     for (int i = 0; i < p->chunk.len; i++)
@@ -291,9 +301,10 @@ int proto_write_file(XSProto *p, const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     fwrite("XSC", 1, 4, f); /* includes null terminator */
-    write_u16(f, 3); /* format version: v3 adds the per-proto purity
-                        bit needed by __pure?(f) and the wrapping
-                        decorator gate. v2 readers see is_pure=0. */
+    write_u16(f, 4); /* format version: v3 added the per-proto purity
+                        bit (__pure?(f), the wrapping decorator gate),
+                        v4 the generator / variadic flags and parameter
+                        names */
     proto_write(f, p);
     fclose(f);
     return 0;
@@ -301,11 +312,11 @@ int proto_write_file(XSProto *p, const char *path) {
 
 /* Format version threaded through proto_read so v2 .xsc files keep
    loading after the v3 purity-bit addition. */
-static int g_xsc_format_ver = 3;
+static int g_xsc_format_ver = 4;
 
 static XSProto *proto_read(Reader *r) {
     char *name = read_str(r);
-    int arity = read_u16(r);
+    int arity = (int16_t)read_u16(r);
     XSProto *p = proto_new(name, arity);
     free(name);
     p->nlocals = read_u16(r);
@@ -315,6 +326,21 @@ static XSProto *proto_read(Reader *r) {
     /* purity bit (v3+); v2 files have no slot here. */
     if (g_xsc_format_ver >= 3) p->is_pure = (int)read_u8(r);
     else                       p->is_pure = 0;
+    if (g_xsc_format_ver >= 4) {
+        uint8_t flags = read_u8(r);
+        p->is_generator = (flags & 1) != 0;
+        p->is_variadic  = (flags & 2) != 0;
+        int np = read_u16(r);
+        if (np > 0) {
+            p->param_names = xs_malloc((size_t)np * sizeof(char *));
+            for (int i = 0; i < np; i++) {
+                char *s = read_str(r);
+                p->param_names[i] = s ? s : xs_strdup("");
+            }
+            p->n_params = np;
+            p->takes_self = strcmp(p->param_names[0], "self") == 0;
+        }
+    }
     /* code */
     int ncode = (int)read_u32(r);
     for (int i = 0; i < ncode; i++)
@@ -367,7 +393,7 @@ static int read_header(Reader *r) {
     char magic[4] = {0};
     if (rd_read(r, magic, 4) != 4 || memcmp(magic, "XSC", 4) != 0) return -1;
     uint16_t ver = read_u16(r);
-    if (ver != 2 && ver != 3) return -1;
+    if (ver < 2 || ver > 4) return -1;
     g_xsc_format_ver = (int)ver;
     return 0;
 }

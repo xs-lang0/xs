@@ -133,6 +133,11 @@ typedef enum {
                          task ids on the topmost collector. */
     OP_NURSERY_END,   /* await every task collected since BEGIN, then pop
                          the collector. */
+    OP_ARG_GIVEN,     /* A=param; push whether the caller passed it */
+    OP_IN_RANGE,      /* A=inclusive; stack: value lo hi -> whether a range
+                         pattern lo..hi takes the value */
+    OP_EQ_STRICT,     /* a b -> equal and of the same kind: a literal
+                         pattern 1 takes the int 1, not the float 1.0 */
 
     OP__MAX
 } Opcode;
@@ -188,6 +193,8 @@ struct XSProto {
                                   * captures outer upvalues. */
     int         is_variadic;
     int         is_pure;       /* set from the AST's inferred_pure bit */
+    int         takes_self;    /* first parameter is `self`: a method call
+                                  passes the receiver there */
     /* Source filename owned by the proto (or NULL). Used to render
        runtime errors at the right file when the call originated from
        this proto's bytecode. Inner protos inherit by reading this off

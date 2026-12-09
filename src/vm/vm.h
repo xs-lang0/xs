@@ -56,7 +56,17 @@ typedef struct {
     int          try_depth;
     DeferEntry   defer_stack[VM_DEFER_MAX];
     int          defer_depth;
+    /* defers past the first VM_DEFER_MAX; one frame slot owns it, and
+       it goes away once the frame is back down to VM_DEFER_MAX */
+    DeferEntry  *defer_extra;
+    int          defer_extra_cap;
     Instruction *defer_return_ip;
+    /* which parameters the caller passed (OP_ARG_GIVEN): the first n
+       for a plain call, which stores n; a call with named arguments
+       stores a bitmask with the top bit set instead. A left-out
+       parameter is null in its slot until its default fills it, which
+       an explicit null argument doesn't get. */
+    uint64_t     args_given;
     int          is_generator;
     Value       *yield_arr;
     int          yield_index;
@@ -104,6 +114,12 @@ typedef struct {
      * restore doesn't undo modifications inner arms made to outer
      * locals. */
     int         arm_local_base;
+    /* frames[handler_frame+1 .. frame_count) left the live stack when
+       the effect was performed: while owns_frames is set the snapshot
+       holds a reference to each one's closure (and defers), and every
+       resume gives the live copy references of its own */
+    int         handler_frame;
+    int         owns_frames;
 } EffectCont;
 
 typedef struct VM {
@@ -167,6 +183,11 @@ typedef struct VM {
        Used by spawn workers so a throw can be surfaced via the future. */
     int         is_thread_worker;
     Value      *uncaught_thread_exc;
+    /* A generator's VM: the value its frame just yielded (vm_dispatch
+       returns to the resumer with it), and the flag that lets the
+       generator's own frame be pushed instead of making a generator. */
+    Value      *gen_yield_val;
+    int         gen_building;
     /* Stack of in-flight nurseries. Each entry collects the spawn task
        ids registered while its body was executing; OP_NURSERY_END awaits
        every id then drops the entry. Lets `nursery { spawn x; spawn y; }`

@@ -23,6 +23,7 @@ typedef struct {
     int         panic_mode;      /* in panic mode, suppress new errors until sync */
     int         no_arrow_lambda; /* when set, (expr) => is NOT a lambda */
     DiagContext *diag;     /* unified diagnostic engine (may be NULL) */
+    int         depth;           /* nesting of the construct being parsed */
 } Parser;
 
 void  parser_init(Parser *p, TokenArray *ta, const char *filename);

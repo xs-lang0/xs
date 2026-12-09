@@ -114,7 +114,7 @@ static Value *native_os_list_dir(Interp *ig, Value **a, int n) {
     struct dirent *ent;
     while ((ent=readdir(d))!=NULL) {
         if (strcmp(ent->d_name,".")==0||strcmp(ent->d_name,"..")==0) continue;
-        array_push(arr->arr,xs_str(ent->d_name));
+        array_take(arr->arr, xs_str(ent->d_name));
     }
     closedir(d); return arr;
 }
@@ -124,7 +124,7 @@ static Value *native_os_glob(Interp *ig, Value **a, int n) {
     glob_t g; memset(&g,0,sizeof(g));
     Value *arr=xs_array_new();
     if (glob(a[0]->s,0,NULL,&g)==0) {
-        for (size_t j=0;j<g.gl_pathc;j++) array_push(arr->arr,xs_str(g.gl_pathv[j]));
+        for (size_t j=0;j<g.gl_pathc;j++) array_take(arr->arr, xs_str(g.gl_pathv[j]));
     }
     globfree(&g); return arr;
 }

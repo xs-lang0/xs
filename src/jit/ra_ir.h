@@ -242,7 +242,7 @@ static inline int ir_cannot_raise(IROp op) {
  */
 typedef struct {
     int8_t *reg;      /* one entry per vreg: physical reg index, or -1 if spilled */
-    int8_t *spill;    /* one entry per vreg: spill slot index, or -1 if in reg */
+    int    *spill;    /* one entry per vreg: spill slot index, or -1 if in reg */
     int     n_spill_slots;
 } IRAlloc;
 

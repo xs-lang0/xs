@@ -155,6 +155,7 @@ static int op_supported(Opcode op) {
         case OP_PIPE:
         case OP_IN:
         case OP_IS:
+        case OP_EQ_STRICT:
         case OP_MAP_MERGE:
         case OP_SPREAD:
         case OP_OPT_CHAIN:
@@ -209,6 +210,8 @@ static int op_supported(Opcode op) {
         case OP_CALL_KW:
         case OP_IMPORT:
         case OP_IMPORT_ITEM:
+        case OP_ARG_GIVEN:
+        case OP_IN_RANGE:
             return 1;
         default:
             return 0;
@@ -806,6 +809,7 @@ IRFunc *ralow_lower(XSProto *proto) {
             case OP_PIPE:
             case OP_IN:
             case OP_IS:
+            case OP_EQ_STRICT:
             case OP_MAP_MERGE: {
                 IRVReg b = vstack_pop(&vs);
                 IRVReg a = vstack_pop(&vs);
@@ -830,6 +834,14 @@ IRFunc *ralow_lower(XSProto *proto) {
                 IRVReg d = new_vreg(f);
                 /* INSTR_A holds want_pairs (1 for `for k, v in map`). */
                 int want_pairs = (int)INSTR_A(ins);
+                /* A closed channel leaves the loop through the VM, which
+                 * only sees what's on vm->sp: nothing else may be
+                 * waiting on the virtual stack. */
+                if (vs.len > 0) {
+                    free(vs.v); free(stack_in_count); free(phi_vregs); free(in_frame);
+                    free(starts); free(in_stub);
+                    return bail(f, RALOW_BAIL_UNSUPPORTED_OP, (int)OP_ITER_GET);
+                }
                 ir_emit(f, IR_ITER_GET, d, a, b, want_pairs, pc);
                 vstack_push(&vs, d);
                 break;
@@ -1082,6 +1094,17 @@ IRFunc *ralow_lower(XSProto *proto) {
                 vstack_push(&vs, d);
                 break;
             }
+            case OP_IN_RANGE: {
+                IRVReg hi = vstack_pop(&vs);
+                IRVReg lo = vstack_pop(&vs);
+                IRVReg v = vstack_pop(&vs);
+                IRVReg d = new_vreg(f);
+                int idx = ir_emit(f, IR_VM_STEP, d, v, lo, 0, pc);
+                f->insts[idx].call_args[0] = hi;
+                vstack_push(&vs, d);
+                break;
+            }
+            case OP_ARG_GIVEN:
             case OP_IMPORT:
             case OP_IMPORT_ITEM: {
                 /* zero stack inputs, one pushed result; the const

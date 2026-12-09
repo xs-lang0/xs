@@ -159,33 +159,6 @@ char *inst_to_str_export(Interp *interp, Value *v, int repr_mode) {
 }
 
 static Value *builtin_print_impl(Interp *i, Value **args, int argc, int with_newline) {
-    if (argc >= 1 && VAL_TAG(args[0]) == XS_STR && args[0]->s) {
-        const char *fmt = args[0]->s;
-        int has_placeholder = 0;
-        for (const char *p = fmt; *p; p++) {
-            if (*p == '{' && *(p+1) == '}') { has_placeholder = 1; break; }
-        }
-        if (has_placeholder) {
-            int argidx = 1;
-            for (const char *p = fmt; *p; ) {
-                if (*p == '{' && *(p+1) == '}') {
-                    if (argidx < argc) {
-                        char *s = inst_to_str(i, args[argidx++], 0);
-                        printf("%s", s); free(s);
-                    }
-                    p += 2;
-                } else {
-                    putchar(*p++);
-                }
-            }
-            for (int j = argidx; j < argc; j++) {
-                printf(" ");
-                char *s = inst_to_str(i, args[j], 0); printf("%s", s); free(s);
-            }
-            if (with_newline) printf("\n");
-            return value_incref(XS_NULL_VAL);
-        }
-    }
     for (int j = 0; j < argc; j++) {
         if (j) printf(" ");
         char *s = inst_to_str(i, args[j], 0);
@@ -218,31 +191,6 @@ static Value *builtin_print_no_nl(Interp *i, Value **args, int argc) {
 
 static Value *builtin_eprint_impl(Interp *i, Value **args, int argc, int with_newline) {
     (void)i;
-    if (argc >= 1 && VAL_TAG(args[0]) == XS_STR && args[0]->s) {
-        const char *fmt = args[0]->s;
-        int has_placeholder = 0;
-        for (const char *p = fmt; *p; p++) {
-            if (*p == '{' && *(p+1) == '}') { has_placeholder = 1; break; }
-        }
-        if (has_placeholder) {
-            int argidx = 1;
-            for (const char *p = fmt; *p; ) {
-                if (*p == '{' && *(p+1) == '}') {
-                    if (argidx < argc) {
-                        char *s = value_str(args[argidx++]);
-                        fprintf(stderr,"%s",s); free(s);
-                    }
-                    p += 2;
-                } else { fputc(*p++, stderr); }
-            }
-            for (int j = argidx; j < argc; j++) {
-                fprintf(stderr," ");
-                char *s = value_str(args[j]); fprintf(stderr,"%s",s); free(s);
-            }
-            if (with_newline) fprintf(stderr,"\n");
-            return value_incref(XS_NULL_VAL);
-        }
-    }
     for (int j = 0; j < argc; j++) {
         if (j) fprintf(stderr," ");
         char *s = value_str(args[j]);
@@ -261,7 +209,7 @@ static Value *builtin_eprintln(Interp *i, Value **args, int argc) {
 }
 
 /* type predicates */
-static Value *builtin_type(Interp *i, Value **args, int argc) {
+Value *builtin_type(Interp *i, Value **args, int argc) {
     (void)i;
     if (argc < 1) return xs_str("null");
     switch (VAL_TAG(args[0])) {
@@ -283,6 +231,9 @@ static Value *builtin_type(Interp *i, Value **args, int argc) {
         Value *tn = args[0]->map ? map_get(args[0]->map, "__type") : NULL;
         if (tn && VAL_TAG(tn) == XS_STR && tn->s && tn->s[0])
             return xs_str(tn->s);
+        /* the tree-walker's channels are maps with an id */
+        Value *cid = args[0]->map ? map_get(args[0]->map, "_chan_id") : NULL;
+        if (cid && VAL_TAG(cid) == XS_INT) return xs_str("channel");
         return xs_str("map");
     }
     case XS_FUNC:   return xs_str("fn");
@@ -579,7 +530,37 @@ static Value *builtin_xs_fmt(Interp *i, Value **args, int argc) {
 
     char buf[256];
     char *body = NULL;
-    if (type == 'x' || type == 'X' || type == 'b' || type == 'o') {
+    int radix_big = 0;
+    if ((type == 'x' || type == 'X' || type == 'b' || type == 'o') && VAL_TAG(v) == XS_FLOAT &&
+        (v->f != v->f || v->f >= 9223372036854775808.0 || v->f < -9223372036854775808.0)) {
+        /* past an int64 (or not a number at all): the whole value, signed */
+        if (v->f != v->f || isinf(v->f)) {
+            body = xs_strdup(v->f != v->f ? "nan" : v->f < 0 ? "-inf" : "inf");
+        } else {
+            Value *bv = xs_int_from_double(v->f);
+            body = bigint_to_str(bv->bigint, type == 'b' ? 2 : type == 'o' ? 8 : 16);
+            value_decref(bv);
+        }
+        radix_big = 1;
+    } else if ((type == 'x' || type == 'X' || type == 'b' || type == 'o') && VAL_TAG(v) == XS_BIGINT) {
+        body = bigint_to_str(v->bigint, type == 'b' ? 2 : type == 'o' ? 8 : 16);
+        radix_big = 1;
+    }
+    if (radix_big) {
+        if (type == 'X') for (char *q = body; *q; q++) *q = (char)toupper((unsigned char)*q);
+        if (alt_form && body[0] != 'n' && body[0] != 'i' && !(body[0] == '-' && body[1] == 'i')) {
+            const char *prefix = type == 'x' ? "0x" : type == 'X' ? "0X" : type == 'o' ? "0o" : "0b";
+            int neg = (body[0] == '-');
+            int bl = (int)strlen(body);
+            char *nb = xs_malloc(bl + 3);
+            int wi = 0;
+            if (neg) nb[wi++] = '-';
+            nb[wi++] = prefix[0]; nb[wi++] = prefix[1];
+            memcpy(nb + wi, body + neg, (size_t)(bl - neg));
+            nb[wi + bl - neg] = '\0';
+            free(body); body = nb;
+        }
+    } else if (type == 'x' || type == 'X' || type == 'b' || type == 'o') {
         int64_t iv = (VAL_TAG(v) == XS_INT) ? VAL_INT(v)
                     : (VAL_TAG(v) == XS_FLOAT) ? (int64_t)v->f : 0;
         if (type == 'x') snprintf(buf, sizeof(buf), "%llx", (long long)iv);
@@ -608,24 +589,39 @@ static Value *builtin_xs_fmt(Interp *i, Value **args, int argc) {
             nb[wi + bl - neg] = '\0';
             free(body); body = nb;
         }
-    } else if (type == 'f' || (precision >= 0 && (VAL_TAG(v) == XS_FLOAT || VAL_TAG(v) == XS_INT))) {
+    } else if (type == 'e' || type == 'E' || type == 'g' || type == 'G') {
+        double fv = (VAL_TAG(v) == XS_FLOAT) ? v->f
+                  : (VAL_TAG(v) == XS_INT) ? (double)VAL_INT(v) : 0.0;
+        int p = precision >= 0 ? precision : 6;
+        char cf[6];
+        snprintf(cf, sizeof cf, alt_form ? "%%#.*%c" : "%%.*%c", type);
+        int need = snprintf(NULL, 0, cf, p, fv);
+        body = xs_malloc((size_t)need + 1);
+        snprintf(body, (size_t)need + 1, cf, p, fv);
+    } else if (type == 'd' && (VAL_TAG(v) == XS_INT || VAL_TAG(v) == XS_FLOAT)) {
+        if (VAL_TAG(v) == XS_INT) {
+            snprintf(buf, sizeof buf, "%lld", (long long)VAL_INT(v));
+            body = xs_strdup(buf);
+        } else {
+            Value *iv = xs_int_from_double(v->f);
+            body = value_str(iv);
+            value_decref(iv);
+        }
+    } else if (type == 'f' || type == 'F' ||
+               (type == 0 && precision >= 0 && (VAL_TAG(v) == XS_FLOAT || VAL_TAG(v) == XS_INT))) {
         double fv = (VAL_TAG(v) == XS_FLOAT) ? v->f
                   : (VAL_TAG(v) == XS_INT) ? (double)VAL_INT(v) : 0.0;
         if (has_pct) fv *= 100.0;
         int p = precision >= 0 ? precision : 6;
-        snprintf(buf, sizeof(buf), "%.*f", p, fv);
-        body = xs_strdup(buf);
+        /* %f of a big float runs past any fixed buffer */
+        int need = snprintf(NULL, 0, "%.*f", p, fv);
+        body = xs_malloc((size_t)need + 2);
+        snprintf(body, (size_t)need + 1, "%.*f", p, fv);
         if (has_pct) {
             int bl = (int)strlen(body);
             body = xs_realloc(body, bl + 2);
             body[bl] = '%'; body[bl+1] = '\0';
         }
-    } else if (type == 'e' || type == 'E') {
-        double fv = (VAL_TAG(v) == XS_FLOAT) ? v->f
-                  : (VAL_TAG(v) == XS_INT) ? (double)VAL_INT(v) : 0.0;
-        int p = precision >= 0 ? precision : 6;
-        snprintf(buf, sizeof(buf), type == 'e' ? "%.*e" : "%.*E", p, fv);
-        body = xs_strdup(buf);
     } else {
         body = inst_to_str(i, v, 0);
         if (precision >= 0 && body) {
@@ -750,7 +746,7 @@ Value *builtin_abs(Interp *i, Value **args, int argc) {
     return value_incref(args[0]);
 }
 
-static Value *builtin_min(Interp *i, Value **args, int argc) {
+Value *builtin_min(Interp *i, Value **args, int argc) {
     (void)i;
     if (argc==0) return value_incref(XS_NULL_VAL);
     if (argc==1 && VAL_TAG(args[0])==XS_ARRAY) {
@@ -765,7 +761,7 @@ static Value *builtin_min(Interp *i, Value **args, int argc) {
     return value_incref(m);
 }
 
-static Value *builtin_max(Interp *i, Value **args, int argc) {
+Value *builtin_max(Interp *i, Value **args, int argc) {
     (void)i;
     if (argc==0) return value_incref(XS_NULL_VAL);
     if (argc==1 && VAL_TAG(args[0])==XS_ARRAY) {
@@ -917,7 +913,7 @@ static Value *builtin_range(Interp *i, Value **args, int argc) {
 static Value *builtin_array(Interp *i, Value **args, int argc) {
     (void)i;
     Value *arr = xs_array_new();
-    for (int j=0;j<argc;j++) array_push(arr->arr, value_incref(args[j]));
+    for (int j=0;j<argc;j++) array_push(arr->arr, args[j]);
     return arr;
 }
 
@@ -953,7 +949,7 @@ static Value *builtin_filter(Interp *i, Value **args, int argc) {
         Value *elem = arr->arr->items[j];
         Value *call_args[] = { elem };
         Value *keep = call_value(i, fn, call_args, 1, "filter");
-        if (value_truthy(keep)) array_push(result->arr, value_incref(elem));
+        if (value_truthy(keep)) array_push(result->arr, elem);
         value_decref(keep);
     }
     return result;
@@ -981,7 +977,7 @@ static Value *builtin_keys(Interp *i, Value **args, int argc) {
     if (VAL_TAG(obj)==XS_MAP||VAL_TAG(obj)==XS_MODULE) {
         int nk=0; char **ks=map_keys(obj->map,&nk);
         Value *arr=xs_array_new();
-        for (int j=0;j<nk;j++){array_push(arr->arr,xs_str(ks[j]));free(ks[j]);}
+        for (int j=0;j<nk;j++){array_take(arr->arr, xs_str(ks[j]));free(ks[j]);}
         free(ks); return arr;
     }
     return xs_array_new();
@@ -996,7 +992,7 @@ static Value *builtin_values(Interp *i, Value **args, int argc) {
         Value *arr=xs_array_new();
         for (int j=0;j<nk;j++){
             Value *v=map_get(obj->map,ks[j]);
-            array_push(arr->arr,v?value_incref(v):value_incref(XS_NULL_VAL));
+            array_push(arr->arr, v ? v : XS_NULL_VAL);
             free(ks[j]);
         }
         free(ks); return arr;
@@ -1014,8 +1010,8 @@ static Value *builtin_entries(Interp *i, Value **args, int argc) {
         for (int j=0;j<nk;j++){
             Value *tup=xs_tuple_new();
             Value *v=map_get(obj->map,ks[j]);
-            array_push(tup->arr,xs_str(ks[j]));
-            array_push(tup->arr,v?value_incref(v):value_incref(XS_NULL_VAL));
+            array_take(tup->arr, xs_str(ks[j]));
+            array_push(tup->arr, v ? v : XS_NULL_VAL);
             array_push(arr->arr,tup);
             free(ks[j]);
         }
@@ -1032,9 +1028,9 @@ static Value *builtin_flatten(Interp *i, Value **args, int argc) {
     for (int j=0;j<arr->len;j++) {
         if (VAL_TAG(arr->items[j])==XS_ARRAY) {
             XSArray *inner=arr->items[j]->arr;
-            for (int k=0;k<inner->len;k++) array_push(res->arr,value_incref(inner->items[k]));
+            for (int k=0;k<inner->len;k++) array_push(res->arr, inner->items[k]);
         } else {
-            array_push(res->arr,value_incref(arr->items[j]));
+            array_push(res->arr, arr->items[j]);
         }
     }
     return res;
@@ -1045,7 +1041,7 @@ static Value *builtin_chars(Interp *i, Value **args, int argc) {
     if (argc<1||VAL_TAG(args[0])!=XS_STR) return xs_array_new();
     Value *arr=xs_array_new();
     const char *s=args[0]->s;
-    for (int j=0;s[j];j++) array_push(arr->arr,xs_str_n(s+j,1));
+    for (int j=0;s[j];j++) array_take(arr->arr, xs_str_n(s+j,1));
     return arr;
 }
 
@@ -1054,7 +1050,7 @@ static Value *builtin_bytes(Interp *i, Value **args, int argc) {
     if (argc<1||VAL_TAG(args[0])!=XS_STR) return xs_array_new();
     Value *arr=xs_array_new();
     const char *s=args[0]->s;
-    for (int j=0;s[j];j++) array_push(arr->arr,xs_int((unsigned char)s[j]));
+    for (int j=0;s[j];j++) array_take(arr->arr, xs_int((unsigned char)s[j]));
     return arr;
 }
 
@@ -1066,8 +1062,8 @@ static Value *builtin_zip(Interp *i, Value **args, int argc) {
     Value *res=xs_array_new();
     for (int j=0;j<n2;j++) {
         Value *tup=xs_tuple_new();
-        array_push(tup->arr,value_incref(a->items[j]));
-        array_push(tup->arr,value_incref(b->items[j]));
+        array_push(tup->arr, a->items[j]);
+        array_push(tup->arr, b->items[j]);
         array_push(res->arr,tup);
     }
     return res;
@@ -1083,8 +1079,8 @@ static Value *builtin_enumerate(Interp *i, Value **args, int argc) {
     XSArray *arr=args[0]->arr;
     for (int j=0;j<arr->len;j++) {
         Value *tup=xs_tuple_new();
-        array_push(tup->arr,xs_int(start + j));
-        array_push(tup->arr,value_incref(arr->items[j]));
+        array_take(tup->arr, xs_int(start + j));
+        array_push(tup->arr, arr->items[j]);
         array_push(res->arr,tup);
     }
     return res;
@@ -1335,7 +1331,7 @@ static Value *builtin_sorted(Interp *i, Value **args, int argc) {
     XSArray *src = args[0]->arr;
     Value *copy = xs_array_new();
     for (int j = 0; j < src->len; j++)
-        array_push(copy->arr, value_incref(src->items[j]));
+        array_push(copy->arr, src->items[j]);
     qsort(copy->arr->items, (size_t)copy->arr->len, sizeof(Value*), cmp_values);
     return copy;
 }
@@ -1439,7 +1435,7 @@ static Value *builtin_vec(Interp *i, Value **args, int argc) {
     (void)i;
     Value *arr = xs_array_new();
     for (int j = 0; j < argc; j++) {
-        array_push(arr->arr, value_incref(args[j]));
+        array_push(arr->arr, args[j]);
     }
     return arr;
 }
@@ -1576,7 +1572,7 @@ static Value *make_result_enum(const char *type_name, const char *variant, Value
     en->arr_data  = array_new();
     en->refcount  = 1;
     for (int k = 0; k < argc; k++)
-        array_push(en->arr_data, value_incref(args[k]));
+        array_push(en->arr_data, args[k]);
     Value *ev = xs_calloc(1, sizeof(Value));
     ev->tag = XS_ENUM_VAL; ev->refcount = 1; ev->en = en;
     return ev;

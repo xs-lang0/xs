@@ -57,6 +57,8 @@ Value *xs_numeric_mod(Value *a, Value *b);
 Value *xs_numeric_pow(Value *a, Value *b);
 Value *xs_numeric_neg(Value *a);
 Value *xs_numeric_floordiv(Value *a, Value *b);
+Value *xs_numeric_bitop(Value *a, Value *b, const char *op);
+Value *xs_numeric_bnot(Value *a);
 
 Value *xs_bigint_val(XSBigInt *b);   /* takes ownership */
 

@@ -85,7 +85,7 @@ static Value *native_fs_ls(Interp *ig, Value **a, int n) {
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        array_push(arr->arr, xs_str(ent->d_name));
+        array_take(arr->arr, xs_str(ent->d_name));
     }
     closedir(d); return arr;
 }
@@ -136,7 +136,7 @@ static Value *native_fs_read_bytes(Interp *ig, Value **a, int n) {
     uint8_t *buf = xs_malloc((size_t)sz);
     long nr = (long)fread(buf, 1, (size_t)sz, f); fclose(f);
     Value *arr = xs_array_new();
-    for (long j = 0; j < nr; j++) array_push(arr->arr, xs_int(buf[j]));
+    for (long j = 0; j < nr; j++) array_take(arr->arr, xs_int(buf[j]));
     free(buf);
     return arr;
 }
@@ -354,7 +354,7 @@ static Value *native_fs_reader_read_bytes(Interp *ig, Value **a, int n) {
     size_t nr = fread(buf, 1, (size_t)count, f);
     if (nr == 0) { free(buf); return value_incref(XS_NULL_VAL); }
     Value *arr = xs_array_new();
-    for (size_t j = 0; j < nr; j++) array_push(arr->arr, xs_int(buf[j]));
+    for (size_t j = 0; j < nr; j++) array_take(arr->arr, xs_int(buf[j]));
     free(buf);
     return arr;
 }
@@ -479,7 +479,7 @@ static Value *native_fs_read_lines(Interp *ig, Value **a, int n) {
     while (fgets(buf, sizeof(buf), f)) {
         int len = (int)strlen(buf);
         while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r')) buf[--len] = '\0';
-        array_push(arr->arr, xs_str(buf));
+        array_take(arr->arr, xs_str(buf));
     }
     fclose(f);
     return arr;
@@ -534,7 +534,7 @@ static Value *native_fs_glob(Interp *ig, Value **a, int n) {
     Value *arr = xs_array_new();
     if (rc == 0) {
         for (size_t j = 0; j < g.gl_pathc; j++)
-            array_push(arr->arr, xs_str(g.gl_pathv[j]));
+            array_take(arr->arr, xs_str(g.gl_pathv[j]));
     }
     globfree(&g);
     return arr;

@@ -90,7 +90,8 @@ void diag_colorize_line(const char *line, char *out, size_t outsz) {
         while (*_s && j + 1 < outsz) out[j++] = *_s++; \
     } while(0)
 
-    #define EMIT_CHAR(c) do { if (j + 1 < outsz) out[j++] = (c); } while(0)
+    /* c is always evaluated: callers advance with EMIT_CHAR(line[i++]) */
+    #define EMIT_CHAR(c) do { char _c = (c); if (j + 1 < outsz) out[j++] = _c; } while(0)
 
     for (size_t i = 0; i < len; ) {
         if (line[i] == '-' && i + 1 < len && line[i+1] == '-') {

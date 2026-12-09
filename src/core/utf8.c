@@ -433,6 +433,13 @@ int utf8_tolower(int cp) {
     return case_lookup(upper_to_lower, UPPER_TO_LOWER_COUNT, cp);
 }
 
+/* the case tables, as (from, to) pairs in order of from, for the
+   transpilers to carry the same mapping */
+int utf8_case_table(int upper, const int **pairs) {
+    *pairs = upper ? (const int *)lower_to_upper : (const int *)upper_to_lower;
+    return upper ? LOWER_TO_UPPER_COUNT : UPPER_TO_LOWER_COUNT;
+}
+
 int utf8_toupper(int cp) {
     return case_lookup(lower_to_upper, LOWER_TO_UPPER_COUNT, cp);
 }

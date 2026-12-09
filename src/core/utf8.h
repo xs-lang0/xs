@@ -9,6 +9,7 @@ int utf8_encode(int codepoint, char *buf);
 
 /* Count codepoints in a UTF-8 string */
 int utf8_strlen(const char *s, int byte_len);
+int utf8_case_table(int upper, const int **pairs);
 
 /* Get byte offset of the nth codepoint */
 int utf8_offset(const char *s, int byte_len, int n);

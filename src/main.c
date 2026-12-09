@@ -43,6 +43,9 @@
 #endif
 #include <time.h>
 #include <signal.h>
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__wasi__) && !defined(__EMSCRIPTEN__)
+#include <sys/resource.h>
+#endif
 #ifdef XSC_ENABLE_VM
 #include "vm/bytecode.h"
 #include "vm/compiler.h"
@@ -840,7 +843,25 @@ static void xs_shutdown(void) {
     value_free_singletons();
 }
 
+/* The parser, compiler and tree-walker recurse once per nesting level,
+   and the usual 8 MB stack runs out long before memory does. The main
+   thread's stack grows as far as the soft limit lets it, and the kernel
+   keeps room for that below it, so raising the limit is enough; Windows
+   and macOS fix the main stack's size when linking (see the Makefile). */
+static void xs_grow_stack(void) {
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__wasi__) && !defined(__EMSCRIPTEN__)
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) != 0) return;
+    rlim_t want = (rlim_t)256 << 20;
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < want) want = rl.rlim_max;
+    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= want) return;
+    rl.rlim_cur = want;
+    setrlimit(RLIMIT_STACK, &rl);
+#endif
+}
+
 int main(int argc, char **argv) {
+    xs_grow_stack();
     /* a file made by `xs build --everywhere` becomes `xs -- main.xs args` */
     xs_app_prepare(&argc, &argv);
     xs_console_init();
@@ -2548,6 +2569,7 @@ run_file:;
     parser.diag = dctx;
     Node *program = parser_parse(&parser);
     token_array_free(&ta);
+    comment_list_free(&lex.comments);
 
     /* A lexer error (e.g. unterminated string) reports to stderr directly
        but may still leave enough tokens for the parser to succeed. Treat
@@ -2702,6 +2724,7 @@ run_file:;
 #endif
         }
 #ifdef XSC_ENABLE_JIT
+        XSJIT *kept_jit = NULL;
         if (do_jit) {
             /* In-process machine-code JIT.
              *
@@ -2760,6 +2783,7 @@ run_file:;
                     extern int g_vm_enter_jit;
                     g_vm_enter_jit = 1;
                 }
+                kept_jit = jit;
                 if (getenv("XS_VERBOSE_JIT"))
                     fprintf(stderr, "xs: --jit: main runs on the VM, its callees compiled\n");
             } else {
@@ -2793,6 +2817,9 @@ run_file:;
            otherwise their borrowed globals pointer becomes dangling. */
         vm_drain_tasks();
         vm_free(vm);
+#ifdef XSC_ENABLE_JIT
+        if (kept_jit) jit_free(kept_jit);
+#endif
         proto_free(proto);
         node_free(program);
         free(src_for_cache);

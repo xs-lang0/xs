@@ -69,7 +69,7 @@ static const char *PURE_BUILTINS[] = {
     "replace","find","substr","format","sprintf","parse_int","parse_float",
     "keys","values","entries","flatten",
     "todo","unreachable",
-    "__xs_fmt","__xs_call_with_array",
+    "__xs_fmt","__xs_call_with_array","__xs_b2s","__xs_libm","__xs_f2bits","__xs_bits2f",
     NULL
 };
 

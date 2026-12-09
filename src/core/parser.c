@@ -156,6 +156,7 @@ void parser_init(Parser *p, TokenArray *ta, const char *filename) {
     p->panic_mode  = 0;
     p->no_arrow_lambda = 0;
     p->diag        = NULL;
+    p->depth       = 0;
     memset(&p->error, 0, sizeof(p->error));
 }
 
@@ -557,6 +558,77 @@ static Node *make_block(NodeList stmts, Node *expr, Span span) {
     n->block.has_decls  = -1;
     n->block.is_unsafe  = 0;
     return n;
+}
+
+/* Every later pass (the checker, compiler, optimizer, emitters, the
+   tree-walker) recurses once per level of nesting, so the parser is
+   where deep nesting stops: past XS_MAX_NESTING levels it reports one
+   error and skips to the end. Each recursive rule counts a level, and
+   the operator and postfix loops count the chain they build. */
+#define XS_MAX_NESTING 30000
+
+static void nesting_too_deep(Parser *p) {
+    if (p->pos < p->ntokens - 1) {
+        p->panic_mode = 0;
+        parse_error_at(p, pp_peek(p, 0)->span, "P0001",
+                       "the code is nested too deeply here (more than %d levels)",
+                       XS_MAX_NESTING);
+        p->error_count = p->max_errors;
+        p->pos = p->ntokens - 1;
+    }
+}
+
+static Node *parse_expr_at(Parser *p, int min_prec);
+static Node *parse_prefix_at(Parser *p);
+static Node *parse_block_at(Parser *p);
+static Node *parse_pattern_at(Parser *p);
+static TypeExpr *parse_type_expr_at(Parser *p);
+
+static Node *parse_expr(Parser *p, int min_prec) {
+    if (++p->depth > XS_MAX_NESTING) nesting_too_deep(p);
+    Node *n = p->depth > XS_MAX_NESTING ? node_new(NODE_LIT_NULL, pp_peek(p, 0)->span)
+                                        : parse_expr_at(p, min_prec);
+    p->depth--;
+    return n;
+}
+
+static Node *parse_prefix(Parser *p) {
+    if (++p->depth > XS_MAX_NESTING) nesting_too_deep(p);
+    Node *n = p->depth > XS_MAX_NESTING ? node_new(NODE_LIT_NULL, pp_peek(p, 0)->span)
+                                        : parse_prefix_at(p);
+    p->depth--;
+    return n;
+}
+
+static Node *parse_block(Parser *p) {
+    if (++p->depth > XS_MAX_NESTING) nesting_too_deep(p);
+    Node *n = p->depth > XS_MAX_NESTING
+        ? make_block(nodelist_new(), NULL, pp_peek(p, 0)->span) : parse_block_at(p);
+    p->depth--;
+    return n;
+}
+
+static Node *parse_pattern(Parser *p) {
+    if (++p->depth > XS_MAX_NESTING) nesting_too_deep(p);
+    Node *n = p->depth > XS_MAX_NESTING ? node_new(NODE_PAT_WILD, pp_peek(p, 0)->span)
+                                        : parse_pattern_at(p);
+    p->depth--;
+    return n;
+}
+
+static TypeExpr *parse_type_expr(Parser *p) {
+    if (++p->depth > XS_MAX_NESTING) nesting_too_deep(p);
+    TypeExpr *te;
+    if (p->depth > XS_MAX_NESTING) {
+        te = xs_malloc(sizeof *te);
+        memset(te, 0, sizeof *te);
+        te->span = pp_peek(p, 0)->span;
+        te->kind = TEXPR_INFER;
+    } else {
+        te = parse_type_expr_at(p);
+    }
+    p->depth--;
+    return te;
 }
 
 /* Parses interpolated or plain string from a TK_STRING token. */
@@ -1635,7 +1707,9 @@ static Node *parse_struct_init_fields(Parser *p, Span span, char *path) {
 
 /* postfix */
 static Node *parse_postfix(Parser *p, Node *left) {
+    int chain = 0;
     while (1) {
+        if (p->depth + ++chain > XS_MAX_NESTING) { nesting_too_deep(p); break; }
         Token *tok = pp_peek(p, 0);
 
         /* Field access / method call: expr.name */
@@ -1806,7 +1880,7 @@ static Node *parse_loop_expr(Parser *p);
 static Node *parse_match(Parser *p);
 static Node *parse_try(Parser *p);
 
-static Node *parse_prefix(Parser *p) {
+static Node *parse_prefix_at(Parser *p) {
     Token *tok = pp_peek(p, 0);
     Span span = tok->span;
 
@@ -1867,19 +1941,22 @@ static Node *parse_prefix(Parser *p) {
         char *lbl = NULL;
         Node *val = NULL;
         Token *next = pp_peek(p, 0);
+        int bline = tok->span.line;
+        /* what ends a break: the line, or a token that closes what it's in */
+        #define BREAK_ENDS(t) ((t)->kind == TK_SEMICOLON || (t)->kind == TK_RBRACE || \
+                               (t)->kind == TK_EOF || (t)->kind == TK_COMMA || \
+                               (t)->kind == TK_RPAREN || (t)->kind == TK_RBRACKET)
         /* 'break label': if next is an ident followed by statement boundary */
-        if (next->kind == TK_IDENT) {
+        if (next->kind == TK_IDENT && next->span.line == bline) {
             Token *after = pp_peek(p, 1);
-            if (after->kind == TK_SEMICOLON || after->kind == TK_RBRACE ||
-                after->kind == TK_EOF || after->span.line > next->span.line) {
+            if (BREAK_ENDS(after) || after->span.line > next->span.line) {
                 lbl = xs_strdup(next->sval ? next->sval : "");
                 pp_advance(p);
                 next = pp_peek(p, 0);
             }
         }
-        if (!lbl && next->kind != TK_SEMICOLON && next->kind != TK_RBRACE &&
-            next->kind != TK_EOF) {
-            /* only parse value if not immediately followed by terminator */
+        if (!lbl && !BREAK_ENDS(next) && next->span.line == bline) {
+            /* a value only on the same line, before anything that ends it */
             val = parse_expr(p, 0);
         }
         Node *n = node_new(NODE_BREAK, span);
@@ -1892,10 +1969,9 @@ static Node *parse_prefix(Parser *p) {
         char *lbl = NULL;
         Token *next = pp_peek(p, 0);
         /* 'continue label' */
-        if (next->kind == TK_IDENT) {
+        if (next->kind == TK_IDENT && next->span.line == tok->span.line) {
             Token *after = pp_peek(p, 1);
-            if (after->kind == TK_SEMICOLON || after->kind == TK_RBRACE ||
-                after->kind == TK_EOF || after->span.line > next->span.line) {
+            if (BREAK_ENDS(after) || after->span.line > next->span.line) {
                 lbl = xs_strdup(next->sval ? next->sval : "");
                 pp_advance(p);
             }
@@ -2015,12 +2091,15 @@ static Node *parse_prefix(Parser *p) {
         return n;
     }
 
-    /* resume val */
+    /* resume val, or resume(val) which reads like a call:
+       `resume(1) + resume(2)` adds two resumes */
     if (tok->kind == TK_RESUME) {
         pp_advance(p);
         Node *val = NULL;
         Token *next = pp_peek(p, 0);
-        if (next->kind != TK_SEMICOLON && next->kind != TK_RBRACE &&
+        if (next->kind == TK_LPAREN) {
+            val = parse_primary(p);
+        } else if (next->kind != TK_SEMICOLON && next->kind != TK_RBRACE &&
             next->kind != TK_EOF && next->kind != TK_NEWLINE) {
             val = parse_expr(p, 0);
         }
@@ -2033,8 +2112,9 @@ static Node *parse_prefix(Parser *p) {
 }
 
 /* Pratt expression parser */
-static Node *parse_expr(Parser *p, int min_prec) {
+static Node *parse_expr_at(Parser *p, int min_prec) {
     Node *left = parse_prefix(p);
+    int chain = 0;
 
     while (1) {
         Token *tok = pp_peek(p, 0);
@@ -2057,6 +2137,8 @@ static Node *parse_expr(Parser *p, int min_prec) {
             prec = prec_of(TK_IN);
 
         if (prec <= min_prec) break;
+        /* `a + b + c ...` is a loop here but a nested tree after */
+        if (p->depth + ++chain > XS_MAX_NESTING) { nesting_too_deep(p); break; }
 
         pp_advance(p);
         Span opspan = tok->span;
@@ -2168,6 +2250,18 @@ static Node *parse_expr(Parser *p, int min_prec) {
                 negated = 1;
             }
             Node *right = parse_expr(p, prec);
+            /* `x in lo..hi` tests the range: the range is the operand,
+               though `..` binds looser than `in` everywhere else */
+            Token *rt = pp_peek(p, 0);
+            if ((rt->kind == TK_DOTDOT || rt->kind == TK_DOTDOTEQ) &&
+                rt->span.line == right->span.end_line) {
+                pp_advance(p);
+                Node *rn = node_new(NODE_RANGE, rt->span);
+                rn->range.start     = right;
+                rn->range.end       = parse_expr(p, prec);
+                rn->range.inclusive = rt->kind == TK_DOTDOTEQ;
+                right = rn;
+            }
             Node *n = node_new(NODE_BINOP, opspan);
             strncpy(n->binop.op, negated ? "not in" : "in", sizeof(n->binop.op)-1);
             n->binop.left  = left; n->binop.right = right;
@@ -2390,7 +2484,7 @@ static Node *parse_effect_decl(Parser *p) {
     return n;
 }
 
-static Node *parse_block(Parser *p) {
+static Node *parse_block_at(Parser *p) {
     Token *ob = pp_expect(p, TK_LBRACE, "expected '{'");
     Span span = ob->span;
     int open_line = ob->span.line;
@@ -2419,7 +2513,7 @@ static Node *parse_block(Parser *p) {
 }
 
 /* pattern */
-static Node *parse_pattern(Parser *p) {
+static Node *parse_pattern_at(Parser *p) {
     Token *tok = pp_peek(p, 0);
     Span span = tok->span;
 
@@ -3207,7 +3301,7 @@ static char *capture_type_text(Parser *p) {
     return buf;
 }
 
-static TypeExpr *parse_type_expr(Parser *p) {
+static TypeExpr *parse_type_expr_at(Parser *p) {
     TypeExpr *te = xs_malloc(sizeof *te);
     memset(te, 0, sizeof *te);
     te->span = pp_peek(p, 0)->span;

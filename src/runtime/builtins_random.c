@@ -36,7 +36,7 @@ static Value *native_random_shuffle(Interp *ig, Value **args, int argc) {
     if (argc < 1 || VAL_TAG(args[0]) != XS_ARRAY) return value_incref(XS_NULL_VAL);
     Value *result = xs_array_new();
     for (int j2 = 0; j2 < args[0]->arr->len; j2++)
-        array_push(result->arr, value_incref(array_get(args[0]->arr, j2)));
+        array_push(result->arr, array_get(args[0]->arr, j2));
     for (int j2 = result->arr->len - 1; j2 > 0; j2--) {
         int k = rand() % (j2 + 1);
         Value *tmp2 = result->arr->items[j2];
@@ -62,7 +62,7 @@ static Value *native_random_choices(Interp *ig, Value **a, int n) {
     XSArray *src=a[0]->arr;
     for (int64_t j=0;j<k;j++) {
         int idx=rand()%src->len;
-        array_push(arr->arr,value_incref(src->items[idx]));
+        array_push(arr->arr, src->items[idx]);
     }
     return arr;
 }
@@ -77,7 +77,7 @@ static Value *native_random_sample(Interp *ig, Value **a, int n) {
     if (k>src->len) k=src->len;
     /* Fisher-Yates on a copy */
     Value *copy=xs_array_new();
-    for (int j=0;j<src->len;j++) array_push(copy->arr,value_incref(src->items[j]));
+    for (int j=0;j<src->len;j++) array_push(copy->arr, src->items[j]);
     for (int j=copy->arr->len-1;j>0;j--) {
         int r=rand()%(j+1);
         Value *tmp=copy->arr->items[j];
@@ -111,7 +111,7 @@ static Value *native_random_bytes(Interp *ig, Value **a, int n) {
     (void)ig;
     int64_t cnt=(n>0&&VAL_TAG(a[0])==XS_INT)?VAL_INT(a[0]):0;
     Value *arr=xs_array_new();
-    for (int64_t j=0;j<cnt;j++) array_push(arr->arr,xs_int((int64_t)(rand()&0xff)));
+    for (int64_t j=0;j<cnt;j++) array_take(arr->arr, xs_int((int64_t)(rand()&0xff)));
     return arr;
 }
 static Value *native_random_hex_str(Interp *ig, Value **a, int n) {

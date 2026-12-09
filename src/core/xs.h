@@ -92,6 +92,9 @@ struct XSMap {
        isn't in this map. Not part of the map otherwise (keys, len,
        iteration and equality don't see it). Owned reference or NULL. */
     Value   *proto;
+    /* called as the map is freed, for a map that owns something outside
+       the value graph (a generator's VM) */
+    void   (*on_free)(XSMap *m);
 };
 
 struct XSFunc {

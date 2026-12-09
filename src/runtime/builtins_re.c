@@ -64,7 +64,7 @@ static Value *native_re_find_all(Interp *ig, Value **a, int n) {
     int pos = 0;
     XSMatch m;
     while (pos <= slen && xs_regex_search(&re, s, slen, pos, &m) && m.matched) {
-        array_push(arr->arr, xs_str_n(s + m.start, m.end - m.start));
+        array_take(arr->arr, xs_str_n(s + m.start, m.end - m.start));
         if (m.end == m.start) pos = m.end + 1;
         else                  pos = m.end;
     }
@@ -110,7 +110,7 @@ static Value *native_re_split(Interp *ig, Value **a, int n) {
                          "RegexError", "split needs a non-empty pattern",
                          "re.split: empty pattern");
         Value *arr = xs_array_new();
-        array_push(arr->arr, value_incref(a[1]));
+        array_push(arr->arr, a[1]);
         return arr;
     }
     XSRegex re;
@@ -122,7 +122,7 @@ static Value *native_re_split(Interp *ig, Value **a, int n) {
     xs_regex_split(&re, a[1]->s, slen, &parts, &nparts);
     if (parts) {
         for (int j = 0; j < nparts; j++) {
-            array_push(arr->arr, xs_str(parts[j]));
+            array_take(arr->arr, xs_str(parts[j]));
             free(parts[j]);
         }
         free(parts);
@@ -144,9 +144,9 @@ static Value *native_re_groups(Interp *ig, Value **a, int n) {
             int gs = m.group_starts[j];
             int ge = m.group_ends[j];
             if (gs < 0 || ge < 0)
-                array_push(arr->arr, value_incref(XS_NULL_VAL));
+                array_push(arr->arr, XS_NULL_VAL);
             else
-                array_push(arr->arr, xs_str_n(a[1]->s + gs, ge - gs));
+                array_take(arr->arr, xs_str_n(a[1]->s + gs, ge - gs));
         }
     }
     xs_regex_free(&re);

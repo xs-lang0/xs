@@ -1603,6 +1603,18 @@ void *ralow_codegen(XSJIT *j, IRFunc *f, IRAlloc *a) {
                 emit_byte(&em, 0xBA);
                 emit_u32(&em, (uint32_t)in->imm);
                 emit_call_abs(&em, (void *)(uintptr_t)vm_iter_get_fast);
+                /* NULL: a channel closed and drained. The VM carries on
+                 * from the loop's exit, where ITER_GET's sBx points. */
+                emit_test_rr(&em, RAX, RAX);
+                size_t jnz_got = emit_jcc_rel32_ph(&em, CC_NZ);
+                {
+                    int exit_pc = bc_off + 1 + (int)INSTR_sBx(code_base[bc_off]);
+                    emit_mov_reg_imm64(&em, RAX, (uint64_t)(uintptr_t)(code_base + exit_pc));
+                    emit_mov_mem_r13_reg(&em, FRAME_OFF_IP, RAX);
+                    size_t j_deopt = emit_jmp_rel32_ph(&em);
+                    ADD_DEOPT_EXIT(j_deopt);
+                }
+                patch_rel32(&em, jnz_got, em.pos);
                 emit_store_vreg(&em, in->dst, a, RAX);
                 break;
             }

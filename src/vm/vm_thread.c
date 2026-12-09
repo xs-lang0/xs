@@ -103,7 +103,13 @@ static void *vm_thread_entry(void *arg_) {
     worker->globals = globals;
     worker->is_thread_worker = 1;
 
+    /* an error in the body belongs to whoever awaits the task: raise
+       it as a throw (as inside a try) rather than report it here.
+       vm_drain_tasks reports the ones nobody awaited. */
+    extern __thread int g_xs_in_try;
+    g_xs_in_try++;
     Value *r = vm_invoke_public(worker, t->closure, NULL, 0);
+    g_xs_in_try--;
 
     /* If the body raised an uncaught throw, vm_dispatch parked it on
        worker->uncaught_thread_exc instead of stderr. Surface it via the
@@ -114,6 +120,14 @@ static void *vm_thread_entry(void *arg_) {
         errored = 1;
         captured_err = worker->uncaught_thread_exc;
         worker->uncaught_thread_exc = NULL;
+    }
+    /* a throw that reached the body's entry frame stops there as this
+       thread's pending throw; it's the task's error all the same */
+    extern __thread Value *g_xs_pending_throw;
+    if (g_xs_pending_throw) {
+        if (!captured_err) { errored = 1; captured_err = g_xs_pending_throw; }
+        else value_decref(g_xs_pending_throw);
+        g_xs_pending_throw = NULL;
     }
 
     vm_free_child(worker);
@@ -165,8 +179,14 @@ Value *vm_spawn_real(VM *parent, Value *closure) {
         /* Fall back to synchronous execution so the program still makes
            progress on platforms without thread support. */
         Value *r = vm_invoke_public(parent, t->closure, NULL, 0);
+        extern __thread Value *g_xs_pending_throw;
+        Value *err = g_xs_pending_throw;
+        g_xs_pending_throw = NULL;
         xs_mutex_lock(&t->mu);
         t->result = r ? r : value_incref(XS_NULL_VAL);
+        /* the error waits for the await, as with a thread */
+        t->error   = err;
+        t->errored = err != NULL;
         t->done   = 1;
         xs_mutex_unlock(&t->mu);
     } else {
@@ -259,6 +279,8 @@ void vm_drain_tasks(void) {
                 if (m && VAL_TAG(m) == XS_STR) msg = m->s;
             }
             fprintf(stderr, "uncaught in spawn: %s\n", msg ? msg : "<error>");
+            extern int g_xs_runtime_error_count;
+            g_xs_runtime_error_count++;
             value_decref(t->error);
             t->error = NULL;
             t->errored = 0;

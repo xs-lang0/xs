@@ -4,13 +4,22 @@
 #include <string.h>
 
 InlineCacheTable g_ic_table;
+static int g_ic_used;
 
-void ic_init(void) {
-    memset(&g_ic_table, 0, sizeof(g_ic_table));
+/* A site's entries past its slot_count are never read, so emptying the
+   table only takes the counts, and only once something was cached: the
+   2 MB of entries are left as they are. */
+void ic_reset(void) {
+    if (g_ic_used) {
+        memset(g_ic_table.slot_count, 0, sizeof(g_ic_table.slot_count));
+        g_ic_used = 0;
+    }
+    g_ic_table.total_hits = 0;
+    g_ic_table.total_misses = 0;
 }
 
-void ic_reset(void) {
-    memset(&g_ic_table, 0, sizeof(g_ic_table));
+void ic_init(void) {
+    ic_reset();
 }
 
 Value *ic_lookup_ex(int site_id, int64_t type_tag, const char *name_ptr,
@@ -40,6 +49,7 @@ void ic_update_ex(int site_id, int64_t type_tag, const char *name_ptr,
                   Value *method, uint8_t is_module, uint8_t needs_self) {
     if (site_id < 0 || site_id >= IC_MAX_ENTRIES) return;
     if (!method) return;
+    g_ic_used = 1;
 
     int nslots = g_ic_table.slot_count[site_id];
 

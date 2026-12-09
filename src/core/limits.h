@@ -64,4 +64,10 @@ int     xs_limits_check(void);
    it without pulling in the whole runtime. */
 const char *xs_limits_exceeded_name(void);
 
+/* Non-zero once less than a quarter of the calling thread's C stack is
+   left (0 where the bounds can't be read). Deep recursion in the
+   parser, compiler and interpreter checks it to stop with an error
+   instead of running off the end of the stack. */
+int     xs_stack_nearly_full(void);
+
 #endif

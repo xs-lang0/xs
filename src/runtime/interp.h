@@ -26,6 +26,16 @@ typedef struct {
     char  *label;
 } CFResult;
 
+/* What the performs in one run of a handle body have returned, in
+   order. A multi-shot resume replays the body: the performs up to the
+   one being resumed get their earlier values back from here, the
+   resumed one gets the resume's value, and only the performs after it
+   go to the handler. pos is the next perform's index. */
+typedef struct HandleRun {
+    Value **vals;
+    int     len, cap, pos;
+} HandleRun;
+
 typedef struct EffectFrame {
     char             *effect_name;
     char             *op_name;
@@ -45,6 +55,11 @@ typedef struct EffectFrame {
     Node             *handle_body;
     Env              *handle_body_env;
     int               arm_is_multishot;
+    HandleRun        *run;         /* shared by the arms of one handle */
+    /* while this arm runs: what the performs before the one that
+       entered it returned, so a resume can replay up to there */
+    Value           **prefix;
+    int               prefix_len;
     struct EffectFrame *prev;
 } EffectFrame;
 
@@ -78,11 +93,8 @@ struct Interp {
     EffectFrame *effect_stack;
     Value       *resume_value;
     int          in_handler;
-    /* When non-zero, the next perform short-circuits to perform_override
-       and clears the flag. Used by NODE_RESUME during multi-shot to
-       feed a resume value into a re-evaluated handle body. */
-    Value       *perform_override;
-    int          perform_override_active;
+    /* the handler arm a perform is running (resume belongs to it) */
+    EffectFrame *active_arm;
     /* Set by NODE_RESUME's multi-shot path so the enclosing
        NODE_PERFORM knows to bail out via CF_HANDLE_DONE (taking the
        arm body's final value as the handle expression's value)

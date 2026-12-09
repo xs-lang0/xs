@@ -1,5 +1,6 @@
 #include "core/xs_compat.h"
 #include "core/value.h"
+#include "core/utf8.h"
 #include "core/xs_bigint.h"
 #include "core/ast.h"
 #include "core/env.h"
@@ -68,6 +69,9 @@ static void val_free(Value *v) {
 }
 
 void value_init_singletons(void) {
+    /* every VM and interpreter calls this; a second set would leak the
+       first and break the pointer identity values already hold */
+    if (XS_NULL_VAL) return;
     XS_NULL_VAL  = val_alloc(XS_NULL);
     XS_NULL_VAL->refcount = 1000000; /* pinned */
     XS_TRUE_VAL  = val_alloc(XS_BOOL);
@@ -1004,6 +1008,154 @@ int value_cmp(Value *a, Value *b) {
     return (VAL_TAG(a) > VAL_TAG(b)) - (VAL_TAG(a) < VAL_TAG(b));
 }
 
+/* x in coll: an element of an array or tuple, a key of a map, a
+   substring of a string, a member of a range (its step included) */
+int value_in(Value *coll, Value *x) {
+    switch (VAL_TAG(coll)) {
+    case XS_ARRAY: case XS_TUPLE:
+        for (int j = 0; j < coll->arr->len; j++)
+            if (value_equal(x, coll->arr->items[j])) return 1;
+        return 0;
+    case XS_MAP: case XS_MODULE:
+        return VAL_TAG(x) == XS_STR && map_has(coll->map, x->s);
+    case XS_STR:
+        return VAL_TAG(x) == XS_STR && strstr(coll->s, x->s) != NULL;
+    case XS_RANGE: {
+        if (VAL_TAG(x) != XS_INT || !coll->range) return 0;
+        int64_t v = VAL_INT(x), s = coll->range->start, e = coll->range->end;
+        int64_t step = coll->range->step ? coll->range->step : 1;
+        if (step > 0)
+            return v >= s && (coll->range->inclusive ? v <= e : v < e) && (v - s) % step == 0;
+        return v <= s && (coll->range->inclusive ? v >= e : v > e) && (s - v) % (-step) == 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* Whether a range pattern lo..hi (or lo..=hi) takes v. Only values of
+   the bounds' kind can be in it: numbers for a numeric range, strings
+   for a string one; anything else just doesn't match. A NULL bound is
+   open. */
+int value_in_range(Value *v, Value *lo, Value *hi, int inclusive) {
+    #define RANGE_KIND(x) (VAL_TAG(x) == XS_INT || VAL_TAG(x) == XS_FLOAT || \
+                           VAL_TAG(x) == XS_BIGINT ? 1 : VAL_TAG(x) == XS_STR ? 2 : \
+                           VAL_TAG(x) == XS_DURATION ? 3 : 0)
+    int k = RANGE_KIND(v);
+    if (!k) return 0;
+    if (lo && RANGE_KIND(lo) != k) return 0;
+    if (hi && RANGE_KIND(hi) != k) return 0;
+    #undef RANGE_KIND
+    if (lo && value_cmp(v, lo) < 0) return 0;
+    if (hi) {
+        int c = value_cmp(v, hi);
+        if (inclusive ? c > 0 : c >= 0) return 0;
+    }
+    return 1;
+}
+
+/* the idx-th codepoint (from the end when negative), or null */
+Value *xs_str_char_at(const char *s, int slen, int64_t idx) {
+    int n = utf8_strlen(s, slen);
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) return xs_null();
+    int j = 0;
+    for (int64_t k = 0; k < idx; k++) {
+        int cp, w = utf8_decode(s + j, slen - j, &cp);
+        j += w > 0 ? w : 1;
+    }
+    int cp, w = utf8_decode(s + j, slen - j, &cp);
+    return xs_str_n(s + j, (size_t)(w > 0 ? w : 1));
+}
+
+/* at most maxlen bytes, the suffix counted in them */
+Value *xs_str_truncate(const char *s, int slen, int64_t maxlen, const char *suffix) {
+    if (maxlen < 0) maxlen = 0;
+    if (slen <= maxlen) return xs_str(s);
+    int suflen = (int)strlen(suffix);
+    int64_t cut = maxlen - suflen;
+    if (cut < 0) cut = 0;
+    char *r = xs_malloc((size_t)maxlen + 1);
+    memcpy(r, s, (size_t)cut);
+    memcpy(r + cut, suffix, (size_t)(maxlen - cut));
+    r[maxlen] = '\0';
+    Value *v = xs_str(r);
+    free(r);
+    return v;
+}
+
+/* strings joined, ints as bytes */
+Value *xs_str_from_chars(XSArray *a) {
+    size_t total = 1;
+    for (int j = 0; j < a->len; j++)
+        total += VAL_TAG(a->items[j]) == XS_STR ? strlen(a->items[j]->s) : 1;
+    char *res = xs_malloc(total);
+    size_t ri = 0;
+    for (int j = 0; j < a->len; j++) {
+        Value *it = a->items[j];
+        if (VAL_TAG(it) == XS_STR) {
+            size_t l = strlen(it->s);
+            memcpy(res + ri, it->s, l);
+            ri += l;
+        } else if (VAL_TAG(it) == XS_INT) {
+            res[ri++] = (char)VAL_INT(it);
+        }
+    }
+    res[ri] = '\0';
+    Value *v = xs_str(res);
+    free(res);
+    return v;
+}
+
+/* 0x / 0o / 0b form, the sign in front */
+Value *xs_int_radix_str(int64_t v, int radix) {
+    char tmp[72];
+    int n = 0;
+    uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    do {
+        tmp[n++] = "0123456789abcdef"[u % (uint64_t)radix];
+        u /= (uint64_t)radix;
+    } while (u);
+    char buf[80];
+    int p = 0;
+    if (v < 0) buf[p++] = '-';
+    buf[p++] = '0';
+    buf[p++] = radix == 16 ? 'x' : radix == 8 ? 'o' : 'b';
+    while (n) buf[p++] = tmp[--n];
+    buf[p] = '\0';
+    return xs_str(buf);
+}
+
+/* how many values the range gives, its step counted */
+int64_t range_count(XSRange *r) {
+    int64_t span = r->end - r->start;
+    if (r->inclusive) span += span >= 0 ? 1 : -1;
+    int64_t step = r->step ? r->step : 1;
+    if (step > 0) return span > 0 ? (span + step - 1) / step : 0;
+    return span < 0 ? (-span - step - 1) / -step : 0;
+}
+
+/* whether v is one of the values the range gives */
+int range_has(XSRange *r, int64_t v) {
+    int64_t step = r->step ? r->step : 1, s = r->start, e = r->end;
+    if (step > 0)
+        return v >= s && (r->inclusive ? v <= e : v < e) && (v - s) % step == 0;
+    return v <= s && (r->inclusive ? v >= e : v > e) && (s - v) % -step == 0;
+}
+
+Value *range_to_array(XSRange *r) {
+    Value *arr = xs_array_new();
+    int64_t step = r->step ? r->step : 1;
+    if (step > 0) {
+        for (int64_t v = r->start; r->inclusive ? v <= r->end : v < r->end; v += step)
+            array_take(arr->arr, xs_int(v));
+    } else {
+        for (int64_t v = r->start; r->inclusive ? v >= r->end : v > r->end; v += step)
+            array_take(arr->arr, xs_int(v));
+    }
+    return arr;
+}
+
 Value *value_copy(Value *v) {
     if (!v) return xs_null();
     /* Shallow copy of mutable containers; immutable types share. The
@@ -1046,6 +1198,11 @@ void array_push(XSArray *a, Value *v) {
         a->items = xs_realloc(a->items, sizeof(Value*) * a->cap);
     }
     a->items[a->len++] = value_incref(v);
+}
+
+void array_take(XSArray *a, Value *v) {
+    array_push(a, v);
+    value_decref(v);
 }
 
 Value *array_get(XSArray *a, int i) {
@@ -1274,6 +1431,11 @@ char **map_keys(XSMap *m, int *len_out) {
 
 void map_free(XSMap *m) {
     if (!m) return;
+    if (m->on_free) {
+        void (*fin)(XSMap *) = m->on_free;
+        m->on_free = NULL;
+        fin(m);
+    }
     if (m->proto) { value_decref(m->proto); m->proto = NULL; }
     for (int i = 0; i < m->cap; i++) {
         if (!m->keys[i]) continue;

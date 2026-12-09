@@ -27,6 +27,22 @@ Value *call_value(struct Interp *i, Value *callee, Value **args, int argc,
    not tracked at the C level), and impure user functions. */
 int    rt_is_pure(Value *v);
 
+/* type(v): what every backend reports for a value */
+Value *builtin_type(struct Interp *i, Value **args, int argc);
+/* the math globals, shared with the VM */
+Value *builtin_abs(struct Interp *i, Value **args, int argc);
+Value *builtin_min(struct Interp *i, Value **args, int argc);
+Value *builtin_max(struct Interp *i, Value **args, int argc);
+Value *builtin_pow(struct Interp *i, Value **args, int argc);
+Value *builtin_sqrt(struct Interp *i, Value **args, int argc);
+Value *builtin_floor(struct Interp *i, Value **args, int argc);
+Value *builtin_ceil(struct Interp *i, Value **args, int argc);
+Value *builtin_round(struct Interp *i, Value **args, int argc);
+Value *builtin_log(struct Interp *i, Value **args, int argc);
+Value *builtin_sin(struct Interp *i, Value **args, int argc);
+Value *builtin_cos(struct Interp *i, Value **args, int argc);
+Value *builtin_tan(struct Interp *i, Value **args, int argc);
+
 // module factories (tree-walker + VM)
 Value *make_math_module(void);
 Value *make_time_module(void);

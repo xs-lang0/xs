@@ -124,7 +124,7 @@ static Value *native_str_words(Interp *i, Value **a, int n) {
         if (!*p) break;
         const char *start=p;
         while (*p&&!isspace((unsigned char)*p)) p++;
-        array_push(arr->arr,xs_str_n(start,(int)(p-start)));
+        array_take(arr->arr, xs_str_n(start,(int)(p-start)));
     }
     return arr;
 }

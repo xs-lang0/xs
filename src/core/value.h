@@ -61,10 +61,22 @@ char   *value_repr(Value *v);
 char   *value_str(Value *v);
 int     value_equal(Value *a, Value *b);
 int     value_cmp(Value *a, Value *b);
+int     value_in_range(Value *v, Value *lo, Value *hi, int inclusive);
+/* method helpers the interpreter and the VM share */
+Value  *xs_str_char_at(const char *s, int slen, int64_t idx);
+Value  *xs_str_truncate(const char *s, int slen, int64_t maxlen, const char *suffix);
+Value  *xs_str_from_chars(XSArray *a);
+Value  *xs_int_radix_str(int64_t v, int radix);
+Value  *range_to_array(XSRange *r);
+int64_t range_count(XSRange *r);
+int     range_has(XSRange *r, int64_t v);
+int     value_in(Value *coll, Value *x);
 Value  *value_copy(Value *v);
 
 XSArray *array_new(void);
 void     array_push(XSArray *a, Value *v);
+/* like array_push, but takes the caller's reference to v */
+void     array_take(XSArray *a, Value *v);
 Value   *array_get(XSArray *a, int i);
 void     array_free(XSArray *a);
 

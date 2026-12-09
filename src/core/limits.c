@@ -197,3 +197,65 @@ int xs_limits_tick(void) {
    runtime/error.c into every target that linked limits.c (unit tests,
    parser fuzzer, WASM). Callers now inline the xs_runtime_error call
    themselves; interp/vm already depend on it. */
+
+/* how much stack a level takes depends on the shape of the code and the
+   build (sanitizers make frames several times bigger), so recursion
+   stops on what's left of the stack rather than on a fixed depth */
+#if defined(_WIN32)
+static __thread char *t_stack_floor;      /* overflow below this */
+static __thread int   t_stack_known = 0;  /* 1 known, -1 can't tell */
+int xs_stack_nearly_full(void) {
+    char *here = (char *)__builtin_frame_address(0);
+    if (t_stack_known == 0) {
+        MEMORY_BASIC_INFORMATION mbi;
+        NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+        char *hi = tib ? (char *)tib->StackBase : NULL;
+        char *lo = NULL;
+        if (VirtualQuery(here, &mbi, sizeof mbi)) lo = (char *)mbi.AllocationBase;
+        if (lo && hi && here > lo && here < hi && (size_t)(hi - lo) >= 64 * 1024) {
+            t_stack_floor = lo + (size_t)(hi - lo) / 4;
+            t_stack_known = 1;
+        } else {
+            t_stack_known = -1;
+        }
+    }
+    return t_stack_known == 1 && here < t_stack_floor;
+}
+#elif (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+#if defined(__APPLE__)
+extern size_t pthread_get_stacksize_np(pthread_t);
+extern void  *pthread_get_stackaddr_np(pthread_t);
+#endif
+static __thread char *t_stack_floor;
+static __thread int   t_stack_known = 0;
+int xs_stack_nearly_full(void) {
+    /* the frame address, not a local's: under ASan locals can live on a
+       separate fake stack */
+    char *here = (char *)__builtin_frame_address(0);
+    if (t_stack_known == 0) {
+        char *lo = NULL; size_t size = 0;
+#if defined(__APPLE__)
+        size = pthread_get_stacksize_np(pthread_self());
+        lo = (char *)pthread_get_stackaddr_np(pthread_self()) - size;
+#else
+        pthread_attr_t at;
+        if (pthread_getattr_np(pthread_self(), &at) == 0) {
+            void *addr = NULL;
+            if (pthread_attr_getstack(&at, &addr, &size) != 0) size = 0;
+            lo = addr;
+            pthread_attr_destroy(&at);
+        }
+#endif
+        if (lo && size >= 64 * 1024 && here > lo && here < lo + size) {
+            t_stack_floor = lo + size / 4;
+            t_stack_known = 1;
+        } else {
+            t_stack_known = -1;
+        }
+    }
+    return t_stack_known == 1 && here < t_stack_floor;
+}
+#else
+int xs_stack_nearly_full(void) { return 0; }
+#endif

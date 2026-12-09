@@ -21,7 +21,7 @@ static Value *collections_stack_new(Interp *i, Value **a, int n) {
         Value *d=map_get(stack->map,"_data");
         XSArray *arr=a[0]->arr;
         for (int j=0;j<arr->len;j++)
-            array_push(d->arr, value_incref(arr->items[j]));
+            array_push(d->arr, arr->items[j]);
     }
     return stack;
 }
@@ -60,7 +60,7 @@ static Value *collections_deque_new(Interp *ig, Value **a, int n) {
         Value *d2=map_get(d->map,"_data");
         XSArray *arr=a[0]->arr;
         for (int j=0;j<arr->len;j++)
-            array_push(d2->arr, value_incref(arr->items[j]));
+            array_push(d2->arr, arr->items[j]);
     }
     return d;
 }
@@ -103,7 +103,7 @@ static Value *collections_set_simple(Interp *ig, Value **a, int n) {
         if (!map_get(seen,k)){
             Value *tv=value_incref(XS_TRUE_VAL);
             map_set(seen,k,tv); value_decref(tv);
-            array_push(result->arr,value_incref(arr->items[j]));
+            array_push(result->arr, arr->items[j]);
         }
         free(k);
     }

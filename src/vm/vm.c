@@ -63,16 +63,69 @@
 #define CL       (FRAME->closure_val->cl)
 #define PROTO    (CL->proto)
 
+/* The i-th character of a string being iterated (null past the end).
+   A loop asks for them in order, so where the last one ended is kept
+   and each step is O(1). */
+static Value *iter_str_char(const char *s, int64_t i) {
+    static __thread const char *it_s;
+    static __thread int64_t it_i, it_off;
+    static __thread int it_len;
+    int same = s == it_s;
+    int slen = same ? it_len : (int)strlen(s);
+    int64_t off = 0, k = 0;
+    if (same && i >= it_i) { off = it_off; k = it_i; }
+    while (k < i && off < slen) {
+        int cp, n = utf8_decode(s + off, slen - (int)off, &cp);
+        off += n > 0 ? n : 1;
+        k++;
+    }
+    if (i < 0 || k != i || off >= slen) return value_incref(XS_NULL_VAL);
+    int cp, n = utf8_decode(s + off, slen - (int)off, &cp);
+    if (n <= 0) n = 1;
+    it_s = s; it_i = i; it_off = off; it_len = slen;
+    return xs_str_n(s + off, n);
+}
+
 /* Pop the frame's newest defer and point it at its code. A defer whose
    body was compiled as a closure gets that closure pushed for the stub
    (CALL 0; POP; PUSH_NULL; RETURN) to call. */
-static void vm_enter_defer(VM *vm, CallFrame *cf) {
-    DeferEntry *e = &cf->defer_stack[--cf->defer_depth];
-    cf->ip = e->defer_ip;
-    if (e->fn) {
-        PUSH(e->fn);
-        e->fn = NULL;
+static DeferEntry *defer_at(CallFrame *cf, int d) {
+    return d < VM_DEFER_MAX ? &cf->defer_stack[d] : &cf->defer_extra[d - VM_DEFER_MAX];
+}
+
+static inline void frame_drop_extra(CallFrame *cf) {
+    if (!cf->defer_extra) return;
+    free(cf->defer_extra);
+    cf->defer_extra = NULL;
+    cf->defer_extra_cap = 0;
+}
+
+/* frame arrays are copied wholesale (effect continuations); a copy gets
+   its own defer_extra, and whatever the overwritten slots owned is freed */
+static void frames_copy(CallFrame *dst, const CallFrame *src, int n) {
+    for (int i = 0; i < n; i++) frame_drop_extra(&dst[i]);
+    memcpy(dst, src, sizeof(CallFrame) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        if (!src[i].defer_extra) continue;
+        size_t sz = (size_t)src[i].defer_extra_cap * sizeof(DeferEntry);
+        dst[i].defer_extra = xs_malloc(sz);
+        memcpy(dst[i].defer_extra, src[i].defer_extra, sz);
     }
+}
+
+static void frames_free_extras(CallFrame *frames, int cap) {
+    if (!frames) return;
+    for (int i = 0; i < cap; i++) frame_drop_extra(&frames[i]);
+}
+
+static void vm_enter_defer(VM *vm, CallFrame *cf) {
+    int d = --cf->defer_depth;
+    DeferEntry *e = defer_at(cf, d);
+    Value *fn = e->fn;
+    cf->ip = e->defer_ip;
+    e->fn = NULL;
+    if (d == VM_DEFER_MAX) frame_drop_extra(cf);
+    if (fn) PUSH(fn);
 }
 
 /* Globals the executing frame resolves names against. A closure brought
@@ -316,31 +369,7 @@ static Value *vm_float_fn(Interp *interp, Value **args, int argc) {
 }
 
 static Value *vm_type(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc < 1) return xs_str("null");
-    /* Index by ValueTag. Keep this aligned with src/core/xs.h so type(...)
-       returns the same name as the interpreter's builtin_type. A closure
-       is still a function from the user's perspective, so map it to "fn". */
-    static const char *names[] = {
-        "null","bool","int","int","float","str","char",
-        "array","map","tuple","fn","native",
-        "struct","enum","class","inst","range","signal","actor","re","module",
-        "fn", /* overload */
-        "duration",
-        "fn", /* closure */
-    };
-    int tag = (int)VAL_TAG(args[0]);
-    if (tag == XS_ENUM_VAL && args[0]->en && args[0]->en->type_name)
-        return xs_str(args[0]->en->type_name);
-    /* Class/struct instances are stored as XS_MAP tagged with __type
-       in the VM. Surface the type name so type(Foo()) is "Foo" rather
-       than "map", matching --interp's XS_INST handling. */
-    if (tag == XS_MAP && args[0]->map) {
-        Value *tn = map_get_lit(args[0]->map, "__type");
-        if (tn && VAL_TAG(tn) == XS_STR && tn->s && tn->s[0])
-            return xs_str(tn->s);
-    }
-    return xs_str(tag >= 0 && tag < (int)(sizeof names/sizeof *names) ? names[tag] : "?");
+    return builtin_type(interp, args, argc);
 }
 
 static Value *vm_range(Interp *interp, Value **args, int argc) {
@@ -358,90 +387,17 @@ static Value *vm_range(Interp *interp, Value **args, int argc) {
     return xs_range_step(start, end, 0, step);
 }
 
-static Value *vm_abs(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc < 1) return xs_int(0);
-    if (VAL_TAG(args[0])==XS_INT) {
-        int64_t v = VAL_INT(args[0]);
-        if (v == INT64_MIN) {
-            /* -INT64_MIN doesn't fit in int64; promote to bigint
-               so abs() never sneakily returns a negative number. */
-            XSBigInt *bi = bigint_from_i64(v);
-            XSBigInt *neg = bigint_neg(bi);
-            bigint_free(bi);
-            return xs_bigint_val(neg);
-        }
-        return xs_int(v < 0 ? -v : v);
-    }
-    if (VAL_TAG(args[0])==XS_FLOAT) return xs_float(fabs(args[0]->f));
-    if (VAL_TAG(args[0])==XS_BIGINT) {
-        XSBigInt *bi = args[0]->bigint;
-        if (bi->sign) return xs_bigint_val(bigint_neg(bi));
-        return value_incref(args[0]);
-    }
-    return xs_int(0);
-}
 
-static Value *vm_min(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc == 0) return xs_null();
-    if (argc == 1 && VAL_TAG(args[0]) == XS_ARRAY) {
-        XSArray *a = args[0]->arr;
-        if (!a || a->len == 0) return xs_null();
-        Value *m = a->items[0];
-        for (int j = 1; j < a->len; j++) if (value_cmp(a->items[j], m) < 0) m = a->items[j];
-        return value_incref(m);
-    }
-    Value *m = args[0];
-    for (int j = 1; j < argc; j++) if (value_cmp(args[j], m) < 0) m = args[j];
-    return value_incref(m);
-}
 
-static Value *vm_max(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc == 0) return xs_null();
-    if (argc == 1 && VAL_TAG(args[0]) == XS_ARRAY) {
-        XSArray *a = args[0]->arr;
-        if (!a || a->len == 0) return xs_null();
-        Value *m = a->items[0];
-        for (int j = 1; j < a->len; j++) if (value_cmp(a->items[j], m) > 0) m = a->items[j];
-        return value_incref(m);
-    }
-    Value *m = args[0];
-    for (int j = 1; j < argc; j++) if (value_cmp(args[j], m) > 0) m = args[j];
-    return value_incref(m);
-}
 
-static Value *vm_sqrt(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc < 1) return xs_float(0.0);
-    double v = VAL_TAG(args[0])==XS_INT ? (double)VAL_INT(args[0]) : args[0]->f;
-    return xs_float(sqrt(v));
-}
 
-static Value *vm_pow(Interp *interp, Value **args, int argc) {
-    (void)interp;
-    if (argc < 2) return xs_float(0.0);
-    double a = VAL_TAG(args[0])==XS_INT ? (double)VAL_INT(args[0]) : args[0]->f;
-    double b = VAL_TAG(args[1])==XS_INT ? (double)VAL_INT(args[1]) : args[1]->f;
-    return xs_float(pow(a, b));
-}
 
 Value *builtin_floor(Interp *, Value **, int);
 Value *builtin_ceil(Interp *, Value **, int);
 Value *builtin_round(Interp *, Value **, int);
 
-static Value *vm_floor(Interp *interp, Value **args, int argc) {
-    return builtin_floor(interp, args, argc);
-}
 
-static Value *vm_ceil(Interp *interp, Value **args, int argc) {
-    return builtin_ceil(interp, args, argc);
-}
 
-static Value *vm_round(Interp *interp, Value **args, int argc) {
-    return builtin_round(interp, args, argc);
-}
 
 static Value *vm_assert(Interp *interp, Value **args, int argc) {
     (void)interp;
@@ -582,7 +538,7 @@ static Value *vm_sorted(Interp *interp, Value **args, int argc) {
         return xs_array_new();
     Value *arr = xs_array_new();
     for (int j = 0; j < args[0]->arr->len; j++)
-        array_push(arr->arr, value_incref(args[0]->arr->items[j]));
+        array_push(arr->arr, args[0]->arr->items[j]);
     for (int j = 0; j < arr->arr->len-1; j++)
         for (int k = 0; k < arr->arr->len-1-j; k++)
             if (value_cmp(arr->arr->items[k], arr->arr->items[k+1]) > 0) {
@@ -599,7 +555,7 @@ static Value *vm_reversed(Interp *interp, Value **args, int argc) {
         return xs_array_new();
     Value *arr = xs_array_new();
     for (int j = args[0]->arr->len - 1; j >= 0; j--)
-        array_push(arr->arr, value_incref(args[0]->arr->items[j]));
+        array_push(arr->arr, args[0]->arr->items[j]);
     return arr;
 }
 
@@ -610,8 +566,8 @@ static Value *vm_enumerate(Interp *interp, Value **args, int argc) {
     Value *arr = xs_array_new();
     for (int j = 0; j < args[0]->arr->len; j++) {
         Value *pair = xs_tuple_new();
-        array_push(pair->arr, xs_int(j));
-        array_push(pair->arr, value_incref(args[0]->arr->items[j]));
+        array_take(pair->arr, xs_int(j));
+        array_push(pair->arr, args[0]->arr->items[j]);
         array_push(arr->arr, pair);
     }
     return arr;
@@ -627,8 +583,8 @@ static Value *vm_zip(Interp *interp, Value **args, int argc) {
     int n = a->arr->len < b->arr->len ? a->arr->len : b->arr->len;
     for (int j = 0; j < n; j++) {
         Value *pair = xs_tuple_new();
-        array_push(pair->arr, value_incref(a->arr->items[j]));
-        array_push(pair->arr, value_incref(b->arr->items[j]));
+        array_push(pair->arr, a->arr->items[j]);
+        array_push(pair->arr, b->arr->items[j]);
         array_push(arr->arr, pair);
     }
     return arr;
@@ -673,7 +629,7 @@ static Value *vm_map_fn(Interp *interp, Value **args, int argc) {
         Value *r = (VAL_TAG(fn) == XS_NATIVE)
             ? fn->native(NULL, &elem, 1)
             : (VAL_TAG(fn) == XS_CLOSURE ? vm_invoke(g_vm_for_invoke, fn, &elem, 1) : value_incref(elem));
-        array_push(arr->arr, r ? r : value_incref(XS_NULL_VAL));
+        array_take(arr->arr, r ? r : value_incref(XS_NULL_VAL));
     }
     return arr;
 }
@@ -697,7 +653,7 @@ static Value *vm_filter_fn(Interp *interp, Value **args, int argc) {
         Value *r = (VAL_TAG(fn) == XS_NATIVE)
             ? fn->native(NULL, &elem, 1)
             : (VAL_TAG(fn) == XS_CLOSURE ? vm_invoke(g_vm_for_invoke, fn, &elem, 1) : value_incref(XS_FALSE_VAL));
-        if (value_truthy(r)) array_push(arr->arr, value_incref(elem));
+        if (value_truthy(r)) array_push(arr->arr, elem);
         value_decref(r);
     }
     return arr;
@@ -741,7 +697,7 @@ static Value *vm_keys(Interp *interp, Value **args, int argc) {
     Value *arr = xs_array_new();
     for (int j = 0; j < args[0]->map->cap; j++)
         if (args[0]->map->keys[j])
-            array_push(arr->arr, xs_str(args[0]->map->keys[j]));
+            array_take(arr->arr, xs_str(args[0]->map->keys[j]));
     return arr;
 }
 
@@ -752,7 +708,7 @@ static Value *vm_values(Interp *interp, Value **args, int argc) {
     Value *arr = xs_array_new();
     for (int j = 0; j < args[0]->map->cap; j++)
         if (args[0]->map->keys[j])
-            array_push(arr->arr, value_incref(args[0]->map->vals[j]));
+            array_push(arr->arr, args[0]->map->vals[j]);
     return arr;
 }
 
@@ -764,8 +720,8 @@ static Value *vm_entries(Interp *interp, Value **args, int argc) {
     for (int j = 0; j < args[0]->map->cap; j++)
         if (args[0]->map->keys[j]) {
             Value *pair = xs_tuple_new();
-            array_push(pair->arr, xs_str(args[0]->map->keys[j]));
-            array_push(pair->arr, value_incref(args[0]->map->vals[j]));
+            array_take(pair->arr, xs_str(args[0]->map->keys[j]));
+            array_push(pair->arr, args[0]->map->vals[j]);
             array_push(arr->arr, pair);
         }
     return arr;
@@ -778,7 +734,7 @@ static Value *vm_chars(Interp *interp, Value **args, int argc) {
     const char *s = args[0]->s;
     for (int j = 0; s[j]; j++) {
         char buf[2] = {s[j], 0};
-        array_push(arr->arr, xs_str(buf));
+        array_take(arr->arr, xs_str(buf));
     }
     return arr;
 }
@@ -791,9 +747,9 @@ static Value *vm_flatten(Interp *interp, Value **args, int argc) {
         Value *el = args[0]->arr->items[j];
         if (VAL_TAG(el) == XS_ARRAY)
             for (int k = 0; k < el->arr->len; k++)
-                array_push(arr->arr, value_incref(el->arr->items[k]));
+                array_push(arr->arr, el->arr->items[k]);
         else
-            array_push(arr->arr, value_incref(el));
+            array_push(arr->arr, el);
     }
     return arr;
 }
@@ -874,7 +830,7 @@ static Value *vm_vec(Interp *interp, Value **args, int argc) {
     (void)interp;
     Value *arr = xs_array_new();
     for (int j = 0; j < argc; j++) {
-        array_push(arr->arr, value_incref(args[j]));
+        array_push(arr->arr, args[j]);
     }
     return arr;
 }
@@ -900,10 +856,6 @@ static Value *vm_eprintln(Interp *interp, Value **args, int argc) {
     return xs_null();
 }
 
-static Value *vm_sin(Interp *i, Value **a, int n) { (void)i; return n>=1 ? xs_float(sin(VAL_TAG(a[0])==XS_INT?(double)VAL_INT(a[0]):a[0]->f)) : xs_float(0); }
-static Value *vm_cos(Interp *i, Value **a, int n) { (void)i; return n>=1 ? xs_float(cos(VAL_TAG(a[0])==XS_INT?(double)VAL_INT(a[0]):a[0]->f)) : xs_float(0); }
-static Value *vm_tan(Interp *i, Value **a, int n) { (void)i; return n>=1 ? xs_float(tan(VAL_TAG(a[0])==XS_INT?(double)VAL_INT(a[0]):a[0]->f)) : xs_float(0); }
-static Value *vm_log_fn(Interp *i, Value **a, int n) { (void)i; return n>=1 ? xs_float(log(VAL_TAG(a[0])==XS_INT?(double)VAL_INT(a[0]):a[0]->f)) : xs_float(0); }
 
 /* plugin loading */
 static _Thread_local VM *g_plugin_vm;
@@ -1147,7 +1099,7 @@ static Value *vm_array_repeat(Interp *interp, Value **args, int argc) {
         return arr;
     }
     for (int64_t j = 0; j < VAL_INT(args[1]); j++)
-        array_push(arr->arr, value_incref(args[0]));
+        array_push(arr->arr, args[0]);
     return arr;
 }
 
@@ -1435,7 +1387,7 @@ static Value *vm_array_fn(Interp *interp, Value **args, int argc) {
     (void)interp;
     Value *arr = xs_array_new();
     for (int j = 0; j < argc; j++)
-        array_push(arr->arr, value_incref(args[j]));
+        array_push(arr->arr, args[j]);
     return arr;
 }
 static Value *vm_print_no_nl(Interp *interp, Value **args, int argc) {
@@ -1495,18 +1447,18 @@ static void vm_register_stdlib(VM *vm) {
         REG("__wrap_timed",   builtin_wrap_timed_export);
     }
     REG("range",   vm_range);
-    REG("abs",     vm_abs);
-    REG("min",     vm_min);
-    REG("max",     vm_max);
-    REG("sqrt",    vm_sqrt);
-    REG("pow",     vm_pow);
-    REG("floor",   vm_floor);
-    REG("ceil",    vm_ceil);
-    REG("round",   vm_round);
-    REG("sin",     vm_sin);
-    REG("cos",     vm_cos);
-    REG("tan",     vm_tan);
-    REG("log",     vm_log_fn);
+    REG("abs", builtin_abs);
+    REG("min", builtin_min);
+    REG("max", builtin_max);
+    REG("sqrt", builtin_sqrt);
+    REG("pow", builtin_pow);
+    REG("floor", builtin_floor);
+    REG("ceil", builtin_ceil);
+    REG("round", builtin_round);
+    REG("sin", builtin_sin);
+    REG("cos", builtin_cos);
+    REG("tan", builtin_tan);
+    REG("log", builtin_log);
     REG("assert",     vm_assert);
     REG("assert_eq",  vm_assert_eq);
     REG("panic",      vm_panic);
@@ -1600,8 +1552,46 @@ VM *vm_new(void) {
     return vm;
 }
 
+/* Put a saved slice back at vm->stack[lo..lo+n) and leave sp at
+   new_sp_off. Only slots below the current sp hold live references:
+   the ones above were popped (and released) already, so they're
+   overwritten without a decref. Live values past the slice are
+   dropped with the stack they belonged to. */
+static void eff_stack_restore(VM *vm, int lo, Value **snap, int n, int new_sp_off) {
+    Value **old_sp = vm->sp;
+    for (int si = 0; si < n; si++) {
+        Value **slot = &vm->stack[lo + si];
+        Value *next = snap && snap[si] ? value_incref(snap[si]) : NULL;
+        if (slot < old_sp && *slot) value_decref(*slot);
+        *slot = next;
+    }
+    for (Value **p = vm->stack + lo + n; p < old_sp; p++) {
+        if (*p) value_decref(*p);
+        *p = NULL;
+    }
+    vm->sp = vm->stack + new_sp_off;
+}
+
+static void eff_frames_ref(CallFrame *frames, int from, int to, int delta) {
+    for (int k = from; k < to; k++) {
+        CallFrame *cf = &frames[k];
+        if (cf->closure_val) {
+            if (delta > 0) value_incref(cf->closure_val);
+            else value_decref(cf->closure_val);
+        }
+        for (int d = 0; d < cf->defer_depth; d++) {
+            Value *fn = defer_at(cf, d)->fn;
+            if (!fn) continue;
+            if (delta > 0) value_incref(fn); else value_decref(fn);
+        }
+    }
+}
+
 static void eff_cont_release_snapshot(EffectCont *ec) {
     if (!ec) return;
+    if (ec->owns_frames && ec->frames)
+        eff_frames_ref(ec->frames, ec->handler_frame + 1, ec->frame_count, -1);
+    ec->owns_frames = 0;
     if (ec->stack_snapshot) {
         for (int i = 0; i < ec->snapshot_len; i++) {
             if (ec->stack_snapshot[i]) value_decref(ec->stack_snapshot[i]);
@@ -1621,6 +1611,7 @@ static void eff_cont_release_snapshot(EffectCont *ec) {
         ec->arm_snapshot_cap = 0;
     }
     if (ec->arm_frames) {
+        frames_free_extras(ec->arm_frames, ec->arm_frames_cap);
         free(ec->arm_frames);
         ec->arm_frames = NULL;
         ec->arm_frames_cap = 0;
@@ -1633,9 +1624,11 @@ void vm_free(VM *vm) {
     if (!vm) return;
     vm->eff_cont.valid = 0;
     eff_cont_release_snapshot(&vm->eff_cont);
+    frames_free_extras(vm->eff_cont.frames, vm->eff_cont.frames_cap);
     free(vm->eff_cont.frames);
     for (int i = 0; i < vm->eff_stack_count; i++) {
         eff_cont_release_snapshot(&vm->eff_stack[i]);
+        frames_free_extras(vm->eff_stack[i].frames, vm->eff_stack[i].frames_cap);
         free(vm->eff_stack[i].frames);
     }
     free(vm->eff_stack);
@@ -1645,8 +1638,19 @@ void vm_free(VM *vm) {
     free(vm->nursery_caps);
     free(vm->nursery_ids);
     free(vm->nursery_prev_ids);
+    /* a run that stopped on an error leaves its frames and stack */
+    upvalue_close_all(&vm->open_upvalues, vm->stack);
+    while (vm->sp > vm->stack) value_decref(*--vm->sp);
+    for (int f = vm->frame_count - 1; f >= 0; f--) {
+        CallFrame *cf = &vm->frames[f];
+        for (int d = 0; d < cf->defer_depth; d++)
+            if (defer_at(cf, d)->fn) value_decref(defer_at(cf, d)->fn);
+        if (cf->closure_val) value_decref(cf->closure_val);
+    }
+    vm->frame_count = 0;
     if (vm->globals) { map_free(vm->globals); vm->globals = NULL; }
     free(vm->stack);
+    frames_free_extras(vm->frames, vm->frames_cap);
     free(vm->frames);
     free(vm);
 }
@@ -1684,9 +1688,11 @@ void vm_free_child(VM *vm) {
     vm->globals = NULL;
     vm->eff_cont.valid = 0;
     eff_cont_release_snapshot(&vm->eff_cont);
+    frames_free_extras(vm->eff_cont.frames, vm->eff_cont.frames_cap);
     free(vm->eff_cont.frames);
     for (int i = 0; i < vm->eff_stack_count; i++) {
         eff_cont_release_snapshot(&vm->eff_stack[i]);
+        frames_free_extras(vm->eff_stack[i].frames, vm->eff_stack[i].frames_cap);
         free(vm->eff_stack[i].frames);
     }
     free(vm->eff_stack);
@@ -1698,6 +1704,7 @@ void vm_free_child(VM *vm) {
     free(vm->nursery_prev_ids);
     while (vm->sp > vm->stack) value_decref(*--vm->sp);
     free(vm->stack);
+    frames_free_extras(vm->frames, vm->frames_cap);
     free(vm->frames);
     free(vm);
 }
@@ -1732,6 +1739,7 @@ Value *vm_invoke_public(VM *vm, Value *fn, Value **args, int argc) {
     CallFrame *sentinel = &vm->frames[vm->frame_count++];
     memset(sentinel, 0, sizeof(*sentinel));
     sentinel->base = vm->sp;
+    sentinel->args_given = ~0ULL;
 
     Value *r = vm_invoke(vm, fn, args, argc);
 
@@ -1796,6 +1804,198 @@ static void vm_grow_frames(VM *vm) {
     vm->frames_cap = new_cap;
 }
 
+/* ---- generators ----
+   Calling a `fn*` doesn't run its body: it makes a generator, whose
+   frame lives on a VM of its own (sharing the globals) under a sentinel
+   frame, so it can stop at a `yield` and go on from there when the next
+   value is asked for. The generator is a map {__type: "generator",
+   _gen: slot}; the slot table maps it to that VM and is checked against
+   the map, so a copy of the map can't reach a VM that's gone. */
+typedef struct { XSMap *owner; VM *vm; int running; } GenSlot;
+static GenSlot *g_gen_slots;
+static int      g_gen_n, g_gen_cap;
+static int     *g_gen_free;
+static int      g_gen_nfree, g_gen_free_cap;
+
+static void gen_vm_release(VM *g) {
+    upvalue_close_all(&g->open_upvalues, g->stack);
+    for (int f = g->frame_count - 1; f >= 0; f--) {
+        CallFrame *cf = &g->frames[f];
+        for (int d = 0; d < cf->defer_depth; d++)
+            if (defer_at(cf, d)->fn) value_decref(defer_at(cf, d)->fn);
+        if (cf->closure_val) value_decref(cf->closure_val);
+    }
+    g->frame_count = 0;
+    vm_free_child(g);
+}
+
+static GenSlot *gen_slot_of(Value *gen) {
+    if (!gen || VAL_TAG(gen) != XS_MAP || !gen->map) return NULL;
+    Value *sv = map_get_lit(gen->map, "_gen");
+    if (!sv || VAL_TAG(sv) != XS_INT) return NULL;
+    int64_t s = VAL_INT(sv);
+    if (s < 0 || s >= g_gen_n || g_gen_slots[s].owner != gen->map) return NULL;
+    return &g_gen_slots[s];
+}
+
+static inline int is_generator_val(Value *v) {
+    if (VAL_TAG(v) != XS_MAP || !v->map) return 0;
+    Value *t = map_get_lit(v->map, "__type");
+    return t && VAL_TAG(t) == XS_STR && strcmp(t->s, "generator") == 0;
+}
+
+static void gen_on_free(XSMap *m) {
+    Value *sv = map_get_lit(m, "_gen");
+    if (!sv || VAL_TAG(sv) != XS_INT) return;
+    int64_t s = VAL_INT(sv);
+    if (s < 0 || s >= g_gen_n || g_gen_slots[s].owner != m) return;
+    VM *g = g_gen_slots[s].vm;
+    g_gen_slots[s].owner = NULL;
+    g_gen_slots[s].vm = NULL;
+    if (g_gen_nfree == g_gen_free_cap) {
+        g_gen_free_cap = g_gen_free_cap ? g_gen_free_cap * 2 : 16;
+        g_gen_free = xs_realloc(g_gen_free, (size_t)g_gen_free_cap * sizeof(int));
+    }
+    g_gen_free[g_gen_nfree++] = (int)s;
+    if (g) gen_vm_release(g);
+}
+
+/* The frame a generator call leaves in the caller: its one instruction
+   returns the generator, so every path that pushes a call frame and
+   runs it works unchanged. */
+static Value *gen_trampoline(void) {
+    static Value *tv;
+    if (!tv) {
+        XSProto *p = proto_new("<generator>", 0);
+        chunk_write(&p->chunk, MAKE_A(OP_RETURN, 0, 0));
+        p->jit_tried = 1;
+        XSClosure *cl = xs_calloc(1, sizeof *cl);
+        cl->proto = p;
+        cl->refcount = 1 << 30;
+        tv = xs_calloc(1, sizeof *tv);
+        tv->tag = XS_CLOSURE;
+        tv->refcount = 1 << 30;
+        tv->cl = cl;
+    }
+    return tv;
+}
+
+static int call_frame_push(VM *vm, Value *closure_val, int argc);
+
+static int gen_create(VM *vm, Value *closure_val, int argc) {
+    VM *g = vm_new_child(vm);
+    g->main_called = 1;
+    if (g->frame_count >= g->frames_cap) vm_grow_frames(g);
+    CallFrame *s = &g->frames[g->frame_count++];
+    memset(s, 0, sizeof *s);
+    s->base = g->sp;
+    s->args_given = ~0ULL;
+    Value **src = vm->sp - argc;
+    for (int i = 0; i < argc; i++) {
+        if (g->sp - g->stack >= g->stack_cap) vm_grow_stack(g);
+        *g->sp++ = src[i];
+    }
+    vm->sp -= argc;
+    g->gen_building = 1;
+    int rc = call_frame_push(g, closure_val, argc);
+    g->gen_building = 0;
+    if (rc) {
+        gen_vm_release(g);
+        return rc;
+    }
+    int slot;
+    if (g_gen_nfree > 0) slot = g_gen_free[--g_gen_nfree];
+    else {
+        if (g_gen_n == g_gen_cap) {
+            g_gen_cap = g_gen_cap ? g_gen_cap * 2 : 16;
+            g_gen_slots = xs_realloc(g_gen_slots, (size_t)g_gen_cap * sizeof(GenSlot));
+        }
+        slot = g_gen_n++;
+    }
+    Value *gen = xs_map_new();
+    Value *tv = xs_str("generator");
+    map_set(gen->map, "__type", tv); value_decref(tv);
+    Value *sv = xs_int(slot);
+    map_set(gen->map, "_gen", sv); value_decref(sv);
+    gen->map->on_free = gen_on_free;
+    g_gen_slots[slot].owner = gen->map;
+    g_gen_slots[slot].vm = g;
+    g_gen_slots[slot].running = 0;
+
+    if (vm->frame_count >= vm->frames_cap) vm_grow_frames(vm);
+    PUSH(gen);
+    Value *tramp = gen_trampoline();
+    CallFrame *f = &vm->frames[vm->frame_count++];
+    frame_drop_extra(f);
+    memset(f, 0, sizeof *f);
+    f->closure_val = value_incref(tramp);
+    f->ip = tramp->cl->proto->chunk.code;
+    f->base = vm->sp - 1;
+    f->args_given = ~0ULL;
+    vm_stack_headroom(vm);
+    return 0;
+}
+
+/* Run a generator to its next `yield`. 1: *out is the value. 0: it has
+   finished. -1: it threw, and the error is pending for the caller. */
+static int gen_resume(Value *gen, Value **out) {
+    GenSlot *gs = gen_slot_of(gen);
+    if (!gs || !gs->vm) return 0;
+    if (gs->running) {
+        extern Value *xs_error_new(const char *, const char *, Value *);
+        if (!g_xs_pending_throw)
+            g_xs_pending_throw = xs_error_new("ValueError",
+                "generator is already running", NULL);
+        return -1;
+    }
+    VM *g = gs->vm;
+    gs->running = 1;
+    g->gen_yield_val = NULL;
+    /* calls natives make back into XS while the body runs go on the
+       generator's own VM, so the resumer's frames stay where they are
+       (compiled code holds a pointer into them) */
+    VM *saved_invoke = g_vm_for_invoke;
+    g_vm_for_invoke = g;
+    (void)vm_dispatch(g, 1);
+    g_vm_for_invoke = saved_invoke;
+    gs = gen_slot_of(gen);  /* the table may have grown meanwhile */
+    if (gs) gs->running = 0;
+    if (g->gen_yield_val) {
+        *out = g->gen_yield_val;
+        g->gen_yield_val = NULL;
+        return 1;
+    }
+    if (gs && gs->vm) {
+        gs->vm = NULL;
+        gen_vm_release(g);
+    }
+    return g_xs_pending_throw ? -1 : 0;
+}
+
+/* The JIT's next item from a generator, or NULL once it's done (with
+   iter and idx released). Kept out of line so the fast iteration
+   helper stays small. */
+static __attribute__((noinline)) Value *iter_next_generator(Value *iter, Value *idx) {
+    Value *r = NULL;
+    if (gen_resume(iter, &r) != 1) {
+        value_decref(idx);
+        value_decref(iter);
+        return NULL;
+    }
+    return r;
+}
+
+/* Every value a generator has left, for .to_array() and friends. */
+static Value *gen_drain(Value *gen) {
+    Value *arr = xs_array_new();
+    Value *v = NULL;
+    while (gen_resume(gen, &v) == 1) {
+        array_push(arr->arr, v);
+        value_decref(v);
+    }
+    return arr;
+}
+
 static int call_frame_push(VM *vm, Value *closure_val, int argc) {
     if (vm->frame_count >= 2048) {
         /* Raise a catchable StackOverflow by unwinding to the nearest
@@ -1842,15 +2042,16 @@ static int call_frame_push(VM *vm, Value *closure_val, int argc) {
     XSClosure *cl = closure_val->cl;
     int raw_arity = cl->proto->arity;
     int is_gen = cl->proto->is_generator;
+    if (is_gen && !vm->gen_building) return gen_create(vm, closure_val, argc);
     int is_variadic = cl->proto->is_variadic;
     int arity = raw_arity;
     if (arity < 0) arity = -(arity + 1);
+    uint64_t given = (uint64_t)argc;
     if (is_variadic) {
-        /* arity = min required. Collect extra args into array for variadic param */
-        if (argc < arity) {
-            fprintf(stderr, "arity: expected at least %d got %d\n", arity, argc);
-            return 1;
-        }
+        /* arity = the parameters before the rest one; any left out are
+           null until their defaults fill them, as for other calls.
+           What's past them goes into the rest array. */
+        for (; argc < arity; argc++) PUSH(value_incref(XS_NULL_VAL));
         /* collect variadic args into an array */
         int n_extra = argc - arity;
         Value *varargs = xs_array_new();
@@ -1880,9 +2081,12 @@ static int call_frame_push(VM *vm, Value *closure_val, int argc) {
     frame->base        = vm->sp - argc;
     frame->try_depth   = 0;
     frame->defer_depth = 0;
+    /* a defer_extra left in this slot is kept, as room for the next
+       frame's defers past VM_DEFER_MAX */
     frame->defer_return_ip = NULL;
+    frame->args_given  = given;
     frame->is_generator = is_gen;
-    frame->yield_arr    = is_gen ? xs_array_new() : NULL;
+    frame->yield_arr    = NULL;
     frame->yield_index  = 0;
     frame->owns_init_inst = 0;
     for (int i = 0; i < cl->proto->nlocals - arity; i++) PUSH(xs_null());
@@ -2122,6 +2326,7 @@ int vm_run(VM *vm, XSProto *proto) {
     frame->ip            = proto->chunk.code;
     frame->base          = vm->sp;
     frame->try_depth     = 0;
+    frame->args_given    = ~0ULL;
     for (int i = 0; i < proto->nlocals; i++) PUSH(xs_null());
 
     return vm_dispatch(vm, 0);
@@ -2412,15 +2617,15 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             if (VAL_TAG(v) == XS_CLOSURE || VAL_TAG(v) == XS_FUNC) {
                 Value *existing = map_get(g, name);
                 if (existing && VAL_TAG(existing) == XS_OVERLOAD) {
-                    array_push(existing->overload, value_incref(v));
+                    array_push(existing->overload, v);
                     value_decref(v);
                     break;
                 }
                 if (existing && (VAL_TAG(existing) == XS_FUNC ||
                                  VAL_TAG(existing) == XS_CLOSURE)) {
                     Value *oset = xs_overload_new();
-                    array_push(oset->overload, value_incref(existing));
-                    array_push(oset->overload, value_incref(v));
+                    array_push(oset->overload, existing);
+                    array_push(oset->overload, v);
                     map_set(g, name, oset);
                     value_decref(oset);
                     value_decref(v);
@@ -2540,7 +2745,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (count > 0 && av->arr) {
                     for (int64_t ci = 0; ci < count; ci++)
                         for (int j = 0; j < av->arr->len; j++)
-                            array_push(out->arr, value_incref(av->arr->items[j]));
+                            array_push(out->arr, av->arr->items[j]);
                 }
                 r = out;
             } else if ((VAL_TAG(a) == XS_INT || VAL_TAG(a) == XS_FLOAT || VAL_TAG(a) == XS_BIGINT) &&
@@ -2661,9 +2866,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 int alen = a->arr ? a->arr->len : 0;
                 int blen = b->arr ? b->arr->len : 0;
                 for (int k = 0; k < alen; k++)
-                    array_push(r->arr, value_incref(a->arr->items[k]));
+                    array_push(r->arr, a->arr->items[k]);
                 for (int k = 0; k < blen; k++)
-                    array_push(r->arr, value_incref(b->arr->items[k]));
+                    array_push(r->arr, b->arr->items[k]);
                 value_decref(a); value_decref(b);
                 PUSH(r); break;
             }
@@ -2711,6 +2916,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         case OP_NEQ: { SMI_CMP(!=); Value *b=POP(),*a=POP(); Value *r;
                        if (VAL_TAG(a)==XS_MAP && (r=vm_try_dunder(vm,a,"__ne__",b))!=NULL) { value_decref(a);value_decref(b);PUSH(r); }
                        else if (VAL_TAG(a)==XS_MAP && (r=vm_try_map_op(vm,a,"!=",b))!=NULL) { value_decref(a);value_decref(b);PUSH(r); }
+                       /* no != of its own: the opposite of its == */
+                       else if (VAL_TAG(a)==XS_MAP && ((r=vm_try_dunder(vm,a,"__eq__",b))!=NULL ||
+                                                       (r=vm_try_map_op(vm,a,"==",b))!=NULL)) {
+                           int t = value_truthy(r); value_decref(r);
+                           value_decref(a);value_decref(b);PUSH(xs_bool(!t)); }
                        else { PUSH(xs_bool(!value_equal(a,b))); value_decref(a);value_decref(b); } break; }
 #define VM_CMP_OP(opname, sym, predicate, cmp)                                  \
         { SMI_CMP(cmp);                                                         \
@@ -2783,7 +2993,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (end > col->arr->len) end = col->arr->len;
                 Value *arr = xs_array_new();
                 for (int64_t j = start; j < end; j++)
-                    array_push(arr->arr, value_incref(col->arr->items[j]));
+                    array_push(arr->arr, col->arr->items[j]);
                 r = arr;
             } else if (VAL_TAG(col)==XS_MAP && (VAL_TAG(idx)==XS_STR
                                                 || VAL_TAG(idx)==XS_INT
@@ -3040,7 +3250,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     else {
                         r = xs_tuple_new();
                         for (int k = 0; k < d->len; k++)
-                            array_push(r->arr, value_incref(d->items[k]));
+                            array_push(r->arr, d->items[k]);
                     }
                 }
             } else if ((VAL_TAG(obj) == XS_TUPLE || VAL_TAG(obj) == XS_ARRAY) && name[0] >= '0' && name[0] <= '9') {
@@ -3360,11 +3570,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             if (VAL_TAG(callee) == XS_CLOSURE) target = callee->cl->proto;
             if (target && target->param_names && target->n_params > 0) {
                 int total = target->n_params;
+                uint64_t kw_given = 0;
                 Value **merged = xs_malloc((size_t)total * sizeof(Value *));
                 for (int i = 0; i < total; i++) merged[i] = NULL;
                 int copy = nargs < total ? nargs : total;
                 for (int i = 0; i < copy; i++)
                     merged[i] = value_incref(posslot[i]);
+                for (int i = 0; i < copy && i < 63; i++) kw_given |= 1ULL << i;
                 for (int i = 0; i < nkw; i++) {
                     Value *k = kwslot[i * 2];
                     Value *v = kwslot[i * 2 + 1];
@@ -3374,6 +3586,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             strcmp(target->param_names[p], k->s) == 0) {
                             if (merged[p]) value_decref(merged[p]);
                             merged[p] = value_incref(v);
+                            if (p < 63) kw_given |= 1ULL << p;
                             break;
                         }
                     }
@@ -3398,6 +3611,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 }
                 value_decref(saved);
                 frame = FRAME; VM_REFRESH_PROTO_LOCALS();
+                if (!target->is_variadic) frame->args_given = kw_given | (1ULL << 63);
             } else {
                 /* callee has no known param names (native, non-closure, or
                    unknown): drop kwargs and call with positional only. */
@@ -3532,20 +3746,6 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 break;
             }
             Value *result = POP();
-            if (frame->is_generator && frame->yield_arr) {
-                value_decref(result);
-                Value *gen = xs_map_new();
-                Value *type_v = xs_str("generator");
-                map_set(gen->map, "__type", type_v); value_decref(type_v);
-                map_set(gen->map, "_yields", frame->yield_arr);
-                value_decref(frame->yield_arr);
-                frame->yield_arr = NULL;
-                Value *idx_v = xs_int(0);
-                map_set(gen->map, "_index", idx_v); value_decref(idx_v);
-                Value *done_v = value_incref(XS_FALSE_VAL);
-                map_set(gen->map, "_done", done_v); value_decref(done_v);
-                result = gen;
-            }
             /* run deferred blocks before returning */
             if (frame->defer_depth > 0) {
                 PUSH(result);
@@ -3627,12 +3827,10 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         case OP_ITER_LEN: {
             Value *iter = POP(); Value *r;
             if (VAL_TAG(iter)==XS_ARRAY||VAL_TAG(iter)==XS_TUPLE) r = xs_int(iter->arr->len);
-            else if (VAL_TAG(iter)==XS_STR) r = xs_int((int64_t)strlen(iter->s));
-            else if (VAL_TAG(iter)==XS_MAP && map_get_lit(iter->map, "__type") &&
-                     map_get_lit(iter->map, "__type")->tag == XS_STR &&
-                     strcmp(map_get_lit(iter->map, "__type")->s, "generator") == 0) {
-                Value *yields = map_get_lit(iter->map, "_yields");
-                r = xs_int(yields && VAL_TAG(yields) == XS_ARRAY ? yields->arr->len : 0);
+            else if (VAL_TAG(iter)==XS_STR) r = xs_int((int64_t)utf8_strlen(iter->s, (int)strlen(iter->s)));
+            else if (is_generator_val(iter)) {
+                /* like a channel: ITER_GET leaves the loop when it ends */
+                r = xs_int(INT64_MAX);
             }
             else if ((VAL_TAG(iter)==XS_MAP || VAL_TAG(iter)==XS_MODULE) &&
                      iter->map && map_get_lit(iter->map, "_chan_id") &&
@@ -3662,19 +3860,20 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             if (VAL_TAG(iter)==XS_ARRAY||VAL_TAG(iter)==XS_TUPLE) {
                 r = (i>=0&&i<iter->arr->len) ? value_incref(iter->arr->items[i]) : value_incref(XS_NULL_VAL);
             } else if (VAL_TAG(iter)==XS_STR) {
-                const char *s = iter->s;
-                int64_t slen = (int64_t)strlen(s);
-                if (i>=0&&i<slen) { char buf[2]={s[i],0}; r=xs_str(buf); }
-                else r = value_incref(XS_NULL_VAL);
-            } else if (VAL_TAG(iter)==XS_MAP && iter->map &&
-                       map_get_lit(iter->map, "__type") &&
-                       map_get_lit(iter->map, "__type")->tag == XS_STR &&
-                       strcmp(map_get_lit(iter->map, "__type")->s, "generator") == 0) {
-                Value *yields = map_get_lit(iter->map, "_yields");
-                if (yields && VAL_TAG(yields) == XS_ARRAY && i >= 0 && i < yields->arr->len)
-                    r = value_incref(yields->arr->items[i]);
-                else
-                    r = value_incref(XS_NULL_VAL);
+                r = iter_str_char(iter->s, i);
+            } else if (is_generator_val(iter)) {
+                Value *gv = NULL;
+                int gr = gen_resume(iter, &gv);
+                frame = FRAME; VM_REFRESH_PROTO_LOCALS();
+                if (gr != 1) {
+                    /* finished (or threw, which the loop top unwinds):
+                       leave through the loop's exit like a closed channel */
+                    value_decref(idx);
+                    value_decref(iter);
+                    frame->ip += INSTR_sBx(instr);
+                    break;
+                }
+                r = gv;
             } else if ((VAL_TAG(iter)==XS_MAP || VAL_TAG(iter)==XS_MODULE) &&
                        iter->map && map_get_lit(iter->map, "_chan_id") &&
                        VAL_TAG(map_get_lit(iter->map, "_chan_id")) == XS_INT) {
@@ -3815,7 +4014,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if (strcmp(ct, "Stack") == 0 && _data && VAL_TAG(_data) == XS_ARRAY) {
                         XSArray *a = _data->arr;
                         if (strcmp(mc_name, "push") == 0) {
-                            if (mc_argc >= 1) array_push(a, value_incref(mc_args[0]));
+                            if (mc_argc >= 1) array_push(a, mc_args[0]);
                             mc_result = value_incref(XS_NULL_VAL);
                         } else if (strcmp(mc_name, "pop") == 0) {
                             if (a->len == 0) mc_result = value_incref(XS_NULL_VAL);
@@ -3830,7 +4029,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         } else if (strcmp(mc_name, "to_array") == 0) {
                             Value *r = xs_array_new();
                             for (int j = 0; j < a->len; j++)
-                                array_push(r->arr, value_incref(a->items[j]));
+                                array_push(r->arr, a->items[j]);
                             mc_result = r;
                         } else if (strcmp(mc_name, "clear") == 0) {
                             for (int j = 0; j < a->len; j++) value_decref(a->items[j]);
@@ -3871,7 +4070,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             Value *r = xs_array_new();
                             int nk = 0; char **ks = map_keys(sd, &nk);
                             for (int j = 0; j < nk; j++) {
-                                array_push(r->arr, xs_str(ks[j]));
+                                array_take(r->arr, xs_str(ks[j]));
                                 free(ks[j]);
                             }
                             free(ks);
@@ -3928,11 +4127,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         if (strcmp(mc_name, "push_back") == 0 ||
                             strcmp(mc_name, "push") == 0 ||
                             strcmp(mc_name, "append") == 0) {
-                            if (mc_argc >= 1) array_push(a, value_incref(mc_args[0]));
+                            if (mc_argc >= 1) array_push(a, mc_args[0]);
                             mc_result = value_incref(XS_NULL_VAL);
                         } else if (strcmp(mc_name, "push_front") == 0) {
                             if (mc_argc >= 1) {
-                                array_push(a, value_incref(XS_NULL_VAL));
+                                array_push(a, XS_NULL_VAL);
                                 for (int j = a->len - 1; j > 0; j--) a->items[j] = a->items[j - 1];
                                 a->items[0] = value_incref(mc_args[0]);
                             }
@@ -3959,7 +4158,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         } else if (strcmp(mc_name, "to_array") == 0) {
                             Value *r = xs_array_new();
                             for (int j = 0; j < a->len; j++)
-                                array_push(r->arr, value_incref(a->items[j]));
+                                array_push(r->arr, a->items[j]);
                             mc_result = r;
                         } else matched = 0;
                     } else if (strcmp(ct, "OrderedMap") == 0) {
@@ -3972,7 +4171,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             if (strcmp(mc_name, "set") == 0 || strcmp(mc_name, "insert") == 0) {
                                 if (mc_argc >= 2 && VAL_TAG(mc_args[0]) == XS_STR) {
                                     if (!map_has(dm, mc_args[0]->s))
-                                        array_push(ka, xs_str(mc_args[0]->s));
+                                        array_take(ka, xs_str(mc_args[0]->s));
                                     map_set(dm, mc_args[0]->s, value_incref(mc_args[1]));
                                 }
                                 mc_result = value_incref(XS_NULL_VAL);
@@ -3984,7 +4183,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             } else if (strcmp(mc_name, "keys") == 0) {
                                 Value *r = xs_array_new();
                                 for (int j = 0; j < ka->len; j++)
-                                    array_push(r->arr, value_incref(ka->items[j]));
+                                    array_push(r->arr, ka->items[j]);
                                 mc_result = r;
                             } else if (strcmp(mc_name, "values") == 0) {
                                 Value *r = xs_array_new();
@@ -3992,7 +4191,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                     Value *k = ka->items[j];
                                     if (k && VAL_TAG(k) == XS_STR) {
                                         Value *v = map_get(dm, k->s);
-                                        if (v) array_push(r->arr, value_incref(v));
+                                        if (v) array_push(r->arr, v);
                                     }
                                 }
                                 mc_result = r;
@@ -4003,8 +4202,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                     if (k && VAL_TAG(k) == XS_STR) {
                                         Value *v = map_get(dm, k->s);
                                         Value *t = xs_tuple_new();
-                                        array_push(t->arr, value_incref(k));
-                                        array_push(t->arr, v ? value_incref(v) : value_incref(XS_NULL_VAL));
+                                        array_push(t->arr, k);
+                                        array_push(t->arr, v ? v : XS_NULL_VAL);
                                         array_push(r->arr, t);
                                     }
                                 }
@@ -4028,7 +4227,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             for (int j = 0; j < nk; j++) {
                                 if (strcmp(ks[j], "_type") != 0) {
                                     Value *v = map_get(cm, ks[j]);
-                                    if (v) array_push(r->arr, value_incref(v));
+                                    if (v) array_push(r->arr, v);
                                 }
                                 free(ks[j]);
                             }
@@ -4039,7 +4238,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             int nk = 0; char **ks = map_keys(cm, &nk);
                             for (int j = 0; j < nk; j++) {
                                 if (strcmp(ks[j], "_type") != 0)
-                                    array_push(r->arr, xs_str(ks[j]));
+                                    array_take(r->arr, xs_str(ks[j]));
                                 free(ks[j]);
                             }
                             free(ks);
@@ -4079,8 +4278,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                 else if (VAL_TAG(mc_args[1]) == XS_FLOAT) prio = mc_args[1]->f;
                             }
                             Value *entry = xs_array_new();
-                            array_push(entry->arr, value_incref(mc_args[0]));
-                            array_push(entry->arr, xs_float(prio));
+                            array_push(entry->arr, mc_args[0]);
+                            array_take(entry->arr, xs_float(prio));
                             int pos = a->len;
                             for (int j = 0; j < a->len; j++) {
                                 Value *ej = a->items[j];
@@ -4091,7 +4290,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                     if (prio > ep) { pos = j; break; }
                                 }
                             }
-                            array_push(a, value_incref(XS_NULL_VAL));
+                            array_push(a, XS_NULL_VAL);
                             for (int j = a->len - 1; j > pos; j--) a->items[j] = a->items[j - 1];
                             a->items[pos] = entry;
                             mc_result = value_incref(XS_NULL_VAL);
@@ -4193,39 +4392,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     (strcmp(mc_name, "to_array") == 0 ||
                      strcmp(mc_name, "collect") == 0 ||
                      strcmp(mc_name, "to_list") == 0)) {
-                    Value *yields = map_get_lit(mc_obj->map, "_yields");
-                    Value *idx_v  = map_get_lit(mc_obj->map, "_index");
-                    int idx = idx_v && VAL_TAG(idx_v) == XS_INT ? (int)VAL_INT(idx_v) : 0;
-                    Value *arr = xs_array_new();
-                    if (yields && VAL_TAG(yields) == XS_ARRAY) {
-                        for (int yi = idx; yi < yields->arr->len; yi++)
-                            array_push(arr->arr, value_incref(yields->arr->items[yi]));
-                        Value *new_idx = xs_int(yields->arr->len);
-                        map_set(mc_obj->map, "_index", new_idx); value_decref(new_idx);
-                    }
-                    Value *dv = value_incref(XS_TRUE_VAL);
-                    map_set(mc_obj->map, "_done", dv); value_decref(dv);
-                    mc_result = arr;
+                    mc_result = gen_drain(mc_obj);
+                    frame = FRAME; VM_REFRESH_PROTO_LOCALS();
                 } else if (_gen_type && VAL_TAG(_gen_type) == XS_STR &&
                     strcmp(_gen_type->s, "generator") == 0 &&
                     strcmp(mc_name, "next") == 0) {
-                    Value *yields = map_get_lit(mc_obj->map, "_yields");
-                    Value *idx_v  = map_get_lit(mc_obj->map, "_index");
-                    int idx = idx_v && VAL_TAG(idx_v) == XS_INT ? (int)VAL_INT(idx_v) : 0;
+                    Value *gv = NULL;
+                    int gr = gen_resume(mc_obj, &gv);
+                    frame = FRAME; VM_REFRESH_PROTO_LOCALS();
                     mc_result = xs_map_new();
-                    if (yields && VAL_TAG(yields) == XS_ARRAY && idx < yields->arr->len) {
-                        map_set(mc_result->map, "value", value_incref(yields->arr->items[idx]));
-                        Value *dv = value_incref(XS_FALSE_VAL);
-                        map_set(mc_result->map, "done", dv); value_decref(dv);
-                        Value *new_idx = xs_int(idx + 1);
-                        map_set(mc_obj->map, "_index", new_idx); value_decref(new_idx);
-                    } else {
-                        map_set(mc_result->map, "value", value_incref(XS_NULL_VAL));
-                        Value *dv = value_incref(XS_TRUE_VAL);
-                        map_set(mc_result->map, "done", dv); value_decref(dv);
-                        Value *done_v = value_incref(XS_TRUE_VAL);
-                        map_set(mc_obj->map, "_done", done_v); value_decref(done_v);
-                    }
+                    map_set(mc_result->map, "value", gr == 1 ? gv : XS_NULL_VAL);
+                    if (gr == 1) value_decref(gv);
+                    map_set(mc_result->map, "done", gr == 1 ? XS_FALSE_VAL : XS_TRUE_VAL);
                 } else if (strcmp(mc_name,"keys")==0) {
                     /* walk m->order so callers see insertion order, not
                        bucket order; the bucket walk used to leak hash
@@ -4247,7 +4425,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         int bi = mc_obj->map->order[oi];
                         if (bi >= 0 && bi < mc_obj->map->cap &&
                             mc_obj->map->keys[bi])
-                            array_push(arr->arr,value_incref(mc_obj->map->vals[bi]));
+                            array_push(arr->arr, mc_obj->map->vals[bi]);
                     }
                     mc_result=arr;
                 } else if (strcmp(mc_name,"entries")==0||strcmp(mc_name,"items")==0||
@@ -4258,15 +4436,15 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         if (bi >= 0 && bi < mc_obj->map->cap &&
                             mc_obj->map->keys[bi]) {
                             Value *pair=xs_tuple_new();
-                            array_push(pair->arr,xs_str(mc_obj->map->keys[bi]));
-                            array_push(pair->arr,value_incref(mc_obj->map->vals[bi]));
+                            array_take(pair->arr, xs_str(mc_obj->map->keys[bi]));
+                            array_push(pair->arr, mc_obj->map->vals[bi]);
                             array_push(arr->arr,pair);
                         }
                     }
                     mc_result=arr;
                 } else if (strcmp(mc_name,"map")==0 && mc_argc>=1) {
                     Value *out = xs_map_new();
-                    for (int j = 0; j < mc_obj->map->cap; j++) {
+                    for (int oj_ = 0, j = 0; oj_ < mc_obj->map->len && ((j = mc_obj->map->order[oj_]), 1); oj_++) {
                         if (!mc_obj->map->keys[j]) continue;
                         Value *k = xs_str(mc_obj->map->keys[j]);
                         Value *v = mc_obj->map->vals[j];
@@ -4279,7 +4457,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result = out;
                 } else if (strcmp(mc_name,"filter")==0 && mc_argc>=1) {
                     Value *out = xs_map_new();
-                    for (int j = 0; j < mc_obj->map->cap; j++) {
+                    for (int oj_ = 0, j = 0; oj_ < mc_obj->map->len && ((j = mc_obj->map->order[oj_]), 1); oj_++) {
                         if (!mc_obj->map->keys[j]) continue;
                         Value *k = xs_str(mc_obj->map->keys[j]);
                         Value *v = mc_obj->map->vals[j];
@@ -4295,16 +4473,17 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 } else if (strcmp(mc_name,"merge")==0 && mc_argc>=1 &&
                            (VAL_TAG(mc_args[0])==XS_MAP || VAL_TAG(mc_args[0])==XS_MODULE)) {
                     Value *out = xs_map_new();
-                    for (int j = 0; j < mc_obj->map->cap; j++)
+                    for (int oj_ = 0, j = 0; oj_ < mc_obj->map->len && ((j = mc_obj->map->order[oj_]), 1); oj_++)
                         if (mc_obj->map->keys[j])
                             map_set(out->map, mc_obj->map->keys[j],
                                     value_incref(mc_obj->map->vals[j]));
-                    for (int j = 0; j < mc_args[0]->map->cap; j++)
+                    for (int oj_ = 0, j = 0; oj_ < mc_args[0]->map->len && ((j = mc_args[0]->map->order[oj_]), 1); oj_++)
                         if (mc_args[0]->map->keys[j])
                             map_set(out->map, mc_args[0]->map->keys[j],
                                     value_incref(mc_args[0]->map->vals[j]));
                     mc_result = out;
-                } else if (strcmp(mc_name,"len")==0||strcmp(mc_name,"size")==0) {
+                } else if (strcmp(mc_name,"len")==0||strcmp(mc_name,"size")==0||
+                           strcmp(mc_name,"length")==0||(strcmp(mc_name,"count")==0&&mc_argc==0)) {
                     Value *ch_type = map_get_lit(mc_obj->map, "__type");
                     if (ch_type && VAL_TAG(ch_type) == XS_STR && strcmp(ch_type->s, "channel") == 0) {
                         Value *buf = map_get_lit(mc_obj->map, "_buf");
@@ -4320,7 +4499,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                            && mc_argc>=1 && VAL_TAG(mc_args[0])==XS_STR) {
                     Value *v=map_get(mc_obj->map,mc_args[0]->s);
                     mc_result=v?value_incref(v):(mc_argc>=2?value_incref(mc_args[1]):value_incref(XS_NULL_VAL));
-                } else if (strcmp(mc_name,"set")==0&&mc_argc>=2&&VAL_TAG(mc_args[0])==XS_STR) {
+                } else if ((strcmp(mc_name,"set")==0||strcmp(mc_name,"insert")==0)&&mc_argc>=2&&VAL_TAG(mc_args[0])==XS_STR) {
                     /* check if this is a plugin global.set: delegate to native */
                     Value *set_fn = map_get_lit(mc_obj->map, "set");
                     if (set_fn && VAL_TAG(set_fn) == XS_NATIVE) {
@@ -4365,8 +4544,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                        && xs_chan_len(mc_obj) == 0);
                             Value *t = xs_tuple_new();
                             array_push(t->arr, v);
-                            array_push(t->arr, ok ? value_incref(XS_TRUE_VAL)
-                                                  : value_incref(XS_FALSE_VAL));
+                            array_push(t->arr, ok ? XS_TRUE_VAL : XS_FALSE_VAL);
                             mc_result = t;
                         } else {
                             extern Value *xs_chan_recv(Value *, struct Interp *);
@@ -4407,14 +4585,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         mc_result = xs_bool(xs_chan_is_full(mc_obj));
                     } else goto map_generic_method;
                 } else if (strcmp(mc_name,"merge")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_MAP) {
-                    for(int j=0;j<mc_args[0]->map->cap;j++){
+                    for(int oj_=0,j=0;oj_<mc_args[0]->map->len&&((j=mc_args[0]->map->order[oj_]),1);oj_++){
                         if(mc_args[0]->map->keys[j])
                             map_set(mc_obj->map,mc_args[0]->map->keys[j],value_incref(mc_args[0]->map->vals[j]));
                     }
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"clone")==0||strcmp(mc_name,"copy")==0) {
                     Value *m=xs_map_new();
-                    for(int j=0;j<mc_obj->map->cap;j++){
+                    for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j])
                             map_set(m->map,mc_obj->map->keys[j],mc_obj->map->vals[j]);
                     }
@@ -4423,11 +4601,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 } else if (strcmp(mc_name,"items")==0) {
                     /* alias for entries */
                     Value *arr=xs_array_new();
-                    for(int j=0;j<mc_obj->map->cap;j++){
+                    for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j]){
                             Value *pair=xs_tuple_new();
-                            array_push(pair->arr,xs_str(mc_obj->map->keys[j]));
-                            array_push(pair->arr,value_incref(mc_obj->map->vals[j]));
+                            array_take(pair->arr, xs_str(mc_obj->map->keys[j]));
+                            array_push(pair->arr, mc_obj->map->vals[j]);
                             array_push(arr->arr,pair);
                         }
                     }
@@ -4436,25 +4614,25 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result=map_get(mc_obj->map,mc_args[0]->s)?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL);
                 } else if (strcmp(mc_name,"intersection")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_MAP) {
                     Value *m=xs_map_new();
-                    for(int j=0;j<mc_obj->map->cap;j++){
+                    for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j]&&map_get(mc_args[0]->map,mc_obj->map->keys[j]))
                             map_set(m->map,mc_obj->map->keys[j],value_incref(mc_obj->map->vals[j]));
                     }
                     mc_result=m;
                 } else if (strcmp(mc_name,"union")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_MAP) {
                     Value *m=xs_map_new();
-                    for(int j=0;j<mc_obj->map->cap;j++){
+                    for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j])
                             map_set(m->map,mc_obj->map->keys[j],value_incref(mc_obj->map->vals[j]));
                     }
-                    for(int j=0;j<mc_args[0]->map->cap;j++){
+                    for(int oj_=0,j=0;oj_<mc_args[0]->map->len&&((j=mc_args[0]->map->order[oj_]),1);oj_++){
                         if(mc_args[0]->map->keys[j]&&!map_get(m->map,mc_args[0]->map->keys[j]))
                             map_set(m->map,mc_args[0]->map->keys[j],value_incref(mc_args[0]->map->vals[j]));
                     }
                     mc_result=m;
                 } else if (strcmp(mc_name,"difference")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_MAP) {
                     Value *m=xs_map_new();
-                    for(int j=0;j<mc_obj->map->cap;j++){
+                    for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j]&&!map_get(mc_args[0]->map,mc_obj->map->keys[j]))
                             map_set(m->map,mc_obj->map->keys[j],value_incref(mc_obj->map->vals[j]));
                     }
@@ -4464,12 +4642,12 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                        return top n. Skips _type so a Counter doesn't
                        leak its tag into the most-common list. */
                     Value *arr=xs_array_new();
-                    for(int j=0;j<mc_obj->map->cap;j++){
+                    for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j] &&
                            strcmp(mc_obj->map->keys[j], "_type") != 0){
                             Value *pair=xs_tuple_new();
-                            array_push(pair->arr,xs_str(mc_obj->map->keys[j]));
-                            array_push(pair->arr,value_incref(mc_obj->map->vals[j]));
+                            array_take(pair->arr, xs_str(mc_obj->map->keys[j]));
+                            array_push(pair->arr, mc_obj->map->vals[j]);
                             array_push(arr->arr,pair);
                         }
                     }
@@ -4482,8 +4660,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             Value *tmp=arr->arr->items[k]; arr->arr->items[k]=arr->arr->items[k+1]; arr->arr->items[k+1]=tmp;
                         }
                     }
-                    if(n2<alen) arr->arr->len=(int)n2;
+                    while(arr->arr->len>n2&&arr->arr->len>0) value_decref(arr->arr->items[--arr->arr->len]);
                     mc_result=arr;
+                } else if (strcmp(mc_name,"clear")==0&&!mc_obj->map->proto) {
+                    int nk=0; char **ks=map_keys(mc_obj->map,&nk);
+                    for(int j=0;j<nk;j++){ map_del(mc_obj->map,ks[j]); free(ks[j]); }
+                    free(ks);
+                    mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"elapsed")==0) {
                     Value *start_v = map_get_lit(mc_obj->map, "_start");
                     if (start_v && (VAL_TAG(start_v) == XS_FLOAT || VAL_TAG(start_v) == XS_INT)) {
@@ -4616,11 +4799,26 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                real instance. The dispatch path below
                                will swap it in for self before calling. */
                             /* Check if first param is 'self' for struct/class methods */
+                            /* a method takes the receiver when its first
+                               parameter is `self`, as on the interpreter;
+                               counting arguments can't tell once some
+                               are left to their defaults. Called on the
+                               type itself (`S.m(s, ...)`), self is
+                               passed explicitly. */
                             needs_self = 0;
-                            if (VAL_TAG(fn) == XS_CLOSURE) {
-                                int fn_arity = fn->cl->proto->arity;
-                                if (fn_arity < 0) fn_arity = -(fn_arity + 1);
-                                needs_self = (fn_arity == mc_argc + 1);
+                            int on_type = VAL_TAG(mc_obj) == XS_MAP &&
+                                !mc_obj->map->proto &&
+                                map_get_lit(mc_obj->map, "__methods") &&
+                                map_get_lit(mc_obj->map, "__fields");
+                            if (VAL_TAG(fn) == XS_CLOSURE && !on_type) {
+                                XSProto *fp = fn->cl->proto;
+                                if (fp->n_params > 0 && fp->param_names)
+                                    needs_self = fp->takes_self;
+                                else {
+                                    int fn_arity = fp->arity;
+                                    if (fn_arity < 0) fn_arity = -(fn_arity + 1);
+                                    needs_self = (fn_arity == mc_argc + 1);
+                                }
                             }
                             /* Populate the inline cache so the next call with
                                the same receiver + method name hits fast and
@@ -4825,7 +5023,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 int slen = (int)strlen(s);
                 if (strcmp(mc_name,"len")==0||strcmp(mc_name,"size")==0||strcmp(mc_name,"length")==0)
                     mc_result = xs_int(utf8_strlen(s, slen));
-                else if (strcmp(mc_name,"byte_len")==0)
+                else if (strcmp(mc_name,"byte_len")==0||strcmp(mc_name,"bytes_len")==0)
                     mc_result = xs_int(slen);
                 else if (strcmp(mc_name,"char_len")==0)
                     mc_result = xs_int(utf8_strlen(s, slen));
@@ -4982,7 +5180,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     }
                 } else if (strcmp(mc_name,"bytes")==0) {
                     Value *arr=xs_array_new();
-                    for(int j=0;j<slen;j++) array_push(arr->arr,xs_int((unsigned char)s[j]));
+                    for(int j=0;j<slen;j++) array_take(arr->arr, xs_int((unsigned char)s[j]));
                     mc_result=arr;
                 } else if (strcmp(mc_name,"capitalize")==0) {
                     char *r=xs_strdup(s);
@@ -5076,10 +5274,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         buf[n2]='\0'; mc_result=xs_str(buf); free(buf);
                     }
                 } else if (strcmp(mc_name,"char_at")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_INT) {
-                    int64_t idx=VAL_INT(mc_args[0]);
-                    if(idx<0) idx+=slen;
-                    if(idx>=0&&idx<(int64_t)slen){char b[2]={s[idx],0};mc_result=xs_str(b);}
-                    else mc_result=xs_str("");
+                    mc_result=xs_str_char_at(s, slen, VAL_INT(mc_args[0]));
                 } else if (strcmp(mc_name,"lines")==0) {
                     Value *arr=xs_array_new(); const char *p2=s;
                     while(1){
@@ -5107,11 +5302,15 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 } else if (strcmp(mc_name,"is_alnum")==0) {
                     int ok=(slen>0); for(int j=0;j<slen;j++) if(!isalnum((unsigned char)s[j])){ok=0;break;}
                     mc_result=ok?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL);
-                } else if (strcmp(mc_name,"is_upper")==0) {
-                    int ok=(slen>0); for(int j=0;j<slen;j++) if(isalpha((unsigned char)s[j])&&!isupper((unsigned char)s[j])){ok=0;break;}
-                    mc_result=ok?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL);
-                } else if (strcmp(mc_name,"is_lower")==0) {
-                    int ok=(slen>0); for(int j=0;j<slen;j++) if(isalpha((unsigned char)s[j])&&!islower((unsigned char)s[j])){ok=0;break;}
+                } else if (strcmp(mc_name,"is_upper")==0||strcmp(mc_name,"is_lower")==0) {
+                    /* every letter in that case, and at least one letter */
+                    int up=mc_name[3]=='u', ok=0;
+                    for(int j=0;j<slen;j++){
+                        unsigned char c=(unsigned char)s[j];
+                        if(!isalpha(c)) continue;
+                        if(up?islower(c):isupper(c)){ok=0;break;}
+                        ok=1;
+                    }
                     mc_result=ok?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL);
                 } else if (strcmp(mc_name,"is_space")==0||strcmp(mc_name,"is_whitespace")==0) {
                     int ok=(slen>0); for(int j=0;j<slen;j++) if(!isspace((unsigned char)s[j])){ok=0;break;}
@@ -5136,16 +5335,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         mc_result=xs_str(r); free(r);
                     } else mc_result=xs_str(s);
                 } else if (strcmp(mc_name,"truncate")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_INT) {
-                    int64_t n2=VAL_INT(mc_args[0]); if(n2<0) n2=0;
-                    if((int64_t)slen<=n2) mc_result=xs_str(s);
-                    else{
-                        size_t tlen=(size_t)(n2>3?n2-3:n2);
-                        char *buf=xs_malloc(tlen+4);
-                        memcpy(buf,s,tlen);
-                        if(n2>3){memcpy(buf+tlen,"...",3);buf[tlen+3]='\0';}
-                        else{buf[tlen]='\0';}
-                        mc_result=xs_str(buf); free(buf);
-                    }
+                    mc_result=xs_str_truncate(s, slen, VAL_INT(mc_args[0]),
+                        (mc_argc>=2&&VAL_TAG(mc_args[1])==XS_STR)?mc_args[1]->s:"...");
                 } else if (strcmp(mc_name,"substr")==0||strcmp(mc_name,"substring")==0) {
                     int64_t st2=0, en2=(int64_t)slen;
                     if(mc_argc>=1&&VAL_TAG(mc_args[0])==XS_INT) st2=VAL_INT(mc_args[0]);
@@ -5188,10 +5379,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if(idx<0) idx+=slen;
                     if(idx<0) idx=0;
                     if(idx>(int64_t)slen) idx=(int64_t)slen;
-                    Value *arr=xs_array_new();
-                    char *a=xs_malloc((size_t)idx+1); memcpy(a,s,(size_t)idx); a[idx]='\0';
-                    Value *va=xs_str(a); free(a); array_push(arr->arr,va); value_decref(va);
-                    Value *vb=xs_str(s+idx); array_push(arr->arr,vb); value_decref(vb);
+                    Value *arr=xs_tuple_new();
+                    array_take(arr->arr,xs_str_n(s,(size_t)idx));
+                    array_take(arr->arr,xs_str(s+idx));
                     mc_result=arr;
                 } else if (strcmp(mc_name,"to_chars")==0) {
                     Value *arr=xs_array_new();
@@ -5199,7 +5389,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result=arr;
                 } else if (strcmp(mc_name,"to_bytes")==0) {
                     Value *arr=xs_array_new();
-                    for(int j=0;j<slen;j++) array_push(arr->arr,xs_int((unsigned char)s[j]));
+                    for(int j=0;j<slen;j++) array_take(arr->arr, xs_int((unsigned char)s[j]));
                     mc_result=arr;
                 } else if (strcmp(mc_name,"length")==0) {
                     mc_result=xs_int(slen);
@@ -5294,17 +5484,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     int base=(mc_argc>=1&&VAL_TAG(mc_args[0])==XS_INT)?(int)VAL_INT(mc_args[0]):10;
                     mc_result=xs_int((int64_t)strtoll(s,NULL,base));
                 } else if (strcmp(mc_name,"from_chars")==0) {
-                    /* join chars into string: just return self if called on a string */
-                    mc_result=value_incref(mc_obj);
+                    mc_result=(mc_argc>=1&&VAL_TAG(mc_args[0])==XS_ARRAY)
+                        ? xs_str_from_chars(mc_args[0]->arr) : xs_str("");
                 } else if (strcmp(mc_name,"is_a")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_STR) {
                     mc_result=xs_bool(strcmp(mc_args[0]->s,"str")==0||strcmp(mc_args[0]->s,"String")==0);
                 } else { mc_result=value_incref(XS_NULL_VAL); mc_unknown=1; }
             }
             else if (VAL_TAG(mc_obj)==XS_ARRAY||VAL_TAG(mc_obj)==XS_TUPLE) {
-                if (strcmp(mc_name,"len")==0||strcmp(mc_name,"size")==0)
+              mc_array_methods:
+                if (strcmp(mc_name,"len")==0||strcmp(mc_name,"size")==0||strcmp(mc_name,"length")==0)
                     mc_result=xs_int(mc_obj->arr->len);
                 else if (strcmp(mc_name,"push")==0||strcmp(mc_name,"append")==0) {
-                    for(int j=0;j<mc_argc;j++) array_push(mc_obj->arr,value_incref(mc_args[j]));
+                    for(int j=0;j<mc_argc;j++) array_push(mc_obj->arr, mc_args[j]);
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"pop")==0) {
                     if(mc_obj->arr->len>0){
@@ -5317,15 +5508,15 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result=mc_obj->arr->len>0?value_incref(mc_obj->arr->items[mc_obj->arr->len-1]):value_incref(XS_NULL_VAL);
                 else if (strcmp(mc_name,"tail")==0) {
                     Value *r=xs_array_new();
-                    for(int j=1;j<mc_obj->arr->len;j++) array_push(r->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int j=1;j<mc_obj->arr->len;j++) array_push(r->arr, mc_obj->arr->items[j]);
                     mc_result=r;
                 } else if (strcmp(mc_name,"init")==0) {
                     Value *r=xs_array_new();
-                    for(int j=0;j+1<mc_obj->arr->len;j++) array_push(r->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int j=0;j+1<mc_obj->arr->len;j++) array_push(r->arr, mc_obj->arr->items[j]);
                     mc_result=r;
                 } else if (strcmp(mc_name,"clone")==0||strcmp(mc_name,"copy")==0) {
                     Value *r=xs_array_new();
-                    for(int j=0;j<mc_obj->arr->len;j++) array_push(r->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int j=0;j<mc_obj->arr->len;j++) array_push(r->arr, mc_obj->arr->items[j]);
                     mc_result=r;
                 }
                 else if (strcmp(mc_name,"get")==0) {
@@ -5392,7 +5583,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     } else mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"unshift")==0) {
                     for(int j=0;j<mc_argc;j++){
-                        array_push(mc_obj->arr, value_incref(XS_NULL_VAL));
+                        array_push(mc_obj->arr, XS_NULL_VAL);
                         for(int k=mc_obj->arr->len-1;k>0;k--) mc_obj->arr->items[k]=mc_obj->arr->items[k-1];
                         mc_obj->arr->items[0]=value_incref(mc_args[j]);
                     }
@@ -5401,7 +5592,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     int64_t pos=VAL_INT(mc_args[0]);
                     if(pos<0) pos=0;
                     if(pos>mc_obj->arr->len) pos=mc_obj->arr->len;
-                    array_push(mc_obj->arr, value_incref(XS_NULL_VAL));
+                    array_push(mc_obj->arr, XS_NULL_VAL);
                     for(int k=mc_obj->arr->len-1;k>(int)pos;k--) mc_obj->arr->items[k]=mc_obj->arr->items[k-1];
                     mc_obj->arr->items[(int)pos]=value_incref(mc_args[1]);
                     mc_result=value_incref(XS_NULL_VAL);
@@ -5423,13 +5614,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if(start<0) start=0;
                     if(end>mc_obj->arr->len) end=mc_obj->arr->len;
                     Value *arr=xs_array_new();
-                    for(int64_t j=start;j<end;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int64_t j=start;j<end;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     mc_result=arr;
                 } else if (strcmp(mc_name,"concat")==0&&mc_argc>=1) {
                     Value *arr=xs_array_new();
-                    for(int j=0;j<mc_obj->arr->len;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int j=0;j<mc_obj->arr->len;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     for(int a2=0;a2<mc_argc;a2++){
-                        if(VAL_TAG(mc_args[a2])==XS_ARRAY) for(int j=0;j<mc_args[a2]->arr->len;j++) array_push(arr->arr,value_incref(mc_args[a2]->arr->items[j]));
+                        if(VAL_TAG(mc_args[a2])==XS_ARRAY) for(int j=0;j<mc_args[a2]->arr->len;j++) array_push(arr->arr, mc_args[a2]->arr->items[j]);
                     }
                     mc_result=arr;
                 } else if (strcmp(mc_name,"sort")==0) {
@@ -5477,7 +5668,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     for(int j=0;j<mc_obj->arr->len;j++){
                         Value *elem=mc_obj->arr->items[j];
                         Value *r=vm_invoke(vm,pred,&elem,1);
-                        if(value_truthy(r)) array_push(arr->arr,value_incref(elem));
+                        if(value_truthy(r)) array_push(arr->arr, elem);
                         value_decref(r);
                     }
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
@@ -5488,7 +5679,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     for(int j=0;j<mc_obj->arr->len;j++){
                         Value *elem=mc_obj->arr->items[j];
                         Value *r=vm_invoke(vm,fn,&elem,1);
-                        array_push(arr->arr,r?r:value_incref(XS_NULL_VAL));
+                        array_take(arr->arr,r?r:value_incref(XS_NULL_VAL));
                     }
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
                     mc_result=arr;
@@ -5615,7 +5806,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     for (int j = 0; j + wn <= mc_obj->arr->len; j++) {
                         Value *win = xs_array_new();
                         for (int k = 0; k < wn; k++)
-                            array_push(win->arr, value_incref(mc_obj->arr->items[j + k]));
+                            array_push(win->arr, mc_obj->arr->items[j + k]);
                         array_push(res->arr, win);
                     }
                     mc_result = res;
@@ -5623,8 +5814,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *res = xs_array_new();
                     for (int j = 0; j + 1 < mc_obj->arr->len; j++) {
                         Value *t = xs_tuple_new();
-                        array_push(t->arr, value_incref(mc_obj->arr->items[j]));
-                        array_push(t->arr, value_incref(mc_obj->arr->items[j + 1]));
+                        array_push(t->arr, mc_obj->arr->items[j]);
+                        array_push(t->arr, mc_obj->arr->items[j + 1]);
                         array_push(res->arr, t);
                     }
                     mc_result = res;
@@ -5657,7 +5848,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *arr = xs_array_new();
                     for (int rep = 0; rep < n; rep++)
                         for (int j = 0; j < mc_obj->arr->len; j++)
-                            array_push(arr->arr, value_incref(mc_obj->arr->items[j]));
+                            array_push(arr->arr, mc_obj->arr->items[j]);
                     mc_result = arr;
                 } else if (strcmp(mc_name,"count_by")==0 && mc_argc >= 1) {
                     Value *res = xs_map_new();
@@ -5686,8 +5877,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *arr=xs_array_new();
                     for(int j=0;j<mc_obj->arr->len;j++){
                         Value *pair=xs_tuple_new();
-                        array_push(pair->arr,xs_int(j));
-                        array_push(pair->arr,value_incref(mc_obj->arr->items[j]));
+                        array_take(pair->arr, xs_int(j));
+                        array_push(pair->arr, mc_obj->arr->items[j]);
                         array_push(arr->arr,pair);
                     }
                     mc_result=arr;
@@ -5696,8 +5887,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     for(int j=0;j<mc_obj->arr->len;j++){
                         if(VAL_TAG(mc_obj->arr->items[j])==XS_ARRAY){
                             for(int k=0;k<mc_obj->arr->items[j]->arr->len;k++)
-                                array_push(arr->arr,value_incref(mc_obj->arr->items[j]->arr->items[k]));
-                        } else array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                                array_push(arr->arr, mc_obj->arr->items[j]->arr->items[k]);
+                        } else array_push(arr->arr, mc_obj->arr->items[j]);
                     }
                     mc_result=arr;
                 } else if (strcmp(mc_name,"step")==0||strcmp(mc_name,"stride")==0) {
@@ -5710,7 +5901,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     } else {
                         Value *arr=xs_array_new();
                         for(int j=0;j<mc_obj->arr->len;j+=(int)n)
-                            array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                            array_push(arr->arr, mc_obj->arr->items[j]);
                         mc_result=arr;
                     }
                 } else if (strcmp(mc_name,"chunks")==0) {
@@ -5725,7 +5916,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         for(int j=0;j<mc_obj->arr->len;j+=(int)sz){
                             Value *chunk=xs_array_new();
                             int end=j+(int)sz; if(end>mc_obj->arr->len) end=mc_obj->arr->len;
-                            for(int k=j;k<end;k++) array_push(chunk->arr,value_incref(mc_obj->arr->items[k]));
+                            for(int k=j;k<end;k++) array_push(chunk->arr, mc_obj->arr->items[k]);
                             array_push(arr->arr,chunk);
                         }
                         mc_result=arr;
@@ -5735,7 +5926,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     for(int j=0;j<mc_obj->arr->len;j++){
                         int dup=0;
                         for(int k=0;k<arr->arr->len;k++) if(value_equal(mc_obj->arr->items[j],arr->arr->items[k])){dup=1;break;}
-                        if(!dup) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                        if(!dup) array_push(arr->arr, mc_obj->arr->items[j]);
                     }
                     mc_result=arr;
                 } else if (strcmp(mc_name,"is_empty")==0) {
@@ -5753,13 +5944,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     int64_t n2=VAL_INT(mc_args[0]); if(n2<0) n2=0;
                     if(n2>mc_obj->arr->len) n2=mc_obj->arr->len;
                     Value *arr=xs_array_new();
-                    for(int64_t j=0;j<n2;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int64_t j=0;j<n2;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     mc_result=arr;
                 } else if (strcmp(mc_name,"drop")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_INT) {
                     int64_t n2=VAL_INT(mc_args[0]); if(n2<0) n2=0;
                     if(n2>mc_obj->arr->len) n2=mc_obj->arr->len;
                     Value *arr=xs_array_new();
-                    for(int64_t j=n2;j<mc_obj->arr->len;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int64_t j=n2;j<mc_obj->arr->len;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     mc_result=arr;
                 } else if (strcmp(mc_name,"take_while")==0&&mc_argc>=1) {
                     Value *arr=xs_array_new();
@@ -5767,7 +5958,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         Value *r=vm_invoke(vm,mc_args[0],&mc_obj->arr->items[j],1);
                         int ok=value_truthy(r); value_decref(r);
                         if(!ok) break;
-                        array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                        array_push(arr->arr, mc_obj->arr->items[j]);
                     }
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
                     mc_result=arr;
@@ -5779,7 +5970,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                             Value *r=vm_invoke(vm,mc_args[0],&mc_obj->arr->items[j],1);
                             dropping=value_truthy(r); value_decref(r);
                         }
-                        if(!dropping) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                        if(!dropping) array_push(arr->arr, mc_obj->arr->items[j]);
                     }
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
                     mc_result=arr;
@@ -5788,10 +5979,10 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     for(int j=0;j<mc_obj->arr->len;j++){
                         Value *r=vm_invoke(vm,mc_args[0],&mc_obj->arr->items[j],1);
                         if(r&&(VAL_TAG(r)==XS_ARRAY||VAL_TAG(r)==XS_TUPLE)){
-                            for(int k=0;k<r->arr->len;k++) array_push(arr->arr,value_incref(r->arr->items[k]));
+                            for(int k=0;k<r->arr->len;k++) array_push(arr->arr, r->arr->items[k]);
                             value_decref(r);
                         } else if(r) { array_push(arr->arr,r); }
-                        else { array_push(arr->arr,value_incref(XS_NULL_VAL)); }
+                        else { array_push(arr->arr, XS_NULL_VAL); }
                     }
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
                     mc_result=arr;
@@ -5800,8 +5991,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     int n2=mc_obj->arr->len<mc_args[0]->arr->len?mc_obj->arr->len:mc_args[0]->arr->len;
                     for(int j=0;j<n2;j++){
                         Value *pair=xs_tuple_new();
-                        array_push(pair->arr,value_incref(mc_obj->arr->items[j]));
-                        array_push(pair->arr,value_incref(mc_args[0]->arr->items[j]));
+                        array_push(pair->arr, mc_obj->arr->items[j]);
+                        array_push(pair->arr, mc_args[0]->arr->items[j]);
                         array_push(arr->arr,pair);
                     }
                     mc_result=arr;
@@ -5811,7 +6002,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     for(int j=0;j<n2;j++){
                         Value *pair[2]={mc_obj->arr->items[j],mc_args[0]->arr->items[j]};
                         Value *r=vm_invoke(vm,mc_args[1],pair,2);
-                        array_push(arr->arr,r?r:value_incref(XS_NULL_VAL));
+                        array_take(arr->arr,r?r:value_incref(XS_NULL_VAL));
                     }
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
                     mc_result=arr;
@@ -5819,12 +6010,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *yes=xs_array_new(), *no=xs_array_new();
                     for(int j=0;j<mc_obj->arr->len;j++){
                         Value *r=vm_invoke(vm,mc_args[0],&mc_obj->arr->items[j],1);
-                        if(value_truthy(r)) array_push(yes->arr,value_incref(mc_obj->arr->items[j]));
-                        else array_push(no->arr,value_incref(mc_obj->arr->items[j]));
+                        if(value_truthy(r)) array_push(yes->arr, mc_obj->arr->items[j]);
+                        else array_push(no->arr, mc_obj->arr->items[j]);
                         value_decref(r);
                     }
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
-                    Value *parr=xs_array_new();
+                    /* a pair: (matching, the rest) */
+                    Value *parr=xs_tuple_new();
                     array_push(parr->arr,yes); array_push(parr->arr,no);
                     mc_result=parr;
                 } else if (strcmp(mc_name,"group_by")==0&&mc_argc>=1) {
@@ -5835,14 +6027,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         char *ks=value_str(k); value_decref(k);
                         Value *bucket=map_get(m->map,ks);
                         if(!bucket){bucket=xs_array_new();map_set(m->map,ks,bucket);value_decref(bucket);bucket=map_get(m->map,ks);}
-                        array_push(bucket->arr,value_incref(mc_obj->arr->items[j]));
+                        array_push(bucket->arr, mc_obj->arr->items[j]);
                         free(ks);
                     }
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
                     mc_result=m;
                 } else if (strcmp(mc_name,"sort_by")==0&&mc_argc>=1) {
                     Value *arr=xs_array_new();
-                    for(int j=0;j<mc_obj->arr->len;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int j=0;j<mc_obj->arr->len;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     {
                         int slen2=arr->arr->len;
                         Value **skeys=(Value**)xs_malloc(sizeof(Value*)*(size_t)(slen2>0?slen2:1));
@@ -5890,14 +6082,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *arr=xs_array_new();
                     for(int j=0;j<mc_obj->arr->len;j++){
                         if(j==0||!value_equal(mc_obj->arr->items[j],mc_obj->arr->items[j-1]))
-                            array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                            array_push(arr->arr, mc_obj->arr->items[j]);
                     }
                     mc_result=arr;
                 } else if (strcmp(mc_name,"intersperse")==0&&mc_argc>=1) {
                     Value *arr=xs_array_new();
                     for(int j=0;j<mc_obj->arr->len;j++){
-                        if(j>0) array_push(arr->arr,value_incref(mc_args[0]));
-                        array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                        if(j>0) array_push(arr->arr, mc_args[0]);
+                        array_push(arr->arr, mc_obj->arr->items[j]);
                     }
                     mc_result=arr;
                 } else if (strcmp(mc_name,"window")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_INT) {
@@ -5905,7 +6097,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if(n2>0){
                         for(int j=0;j<=mc_obj->arr->len-(int)n2;j++){
                             Value *win=xs_array_new();
-                            for(int64_t k=0;k<n2;k++) array_push(win->arr,value_incref(mc_obj->arr->items[j+k]));
+                            for(int64_t k=0;k<n2;k++) array_push(win->arr, mc_obj->arr->items[j+k]);
                             array_push(arr->arr,win);
                         }
                     }
@@ -5915,7 +6107,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *arr=xs_array_new();
                     for(int j=0;j<mc_obj->arr->len;){
                         Value *ch=xs_array_new();
-                        for(int64_t k=0;k<n2&&j<mc_obj->arr->len;k++,j++) array_push(ch->arr,value_incref(mc_obj->arr->items[j]));
+                        for(int64_t k=0;k<n2&&j<mc_obj->arr->len;k++,j++) array_push(ch->arr, mc_obj->arr->items[j]);
                         array_push(arr->arr,ch);
                     }
                     mc_result=arr;
@@ -5925,8 +6117,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if(alen>0){
                         int64_t n2=VAL_INT(mc_args[0])%alen;
                         if(n2<0) n2+=alen;
-                        for(int j=(int)n2;j<alen;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
-                        for(int j=0;j<(int)n2;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                        for(int j=(int)n2;j<alen;j++) array_push(arr->arr, mc_obj->arr->items[j]);
+                        for(int j=0;j<(int)n2;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     }
                     mc_result=arr;
                 } else if (strcmp(mc_name,"sample")==0) {
@@ -5934,7 +6126,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if(n2<0) n2=0;
                     if(n2>mc_obj->arr->len) n2=mc_obj->arr->len;
                     Value *arr=xs_array_new();
-                    for(int64_t j=0;j<n2;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int64_t j=0;j<n2;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     mc_result=arr;
                 } else if (strcmp(mc_name,"product")==0) {
                     int64_t pi=1; double pf=1.0; int is_float=0;
@@ -5955,12 +6147,12 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result=m;
                 } else if (strcmp(mc_name,"reversed")==0) {
                     Value *arr=xs_array_new();
-                    for(int j=mc_obj->arr->len-1;j>=0;j--) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int j=mc_obj->arr->len-1;j>=0;j--) array_push(arr->arr, mc_obj->arr->items[j]);
                     mc_result=arr;
                 } else if (strcmp(mc_name,"sorted")==0) {
                     /* Return a sorted copy; optional comparator fn. */
                     Value *arr=xs_array_new();
-                    for(int j=0;j<mc_obj->arr->len;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int j=0;j<mc_obj->arr->len;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     Value *cmp_fn=(mc_argc>=1&&mc_args[0]&&
                                    (VAL_TAG(mc_args[0])==XS_NATIVE||VAL_TAG(mc_args[0])==XS_CLOSURE))
                                   ?mc_args[0]:NULL;
@@ -5995,18 +6187,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     /* scan(init, fn): init first, fn second, matching interpreter */
                     Value *acc=value_incref(mc_args[0]);
                     Value *arr=xs_array_new();
-                    array_push(arr->arr,value_incref(acc));
+                    array_push(arr->arr, acc);
                     for(int j=0;j<mc_obj->arr->len;j++){
                         Value *pair[2]={acc,mc_obj->arr->items[j]};
                         Value *r=vm_invoke(vm,mc_args[1],pair,2);
                         value_decref(acc); acc=r?r:value_incref(XS_NULL_VAL);
-                        array_push(arr->arr,value_incref(acc));
+                        array_push(arr->arr, acc);
                     }
                     value_decref(acc);
                     frame=FRAME; VM_REFRESH_PROTO_LOCALS();
                     mc_result=arr;
                 } else if (strcmp(mc_name,"prepend")==0&&mc_argc>=1) {
-                    array_push(mc_obj->arr,value_incref(XS_NULL_VAL));
+                    array_push(mc_obj->arr, XS_NULL_VAL);
                     for(int k=mc_obj->arr->len-1;k>0;k--) mc_obj->arr->items[k]=mc_obj->arr->items[k-1];
                     mc_obj->arr->items[0]=value_incref(mc_args[0]);
                     mc_result=value_incref(XS_NULL_VAL);
@@ -6015,11 +6207,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_obj->arr->len=0;
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"push_back")==0||strcmp(mc_name,"add")==0) {
-                    for(int j=0;j<mc_argc;j++) array_push(mc_obj->arr,value_incref(mc_args[j]));
+                    for(int j=0;j<mc_argc;j++) array_push(mc_obj->arr, mc_args[j]);
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"push_front")==0) {
                     for(int j=0;j<mc_argc;j++){
-                        array_push(mc_obj->arr,value_incref(XS_NULL_VAL));
+                        array_push(mc_obj->arr, XS_NULL_VAL);
                         for(int k=mc_obj->arr->len-1;k>0;k--) mc_obj->arr->items[k]=mc_obj->arr->items[k-1];
                         mc_obj->arr->items[0]=value_incref(mc_args[j]);
                     }
@@ -6037,7 +6229,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         mc_obj->arr->len--;
                     } else mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"extend")==0&&mc_argc>=1&&(VAL_TAG(mc_args[0])==XS_ARRAY||VAL_TAG(mc_args[0])==XS_TUPLE)) {
-                    for(int j=0;j<mc_args[0]->arr->len;j++) array_push(mc_obj->arr,value_incref(mc_args[0]->arr->items[j]));
+                    for(int j=0;j<mc_args[0]->arr->len;j++) array_push(mc_obj->arr, mc_args[0]->arr->items[j]);
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"shuffle")==0) {
                     int n2=mc_obj->arr->len;
@@ -6050,7 +6242,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     int64_t n2=VAL_INT(mc_args[0]); if(n2<0) n2=0;
                     if(n2>mc_obj->arr->len) n2=mc_obj->arr->len;
                     Value *arr=xs_array_new();
-                    for(int64_t j=n2;j<mc_obj->arr->len;j++) array_push(arr->arr,value_incref(mc_obj->arr->items[j]));
+                    for(int64_t j=n2;j<mc_obj->arr->len;j++) array_push(arr->arr, mc_obj->arr->items[j]);
                     mc_result=arr;
                 } else if (strcmp(mc_name,"to_array")==0) {
                     mc_result=value_incref(mc_obj);
@@ -6132,17 +6324,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     if(VAL_TAG(mc_obj)==XS_INT) mc_result=xs_int(VAL_INT(mc_obj)>0?1:(VAL_INT(mc_obj)<0?-1:0));
                     else mc_result=xs_int(mc_obj->f>0.0?1:(mc_obj->f<0.0?-1:0));
                 } else if (strcmp(mc_name,"clamp")==0&&mc_argc>=2) {
-                    double lo=(VAL_TAG(mc_args[0])==XS_FLOAT)?mc_args[0]->f:(double)VAL_INT(mc_args[0]);
-                    double hi=(VAL_TAG(mc_args[1])==XS_FLOAT)?mc_args[1]->f:(double)VAL_INT(mc_args[1]);
-                    if(VAL_TAG(mc_obj)==XS_INT){
-                        int64_t loi=(int64_t)lo,hii=(int64_t)hi;
-                        int64_t v=VAL_INT(mc_obj)<loi?loi:(VAL_INT(mc_obj)>hii?hii:VAL_INT(mc_obj));
-                        mc_result=xs_int(v);
-                    } else {
-                        double v=num_f<lo?lo:(num_f>hi?hi:num_f);
-                        mc_result=xs_float(v);
-                    }
-                } else if (strcmp(mc_name,"to_str")==0||strcmp(mc_name,"to_string")==0) {
+                    /* the bound itself when out of range, as the operators compare */
+                    if(value_cmp(mc_obj,mc_args[0])<0) mc_result=value_incref(mc_args[0]);
+                    else if(value_cmp(mc_obj,mc_args[1])>0) mc_result=value_incref(mc_args[1]);
+                    else mc_result=value_incref(mc_obj);
+                } else if (strcmp(mc_name,"to_str")==0||strcmp(mc_name,"to_string")==0||strcmp(mc_name,"as_str")==0) {
                     if(VAL_TAG(mc_obj)==XS_BIGINT) {
                         char *s = value_str(mc_obj);
                         mc_result = xs_str(s);
@@ -6157,33 +6343,29 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result = xs_float(num_f);
                 } else if (strcmp(mc_name,"to_int")==0||strcmp(mc_name,"as_int")==0) {
                     mc_result = xs_int(num_i);
-                } else if (strcmp(mc_name,"to_char")==0) {
+                } else if (strcmp(mc_name,"to_char")==0||strcmp(mc_name,"chr")==0) {
                     char buf[2]={(char)(num_i&0xFF),0};
                     mc_result=xs_str(buf);
                 } else if (strcmp(mc_name,"digits")==0) {
                     int64_t n2=VAL_TAG(mc_obj)==XS_INT?VAL_INT(mc_obj):(int64_t)mc_obj->f;
                     if(n2<0) n2=-n2;
                     Value *arr=xs_array_new();
-                    if(n2==0){ array_push(arr->arr,xs_int(0)); }
+                    if(n2==0){ array_take(arr->arr, xs_int(0)); }
                     else {
                         char tmp[32]; int tlen=snprintf(tmp,sizeof(tmp),"%lld",(long long)n2);
-                        for(int j=0;j<tlen;j++) array_push(arr->arr,xs_int(tmp[j]-'0'));
+                        for(int j=0;j<tlen;j++) array_take(arr->arr, xs_int(tmp[j]-'0'));
                     }
                     mc_result=arr;
-                } else if (strcmp(mc_name,"to_hex")==0) {
-                    char buf[32]; snprintf(buf,sizeof(buf),"%llx",(long long)num_i);
-                    mc_result=xs_str(buf);
-                } else if (strcmp(mc_name,"to_oct")==0) {
-                    char buf[32]; snprintf(buf,sizeof(buf),"%llo",(long long)num_i);
-                    mc_result=xs_str(buf);
-                } else if (strcmp(mc_name,"to_bin")==0) {
-                    uint64_t v2=(uint64_t)num_i;
-                    if(v2==0){mc_result=xs_str("0");}
-                    else{
-                        char buf[65]; int pos=64; buf[pos]='\0';
-                        while(v2>0){buf[--pos]=(char)('0'+(v2&1));v2>>=1;}
-                        mc_result=xs_str(buf+pos);
-                    }
+                } else if (strcmp(mc_name,"to_hex")==0||strcmp(mc_name,"to_oct")==0||strcmp(mc_name,"to_bin")==0) {
+                    mc_result=xs_int_radix_str(num_i, mc_name[3]=='h'?16:mc_name[3]=='o'?8:2);
+                } else if ((strcmp(mc_name,"max")==0||strcmp(mc_name,"min")==0)&&mc_argc>=1) {
+                    int c=value_cmp(mc_obj,mc_args[0]);
+                    int keep=mc_name[1]=='a'?c>=0:c<=0;
+                    mc_result=value_incref(keep?mc_obj:mc_args[0]);
+                } else if (strcmp(mc_name,"pow")==0&&mc_argc>=1) {
+                    mc_result=xs_numeric_pow(mc_obj,mc_args[0]);
+                } else if (strcmp(mc_name,"sqrt")==0) {
+                    mc_result=xs_float(sqrt(num_f));
                 } else if (strcmp(mc_name,"is_a")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_STR) {
                     int match=(VAL_TAG(mc_obj)==XS_INT&&(strcmp(mc_args[0]->s,"int")==0||strcmp(mc_args[0]->s,"Int")==0))||
                               (VAL_TAG(mc_obj)==XS_FLOAT&&(strcmp(mc_args[0]->s,"float")==0||strcmp(mc_args[0]->s,"Float")==0));
@@ -6193,9 +6375,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             }
             else if (VAL_TAG(mc_obj) == XS_RANGE && mc_obj->range) {
                 XSRange *rr = mc_obj->range;
-                int64_t len = rr->inclusive ? (rr->end - rr->start + 1)
-                                            : (rr->end - rr->start);
-                if (len < 0) len = 0;
+                int64_t len = range_count(rr);
                 if (strcmp(mc_name,"len")==0 || strcmp(mc_name,"size")==0)
                     mc_result = xs_int(len);
                 else if (strcmp(mc_name,"start")==0)
@@ -6204,32 +6384,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     mc_result = xs_int(rr->end);
                 else if (strcmp(mc_name,"is_empty")==0)
                     mc_result = xs_bool(len == 0);
-                else if (strcmp(mc_name,"contains")==0 && mc_argc>=1 && VAL_TAG(mc_args[0])==XS_INT) {
-                    int64_t v = VAL_INT(mc_args[0]);
-                    int ok = rr->inclusive
-                        ? (v >= rr->start && v <= rr->end)
-                        : (v >= rr->start && v <  rr->end);
-                    mc_result = xs_bool(ok);
+                else if (strcmp(mc_name,"contains")==0 && mc_argc>=1) {
+                    mc_result = xs_bool(VAL_TAG(mc_args[0])==XS_INT && range_has(rr, VAL_INT(mc_args[0])));
                 }
                 else if (strcmp(mc_name,"to_array")==0 || strcmp(mc_name,"collect")==0) {
-                    Value *arr = xs_array_new();
-                    int64_t step = rr->step ? rr->step : 1;
-                    if (step > 0) {
-                        int64_t stop = rr->inclusive ? rr->end + 1 : rr->end;
-                        for (int64_t v = rr->start; v < stop; v += step) {
-                            Value *iv = xs_int(v);
-                            array_push(arr->arr, iv);
-                            value_decref(iv);
-                        }
-                    } else if (step < 0) {
-                        int64_t stop = rr->inclusive ? rr->end - 1 : rr->end;
-                        for (int64_t v = rr->start; v > stop; v += step) {
-                            Value *iv = xs_int(v);
-                            array_push(arr->arr, iv);
-                            value_decref(iv);
-                        }
-                    }
-                    mc_result = arr;
+                    mc_result = range_to_array(rr);
                 }
                 else if (strcmp(mc_name,"step")==0) {
                     if (mc_argc>=1 && VAL_TAG(mc_args[0])==XS_INT) {
@@ -6239,7 +6398,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         mc_result = r2;
                     } else mc_result = xs_int(rr->step ? rr->step : 1);
                 }
-                else { mc_result = value_incref(XS_NULL_VAL); mc_unknown=1; }
+                else {
+                    /* the rest work on the values, as an array's do */
+                    Value *arr = range_to_array(rr);
+                    vm->sp[-mc_argc - 1] = arr;
+                    value_decref(mc_obj);
+                    mc_obj = arr;
+                    goto mc_array_methods;
+                }
             }
             else if (VAL_TAG(mc_obj) == XS_REGEX && mc_obj->s) {
                 /* Regex methods: .test/.is_match, .match/.find, .replace,
@@ -6408,6 +6574,23 @@ static int vm_dispatch(VM *vm, int stop_frame) {
            VAL_INT anyway, so `1 | 2.5` mixed in the float's bits and
            `0xFF & true` quietly gave 1. */
 #define VM_BITWISE_INTS(A, B, OPS) \
+            if ((VAL_TAG(A) == XS_BIGINT || VAL_TAG(B) == XS_BIGINT) && \
+                (VAL_IS_INT(A) || VAL_TAG(A) == XS_BIGINT) && \
+                (VAL_IS_INT(B) || VAL_TAG(B) == XS_BIGINT)) { \
+                if ((OPS)[0] == '<' || (OPS)[0] == '>') { \
+                    if (VAL_TAG(B) == XS_BIGINT || VAL_INT(B) < 0) { \
+                        xs_runtime_error(vm_current_span(vm), "ValueError", NULL, \
+                            VAL_TAG(B) == XS_BIGINT ? "shift count too large" \
+                                                    : "shift count cannot be negative"); \
+                        value_decref(A); value_decref(B); \
+                        PUSH(value_incref(XS_NULL_VAL)); \
+                        break; \
+                    } \
+                } \
+                PUSH(xs_numeric_bitop(A, B, OPS)); \
+                value_decref(A); value_decref(B); \
+                break; \
+            } \
             if (!VAL_IS_INT(A) || !VAL_IS_INT(B)) { \
                 xs_runtime_error(vm_current_span(vm), "type mismatch", NULL, \
                     "operator '" OPS "' is not defined for %s and %s", \
@@ -6421,6 +6604,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         case OP_BXOR: { Value *b=POP(),*a=POP(); VM_BITWISE_INTS(a, b, "^"); PUSH(xs_int(VAL_INT(a) ^ VAL_INT(b))); value_decref(a);value_decref(b); break; }
         case OP_BNOT: {
             Value *a=POP();
+            if (VAL_TAG(a) == XS_BIGINT) { PUSH(xs_numeric_bnot(a)); value_decref(a); break; }
             if (!VAL_IS_INT(a)) {
                 xs_runtime_error(vm_current_span(vm), "type mismatch", NULL,
                     "operator '~' is not defined for %s", value_type_str(a));
@@ -6441,23 +6625,17 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 PUSH(value_incref(XS_NULL_VAL));
                 break;
             }
-            if (n2 >= 64) {
-                /* Result is logically 0 (or overflowed bigint); avoid
-                   the C-undefined `<< 64+` and just emit 0. */
-                value_decref(a); value_decref(b);
-                PUSH(xs_int(0));
-                break;
-            }
             int64_t av = VAL_INT(a);
             /* Detect signed overflow before doing the shift; promote to
-               bigint when the result wouldn't fit in i64. */
-            if (n2 > 0 && (av >> (63 - n2)) != 0 && (av >> (63 - n2)) != -1) {
+               bigint when the result wouldn't fit in i64 (a count of 64
+               or more always outgrows it, unless a is 0). */
+            if (av != 0 && (n2 >= 64 || (n2 > 0 && (av >> (63 - n2)) != 0 && (av >> (63 - n2)) != -1))) {
                 XSBigInt *bi = bigint_from_i64(av);
                 XSBigInt *out = bigint_shl(bi, (int)n2);
                 bigint_free(bi);
                 PUSH(xs_bigint_val(out));
             } else {
-                PUSH(xs_int(av << n2));
+                PUSH(xs_int(n2 >= 64 ? 0 : av << n2));
             }
             value_decref(a); value_decref(b); break;
         }
@@ -6720,13 +6898,18 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                      * the arm body performs persist past resume. */
                     EffectCont *cur = &vm->eff_stack[vm->eff_stack_count++];
                     cur->frame_count = vm->frame_count;
+                    /* the frames above the handler's move into the
+                       snapshot (the live stack drops them below) */
+                    cur->handler_frame = fi;
+                    cur->owns_frames = 1;
                     if (cur->frames_cap < vm->frame_count) {
-                        cur->frames_cap = vm->frame_count;
                         cur->frames = realloc(cur->frames,
-                            (size_t)cur->frames_cap * sizeof(CallFrame));
+                            (size_t)vm->frame_count * sizeof(CallFrame));
+                        memset(cur->frames + cur->frames_cap, 0,
+                               (size_t)(vm->frame_count - cur->frames_cap) * sizeof(CallFrame));
+                        cur->frames_cap = vm->frame_count;
                     }
-                    memcpy(cur->frames, vm->frames,
-                           sizeof(CallFrame) * (size_t)vm->frame_count);
+                    frames_copy(cur->frames, vm->frames, vm->frame_count);
                     /* Now consume the try entry from the live frames. */
                     cf->try_depth--;
                     cur->sp_off = (int)(vm->sp - vm->stack);
@@ -6755,6 +6938,12 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     vm->eff_cont = *cur;
                     vm->eff_cont.frames = NULL;
                     vm->eff_cont.frames_cap = 0;
+                    vm->eff_cont.arm_frames = NULL;
+                    vm->eff_cont.arm_frames_cap = 0;
+                    vm->eff_cont.arm_frame_count = 0;
+                    vm->eff_cont.arm_stack_snapshot = NULL;
+                    vm->eff_cont.arm_snapshot_len = 0;
+                    vm->eff_cont.arm_snapshot_cap = 0;
                     vm->eff_cont.stack_snapshot = NULL;
                     vm->eff_cont.snapshot_cap = 0;
                     vm->eff_cont.snapshot_len = 0;
@@ -6814,12 +7003,13 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (!cur->in_resume) {
                     cur->arm_frame_count = vm->frame_count;
                     if (cur->arm_frames_cap < vm->frame_count) {
-                        cur->arm_frames_cap = vm->frame_count;
                         cur->arm_frames = realloc(cur->arm_frames,
-                            (size_t)cur->arm_frames_cap * sizeof(CallFrame));
+                            (size_t)vm->frame_count * sizeof(CallFrame));
+                        memset(cur->arm_frames + cur->arm_frames_cap, 0,
+                               (size_t)(vm->frame_count - cur->arm_frames_cap) * sizeof(CallFrame));
+                        cur->arm_frames_cap = vm->frame_count;
                     }
-                    memcpy(cur->arm_frames, vm->frames,
-                           sizeof(CallFrame) * (size_t)vm->frame_count);
+                    frames_copy(cur->arm_frames, vm->frames, vm->frame_count);
                     cur->arm_sp_off = (int)(vm->sp - vm->stack);
                     /* Capture the in-handle slice [arm_local_base,
                      * arm_sp_off) -- arm-state and body-inside-handle
@@ -6847,28 +7037,22 @@ static int vm_dispatch(VM *vm, int stop_frame) {
 
                 /* Restore body frames + stack slice. */
                 if (vm->frames_cap < cur->frame_count) {
-                    vm->frames_cap = cur->frame_count;
                     vm->frames = realloc(vm->frames,
-                        (size_t)vm->frames_cap * sizeof(CallFrame));
+                        (size_t)cur->frame_count * sizeof(CallFrame));
+                    memset(vm->frames + vm->frames_cap, 0,
+                           (size_t)(cur->frame_count - vm->frames_cap) * sizeof(CallFrame));
+                    vm->frames_cap = cur->frame_count;
                 }
-                memcpy(vm->frames, cur->frames,
-                       sizeof(CallFrame) * (size_t)cur->frame_count);
+                frames_copy(vm->frames, cur->frames, cur->frame_count);
                 vm->frame_count = cur->frame_count;
+                eff_frames_ref(vm->frames, cur->handler_frame + 1, cur->frame_count, +1);
 
                 int lo = cur->stack_top_off;
                 int hi = cur->sp_off;
                 if (lo < 0) lo = 0;
                 if (hi < lo) hi = lo;
-                if (cur->stack_snapshot) {
-                    for (int si = 0; si < cur->snapshot_len; si++) {
-                        Value *prev = vm->stack[lo + si];
-                        Value *snap = cur->stack_snapshot[si];
-                        Value *next = snap ? value_incref(snap) : NULL;
-                        if (prev && prev != next) value_decref(prev);
-                        vm->stack[lo + si] = next;
-                    }
-                }
-                vm->sp = vm->stack + hi;
+                eff_stack_restore(vm, lo, cur->stack_snapshot,
+                                  cur->stack_snapshot ? cur->snapshot_len : 0, hi);
                 frame = FRAME; VM_REFRESH_PROTO_LOCALS();
 
                 PUSH(resume_val);
@@ -6901,25 +7085,19 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     body_val = value_incref(XS_NULL_VAL);
                 }
                 if (vm->frames_cap < cur->arm_frame_count) {
-                    vm->frames_cap = cur->arm_frame_count;
                     vm->frames = realloc(vm->frames,
-                        (size_t)vm->frames_cap * sizeof(CallFrame));
+                        (size_t)cur->arm_frame_count * sizeof(CallFrame));
+                    memset(vm->frames + vm->frames_cap, 0,
+                           (size_t)(cur->arm_frame_count - vm->frames_cap) * sizeof(CallFrame));
+                    vm->frames_cap = cur->arm_frame_count;
                 }
-                memcpy(vm->frames, cur->arm_frames,
-                       sizeof(CallFrame) * (size_t)cur->arm_frame_count);
+                frames_copy(vm->frames, cur->arm_frames, cur->arm_frame_count);
                 vm->frame_count = cur->arm_frame_count;
                 int lo = cur->arm_local_base;
                 if (lo < 0) lo = 0;
-                if (cur->arm_stack_snapshot) {
-                    for (int si = 0; si < cur->arm_snapshot_len; si++) {
-                        Value *prev = vm->stack[lo + si];
-                        Value *snap = cur->arm_stack_snapshot[si];
-                        Value *next = snap ? value_incref(snap) : NULL;
-                        if (prev && prev != next) value_decref(prev);
-                        vm->stack[lo + si] = next;
-                    }
-                }
-                vm->sp = vm->stack + cur->arm_sp_off;
+                eff_stack_restore(vm, lo, cur->arm_stack_snapshot,
+                                  cur->arm_stack_snapshot ? cur->arm_snapshot_len : 0,
+                                  cur->arm_sp_off);
                 frame = FRAME; VM_REFRESH_PROTO_LOCALS();
                 cur->in_resume = 0;
                 PUSH(body_val);
@@ -6960,25 +7138,21 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 EffectCont *outer = &vm->eff_stack[oj];
                 if (!outer->valid || !outer->in_resume) continue;
                 if (vm->frames_cap < outer->arm_frame_count) {
-                    vm->frames_cap = outer->arm_frame_count;
                     vm->frames = realloc(vm->frames,
-                        (size_t)vm->frames_cap * sizeof(CallFrame));
+                        (size_t)outer->arm_frame_count * sizeof(CallFrame));
+                    memset(vm->frames + vm->frames_cap, 0,
+                           (size_t)(outer->arm_frame_count - vm->frames_cap) * sizeof(CallFrame));
+                    vm->frames_cap = outer->arm_frame_count;
                 }
-                memcpy(vm->frames, outer->arm_frames,
-                       sizeof(CallFrame) * (size_t)outer->arm_frame_count);
+                frames_copy(vm->frames, outer->arm_frames, outer->arm_frame_count);
                 vm->frame_count = outer->arm_frame_count;
                 int lo_o = outer->arm_local_base;
                 if (lo_o < 0) lo_o = 0;
-                if (outer->arm_stack_snapshot) {
-                    for (int si = 0; si < outer->arm_snapshot_len; si++) {
-                        Value *prev = vm->stack[lo_o + si];
-                        Value *snap = outer->arm_stack_snapshot[si];
-                        Value *next = snap ? value_incref(snap) : NULL;
-                        if (prev && prev != next) value_decref(prev);
-                        vm->stack[lo_o + si] = next;
-                    }
-                }
-                vm->sp = vm->stack + outer->arm_sp_off;
+                /* slots above the live top were released already; only
+                   the live ones give up their values */
+                eff_stack_restore(vm, lo_o, outer->arm_stack_snapshot,
+                                  outer->arm_stack_snapshot ? outer->arm_snapshot_len : 0,
+                                  outer->arm_sp_off);
                 frame = FRAME; VM_REFRESH_PROTO_LOCALS();
                 outer->in_resume = 0;
                 PUSH(trailing);
@@ -7116,28 +7290,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
         case OP_YIELD: {
             Value *val = POP();
-            if (frame->is_generator && frame->yield_arr) {
-                /* Eager accumulation: the VM has no real coroutine path
-                   yet, so the body runs to completion and every yield
-                   lands in this array. Cap at 1M values so an infinite
-                   `while true { yield ... }` produces an actionable
-                   error instead of OOM-killing the process. The interp
-                   spawns a real worker thread per generator (channel
-                   handoff via xs_spawn_generator) and stays lazy --
-                   point users there until the VM grows the same path. */
-                if (frame->yield_arr->arr->len >= 1000000) {
-                    value_decref(val);
-                    fprintf(stderr,
-                        "xs: error: generator yielded > 1M values; "
-                        "the bytecode VM materialises generators eagerly. "
-                        "Re-run with --interp for lazy yield/resume, "
-                        "or break out before the cap.\n");
-                    extern int g_xs_runtime_error_count;
-                    g_xs_runtime_error_count++;
-                    return 1;
-                }
-                array_push(frame->yield_arr->arr, val);
-                frame->yield_index++;
+            if (frame->is_generator) {
+                /* a generator's frame: stop here and hand the value to
+                   whoever resumed it; the next resume carries on after */
+                vm->gen_yield_val = val;
+                return 0;
             } else {
                 Value *result = xs_map_new();
                 { Value *dv = value_incref(XS_FALSE_VAL); map_set(result->map, "done", dv); value_decref(dv); }
@@ -7407,14 +7564,41 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         case OP_DEFER_PUSH: {
             /* A=1: the defer body is a closure on the stack */
             Value *dfn = INSTR_A(instr) ? POP() : NULL;
-            if (frame->defer_depth < VM_DEFER_MAX) {
-                DeferEntry *e = &frame->defer_stack[frame->defer_depth++];
+            if (frame->defer_depth >= VM_DEFER_MAX + frame->defer_extra_cap) {
+                int ncap = frame->defer_extra_cap ? frame->defer_extra_cap * 2 : VM_DEFER_MAX;
+                frame->defer_extra = xs_realloc(frame->defer_extra, (size_t)ncap * sizeof(DeferEntry));
+                frame->defer_extra_cap = ncap;
+            }
+            {
+                DeferEntry *e = defer_at(frame, frame->defer_depth++);
                 e->defer_ip = frame->ip; /* ip already advanced past DEFER_PUSH */
                 e->fn = dfn;
-            } else if (dfn) {
-                value_decref(dfn);
             }
             frame->ip += INSTR_sBx(instr);
+            break;
+        }
+        case OP_EQ_STRICT: {
+            Value *b = POP(), *a = POP();
+            int eq = VAL_TAG(a) == VAL_TAG(b) && value_equal(a, b);
+            value_decref(a); value_decref(b);
+            PUSH(value_incref(eq ? XS_TRUE_VAL : XS_FALSE_VAL));
+            break;
+        }
+        case OP_IN_RANGE: {
+            Value *hi = POP(), *lo = POP(), *v = POP();
+            int in = value_in_range(v, VAL_TAG(lo) == XS_NULL ? NULL : lo,
+                                    VAL_TAG(hi) == XS_NULL ? NULL : hi, INSTR_A(instr));
+            value_decref(hi); value_decref(lo); value_decref(v);
+            PUSH(value_incref(in ? XS_TRUE_VAL : XS_FALSE_VAL));
+            break;
+        }
+        case OP_ARG_GIVEN: {
+            int pi = (int)INSTR_A(instr);
+            uint64_t ag = frame->args_given;
+            int given = !(ag >> 63) ? (uint64_t)pi < ag
+                      : pi < 63 ? (int)((ag >> pi) & 1)
+                      : VAL_TAG(frame->base[pi]) != XS_NULL;
+            PUSH(value_incref(given ? XS_TRUE_VAL : XS_FALSE_VAL));
             break;
         }
         case OP_DEFER_RUN: {
@@ -7818,21 +8002,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         // --- membership/type
         case OP_IN: {
             Value *right = POP(), *left = POP();
-            int found = 0;
-            if (VAL_TAG(right) == XS_ARRAY) {
-                for (int j = 0; j < right->arr->len; j++)
-                    if (value_equal(left, right->arr->items[j])) { found = 1; break; }
-            } else if (VAL_TAG(right) == XS_MAP || VAL_TAG(right) == XS_MODULE) {
-                if (VAL_TAG(left) == XS_STR) found = map_has(right->map, left->s);
-            } else if (VAL_TAG(right) == XS_STR && VAL_TAG(left) == XS_STR) {
-                found = strstr(right->s, left->s) != NULL;
-            } else if (VAL_TAG(right) == XS_RANGE) {
-                if (VAL_TAG(left) == XS_INT) {
-                    int64_t v = VAL_INT(left);
-                    found = v >= right->range->start &&
-                            (right->range->inclusive ? v <= right->range->end : v < right->range->end);
-                }
-            }
+            int found = value_in(right, left);
             value_decref(left); value_decref(right);
             PUSH(xs_bool(found));
             break;
@@ -8114,8 +8284,8 @@ Value *vm_concat_fast(Value *a, Value *b) {
         Value *r = xs_array_new();
         int alen = a->arr ? a->arr->len : 0;
         int blen = b->arr ? b->arr->len : 0;
-        for (int k = 0; k < alen; k++) array_push(r->arr, value_incref(a->arr->items[k]));
-        for (int k = 0; k < blen; k++) array_push(r->arr, value_incref(b->arr->items[k]));
+        for (int k = 0; k < alen; k++) array_push(r->arr, a->arr->items[k]);
+        for (int k = 0; k < blen; k++) array_push(r->arr, b->arr->items[k]);
         value_decref(a); value_decref(b);
         return r;
     }
@@ -8143,35 +8313,29 @@ Value *vm_iter_get_fast(Value *iter, Value *idx, int want_pairs) {
             ? value_incref(iter->arr->items[i])
             : value_incref(XS_NULL_VAL);
     } else if (VAL_TAG(iter) == XS_STR) {
-        const char *s = iter->s;
-        int64_t slen = (int64_t)strlen(s);
-        if (i >= 0 && i < slen) {
-            char buf[2] = { s[i], 0 };
-            r = xs_str(buf);
-        } else {
-            r = value_incref(XS_NULL_VAL);
-        }
+        r = iter_str_char(iter->s, i);
     } else if (VAL_TAG(iter) == XS_RANGE && iter->range) {
         int64_t start = iter->range->start;
         int64_t step  = iter->range->step ? iter->range->step : 1;
         r = xs_int(start + i * step);
-    } else if (VAL_TAG(iter) == XS_MAP && iter->map &&
-               map_get_lit(iter->map, "__type") &&
-               VAL_TAG(map_get_lit(iter->map, "__type")) == XS_STR &&
-               strcmp(map_get_lit(iter->map, "__type")->s, "generator") == 0) {
-        /* Generator: index into the materialised yields array. */
-        Value *yields = map_get_lit(iter->map, "_yields");
-        if (yields && VAL_TAG(yields) == XS_ARRAY &&
-            i >= 0 && i < yields->arr->len)
-            r = value_incref(yields->arr->items[i]);
-        else
-            r = value_incref(XS_NULL_VAL);
+    } else if (VAL_TAG(iter) == XS_MAP && is_generator_val(iter)) {
+        /* NULL ends the loop, as for a closed channel */
+        r = iter_next_generator(iter, idx);
+        if (!r) return NULL;
     } else if (VAL_TAG(iter) == XS_MAP && iter->map &&
                map_get_lit(iter->map, "_chan_id") &&
                VAL_TAG(map_get_lit(iter->map, "_chan_id")) == XS_INT) {
-        /* Channel: drain the next buffered value -- ignore idx. */
-        extern Value *xs_chan_try_recv(Value *);
-        r = xs_chan_try_recv(iter);
+        /* Channel: wait for the next value like OP_ITER_GET does. Once
+           it's closed and drained, NULL tells the compiled loop to leave
+           through the instruction's exit offset. */
+        extern Value *xs_chan_recv(Value *, struct Interp *);
+        r = xs_chan_recv(iter, NULL);
+        if (!r || VAL_TAG(r) == XS_NULL) {
+            if (r) value_decref(r);
+            value_decref(idx);
+            value_decref(iter);
+            return NULL;
+        }
     } else if ((VAL_TAG(iter) == XS_MAP || VAL_TAG(iter) == XS_MODULE)
                && iter->map) {
         /* Generic map iteration: i-th inserted key (m->order), optionally
@@ -8186,8 +8350,7 @@ Value *vm_iter_get_fast(Value *iter, Value *idx, int want_pairs) {
                     Value *ks = xs_str(iter->map->keys[j]);
                     Value *vv = iter->map->vals[j];
                     array_push(r->arr, ks);
-                    array_push(r->arr, vv ? value_incref(vv)
-                                          : value_incref(XS_NULL_VAL));
+                    array_push(r->arr, vv ? vv : XS_NULL_VAL);
                     value_decref(ks);
                 } else {
                     value_decref(r);
@@ -8348,6 +8511,7 @@ int vm_call_closure_fast(VM *vm, int argc) {
     frame->try_depth        = 0;
     frame->defer_depth      = 0;
     frame->defer_return_ip  = NULL;
+    frame->args_given       = ~0ULL;
     frame->is_generator     = 0;
     frame->yield_arr        = NULL;
     frame->yield_index      = 0;
@@ -8412,7 +8576,7 @@ int vm_method_call_fast(VM *vm, int argc) {
              strcmp(name, "push") == 0) ||
             (name[0] == 'a' && strcmp(name, "append") == 0)) {
             for (int j = 0; j < argc; j++)
-                array_push(obj->arr, value_incref(args[j]));
+                array_push(obj->arr, args[j]);
             r = value_incref(XS_NULL_VAL);
         } else if (argc == 0 && name[0] == 'l' && strcmp(name, "len") == 0) {
             r = xs_int(obj->arr->len);
@@ -8432,14 +8596,13 @@ int vm_method_call_fast(VM *vm, int argc) {
                Non-array args get dropped, mirroring the slow-path. */
             Value *out = xs_array_new();
             for (int j = 0; j < obj->arr->len; j++)
-                array_push(out->arr, value_incref(obj->arr->items[j]));
+                array_push(out->arr, obj->arr->items[j]);
             for (int a2 = 0; a2 < argc; a2++) {
                 /* match the slow path: only XS_ARRAY contributes;
                    tuple args go through the slow path's null-fallback. */
                 if (VAL_TAG(args[a2]) == XS_ARRAY) {
                     for (int j = 0; j < args[a2]->arr->len; j++)
-                        array_push(out->arr,
-                                   value_incref(args[a2]->arr->items[j]));
+                        array_push(out->arr, args[a2]->arr->items[j]);
                 }
             }
             r = out;
@@ -8565,6 +8728,7 @@ int vm_run_with(VM *vm, XSProto *proto, int (*entry)(VM *)) {
     frame->ip          = proto->chunk.code;
     frame->base        = vm->sp;
     frame->try_depth   = 0;
+    frame->args_given  = ~0ULL;
     for (int i = 0; i < proto->nlocals; i++) PUSH(xs_null());
 
     return entry(vm);

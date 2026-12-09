@@ -106,7 +106,7 @@ static int cmp_by_start(const void *a, const void *b) {
 IRAlloc *ralow_alloc(IRFunc *f) {
     IRAlloc *a = xs_malloc(sizeof *a);
     a->reg   = xs_malloc((size_t)f->n_vregs * sizeof(int8_t));
-    a->spill = xs_malloc((size_t)f->n_vregs * sizeof(int8_t));
+    a->spill = xs_malloc((size_t)f->n_vregs * sizeof(int));
     for (int i = 0; i < f->n_vregs; i++) { a->reg[i] = -1; a->spill[i] = -1; }
     a->n_spill_slots = 0;
 
@@ -177,12 +177,12 @@ IRAlloc *ralow_alloc(IRFunc *f) {
                 IRVReg evicted = active[worst].vreg;
                 int phys = active_phys[worst];
                 a->reg[evicted] = -1;
-                a->spill[evicted] = (int8_t)a->n_spill_slots++;
+                a->spill[evicted] = a->n_spill_slots++;
                 a->reg[cur.vreg] = (int8_t)phys;
                 active[worst] = cur;
                 active_phys[worst] = (int8_t)phys;
             } else {
-                a->spill[cur.vreg] = (int8_t)a->n_spill_slots++;
+                a->spill[cur.vreg] = a->n_spill_slots++;
             }
         }
     }

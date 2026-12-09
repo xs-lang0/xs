@@ -194,7 +194,7 @@ Value *node_to_xs_map(Node *n) {
         Value *params = xs_array_new();
         for (int j = 0; j < n->lambda.params.len; j++) {
             Param *pm = &n->lambda.params.items[j];
-            array_push(params->arr, xs_str(pm->name ? pm->name : "_"));
+            array_take(params->arr, xs_str(pm->name ? pm->name : "_"));
         }
         map_set(m->map, "params", params);
         map_set(m->map, "body", node_to_xs_map(n->lambda.body));
@@ -205,7 +205,7 @@ Value *node_to_xs_map(Node *n) {
         Value *params = xs_array_new();
         for (int j = 0; j < n->fn_decl.params.len; j++) {
             Param *pm = &n->fn_decl.params.items[j];
-            array_push(params->arr, xs_str(pm->name ? pm->name : "_"));
+            array_take(params->arr, xs_str(pm->name ? pm->name : "_"));
         }
         map_set(m->map, "params", params);
         map_set(m->map, "body", node_to_xs_map(n->fn_decl.body));

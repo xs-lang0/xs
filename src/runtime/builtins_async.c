@@ -88,7 +88,7 @@ Value *native_channel_recv_pair(Interp *ig, Value **a, int n) {
     }
     Value *t = xs_tuple_new();
     array_push(t->arr, v);
-    array_push(t->arr, ok ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
+    array_push(t->arr, ok ? XS_TRUE_VAL : XS_FALSE_VAL);
     return t;
 }
 

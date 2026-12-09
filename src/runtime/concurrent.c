@@ -139,7 +139,14 @@ static void *thread_entry(void *arg_) {
     ig->cf.signal = 0;
     ig->cf.value  = NULL;
 
+    /* an error in the body belongs to whoever awaits the task: raise
+       it as a throw (as inside a try) rather than report it here */
+    extern __thread int g_xs_in_try;
+    extern __thread Value *g_xs_pending_throw;
+    g_xs_in_try++;
     Value *r = call_value(ig, t->closure, NULL, 0, "spawn");
+    g_xs_in_try--;
+    if (g_xs_pending_throw) { value_decref(g_xs_pending_throw); g_xs_pending_throw = NULL; }
     int errored = (ig->cf.signal == CF_THROW || ig->cf.signal == CF_ERROR
                    || ig->cf.signal == CF_PANIC);
     /* Hand the captured throw value off to the task record so a
@@ -275,6 +282,29 @@ void xs_drain_interp_tasks(void) {
         xs_mutex_unlock(&pending->mu);
         xs_gil_acquire();
     }
+    /* an error no await picked up is reported once, and fails the run */
+    xs_mutex_lock(&g_tasks_mu);
+    for (ThreadTask *t = g_tasks_head; t; t = t->next) {
+        xs_mutex_lock(&t->mu);
+        if (t->errored && t->error) {
+            const char *msg = NULL;
+            if (VAL_TAG(t->error) == XS_STR) msg = t->error->s;
+            else if (VAL_TAG(t->error) == XS_MAP) {
+                Value *m = map_get(t->error->map, "message");
+                if (m && VAL_TAG(m) == XS_STR) msg = m->s;
+            }
+            char *s = msg ? NULL : value_str(t->error);
+            fprintf(stderr, "uncaught in spawn: %s\n", msg ? msg : s);
+            free(s);
+            extern int g_xs_runtime_error_count;
+            g_xs_runtime_error_count++;
+            value_decref(t->error);
+            t->error = NULL;
+            t->errored = 0;
+        }
+        xs_mutex_unlock(&t->mu);
+    }
+    xs_mutex_unlock(&g_tasks_mu);
 }
 
 /* --- channels backed by mutex+condvar -------------------------------- */

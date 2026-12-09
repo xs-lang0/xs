@@ -571,47 +571,56 @@ XSBigInt *bigint_pow(const XSBigInt *base, int64_t exp) {
 
 /* bitwise: negative bigints just return zero for now */
 
-XSBigInt *bigint_and(const XSBigInt *a, const XSBigInt *b) {
-    if (a->sign || b->sign) return bigint_from_i64(0);
-    int len = (a->len < b->len) ? a->len : b->len;
-    if (len == 0) return bigint_from_i64(0);
+/* & | ^ as on two's complement numbers of unlimited width: both sides
+   are sign-extended to a limb past the longer one, combined, and read
+   back (a set top bit is a negative result) */
+static uint32_t *bigint_twos(const XSBigInt *a, int len) {
+    uint32_t *w = (uint32_t *)xs_calloc((size_t)len, sizeof(uint32_t));
+    for (int i = 0; i < a->len && i < len; i++) w[i] = a->limbs[i];
+    if (a->sign) {
+        /* -m is ~(m - 1): invert, then add one */
+        uint64_t carry = 1;
+        for (int i = 0; i < len; i++) {
+            uint64_t v = (uint64_t)(uint32_t)~w[i] + carry;
+            w[i] = (uint32_t)v;
+            carry = v >> 32;
+        }
+    }
+    return w;
+}
+
+static XSBigInt *bigint_from_twos(uint32_t *w, int len) {
+    int neg = len > 0 && (w[len - 1] & 0x80000000u);
+    if (neg) {
+        uint64_t carry = 1;
+        for (int i = 0; i < len; i++) {
+            uint64_t v = (uint64_t)(uint32_t)~w[i] + carry;
+            w[i] = (uint32_t)v;
+            carry = v >> 32;
+        }
+    }
     XSBigInt *r = bigint_alloc(len);
+    memcpy(r->limbs, w, (size_t)len * sizeof(uint32_t));
     r->len = len;
+    r->sign = neg;
+    bigint_normalize(r);
+    return r;
+}
+
+static XSBigInt *bigint_bitop(const XSBigInt *a, const XSBigInt *b, char op) {
+    int len = (a->len > b->len ? a->len : b->len) + 1;
+    uint32_t *x = bigint_twos(a, len), *y = bigint_twos(b, len);
     for (int i = 0; i < len; i++)
-        r->limbs[i] = a->limbs[i] & b->limbs[i];
-    bigint_normalize(r);
+        x[i] = op == '&' ? (x[i] & y[i]) : op == '|' ? (x[i] | y[i]) : (x[i] ^ y[i]);
+    XSBigInt *r = bigint_from_twos(x, len);
+    free(x);
+    free(y);
     return r;
 }
 
-XSBigInt *bigint_or(const XSBigInt *a, const XSBigInt *b) {
-    if (a->sign || b->sign) return bigint_from_i64(0);
-    int len = (a->len > b->len) ? a->len : b->len;
-    if (len == 0) return bigint_from_i64(0);
-    XSBigInt *r = bigint_alloc(len);
-    r->len = len;
-    for (int i = 0; i < len; i++) {
-        uint32_t va = (i < a->len) ? a->limbs[i] : 0;
-        uint32_t vb = (i < b->len) ? b->limbs[i] : 0;
-        r->limbs[i] = va | vb;
-    }
-    bigint_normalize(r);
-    return r;
-}
-
-XSBigInt *bigint_xor(const XSBigInt *a, const XSBigInt *b) {
-    if (a->sign || b->sign) return bigint_from_i64(0);
-    int len = (a->len > b->len) ? a->len : b->len;
-    if (len == 0) return bigint_from_i64(0);
-    XSBigInt *r = bigint_alloc(len);
-    r->len = len;
-    for (int i = 0; i < len; i++) {
-        uint32_t va = (i < a->len) ? a->limbs[i] : 0;
-        uint32_t vb = (i < b->len) ? b->limbs[i] : 0;
-        r->limbs[i] = va ^ vb;
-    }
-    bigint_normalize(r);
-    return r;
-}
+XSBigInt *bigint_and(const XSBigInt *a, const XSBigInt *b) { return bigint_bitop(a, b, '&'); }
+XSBigInt *bigint_or(const XSBigInt *a, const XSBigInt *b)  { return bigint_bitop(a, b, '|'); }
+XSBigInt *bigint_xor(const XSBigInt *a, const XSBigInt *b) { return bigint_bitop(a, b, '^'); }
 
 XSBigInt *bigint_shl(const XSBigInt *a, int64_t shift) {
     if (shift < 0) return bigint_shr(a, -shift);
@@ -980,6 +989,34 @@ Value *xs_numeric_pow(Value *a, Value *b) {
     }
     XSBigInt *r = bigint_pow(ba, exp_val);
     bigint_free(ba);
+    return xs_bigint_val(r);
+}
+
+/* & | ^ << >> where an operand is a big int (both ints, else the
+   caller's type error); a shift count past 64 bits is the caller's
+   business too, as a plain int */
+Value *xs_numeric_bitop(Value *a, Value *b, const char *op) {
+    if (op[0] == '<' || op[0] == '>') {
+        int64_t n = VAL_TAG(b) == XS_INT ? VAL_INT(b) : 0;
+        XSBigInt *ba = val_to_bigint(a);
+        XSBigInt *r = op[0] == '<' ? bigint_shl(ba, n) : bigint_shr(ba, n);
+        bigint_free(ba);
+        return xs_bigint_val(r);
+    }
+    XSBigInt *ba = val_to_bigint(a), *bb = val_to_bigint(b);
+    XSBigInt *r = bigint_bitop(ba, bb, op[0]);
+    bigint_free(ba);
+    bigint_free(bb);
+    return xs_bigint_val(r);
+}
+
+/* ~a for a big int: -a - 1 */
+Value *xs_numeric_bnot(Value *a) {
+    XSBigInt *ba = val_to_bigint(a);
+    XSBigInt *one = bigint_from_i64(1);
+    XSBigInt *n = bigint_neg(ba);
+    XSBigInt *r = bigint_sub(n, one);
+    bigint_free(ba); bigint_free(one); bigint_free(n);
     return xs_bigint_val(r);
 }
 

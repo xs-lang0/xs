@@ -25,7 +25,8 @@ XSC_ENABLE_DAP     ?= 1
 STRIP_FLAG = -s
 ifeq ($(OS),Windows_NT)
   CFLAGS  += -D__USE_MINGW_ANSI_STDIO=1 -D_WIN32 -D_FILE_OFFSET_BITS=64
-  LDFLAGS += -lws2_32 -lpsapi -static
+  # a 256 MB main stack, reserved (deep nesting recurses; see main.c)
+  LDFLAGS += -lws2_32 -lpsapi -static -Wl,--stack,268435456
   TARGET  = xs.exe
 else
   UNAME := $(shell uname -s)
@@ -45,8 +46,10 @@ else
     LDFLAGS += -ldl
   endif
   ifeq ($(UNAME),Darwin)
-    # macOS: no -ldl needed (dlopen is in libc); Apple ld rejects -s
+    # macOS: no -ldl needed (dlopen is in libc); Apple ld rejects -s.
+    # A 256 MB main stack (deep nesting recurses; see main.c).
     CFLAGS += -Wno-unused-command-line-argument
+    LDFLAGS += -Wl,-stack_size,0x10000000
     STRIP_FLAG =
   endif
   TARGET = xs

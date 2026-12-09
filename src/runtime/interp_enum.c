@@ -29,7 +29,7 @@ static Value *enum_ctor_fn(Interp *interp, Value **args, int argc, int slot) {
     en->arr_data  = array_new();
     en->refcount  = 1;
     for (int k = 0; k < argc; k++)
-        array_push(en->arr_data, value_incref(args[k]));
+        array_push(en->arr_data, args[k]);
     Value *ev = xs_calloc(1, sizeof(Value));
     ev->tag = XS_ENUM_VAL; ev->refcount = 1; ev->en = en;
     return ev;
