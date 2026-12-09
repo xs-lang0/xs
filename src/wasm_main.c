@@ -11,6 +11,7 @@
 #include "core/ast.h"
 #include "core/lexer.h"
 #include "core/parser.h"
+#include "diagnostic/diagnostic.h"
 #include "runtime/interp.h"
 #include "runtime/error.h"
 #include "semantic/sema.h"
@@ -89,14 +90,20 @@ int main(int argc, char **argv) {
     lexer_init(&lex, src, filename);
     lexer_tokenize(&lex);
 
+    DiagContext *dctx = diag_context_new();
+    diag_context_add_source(dctx, filename, src);
     Parser p;
     parser_init(&p, &lex.tokens, filename);
+    p.diag = dctx;
     Node *program = parser_parse(&p);
 
     if (p.had_error) {
+        diag_render_all(dctx);
+        diag_context_free(dctx);
         free(src);
         return 1;
     }
+    diag_context_free(dctx);
 
     if (check_only) {
         /* semantic analysis */

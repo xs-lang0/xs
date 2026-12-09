@@ -139,7 +139,7 @@ jobs:
           pass=0; fail=0
           for f in tests/conformance/*.xs; do
               name=$(basename "$f" .xs)
-              out=$(wasmtime run --dir . xs.wasm -- --interp "$f" 2>&1); rc=$?
+              rc=0; out=$(wasmtime run --dir . xs.wasm -- --interp "$f" 2>&1) || rc=$?
               if [ $rc -eq 0 ] && echo "$out" | grep -q "CONFORMANCE OK"; then
                   pass=$((pass + 1))
                   echo "  ok    $name (wasm)"
@@ -153,10 +153,18 @@ jobs:
           [ $fail -eq 0 ]
       - name: Regression corpus through wasm
         run: |
-          pass=0; fail=0
+          # `-- skip-backend: xs.wasm (why)` in a test's first lines
+          # skips it here: no threads under wasi, and a wasm engine's
+          # call stack is a fraction of a native one
+          pass=0; fail=0; skip=0
           for f in tests/regression/*.xs; do
               name=$(basename "$f" .xs)
-              out=$(wasmtime run --dir . xs.wasm -- --interp "$f" 2>&1); rc=$?
+              if head -5 "$f" | grep -q "^-- skip-backend:.*xs\.wasm"; then
+                  skip=$((skip + 1))
+                  echo "  skip  $name (wasm)"
+                  continue
+              fi
+              rc=0; out=$(wasmtime run --dir . xs.wasm -- --interp "$f" 2>&1) || rc=$?
               if [ $rc -eq 0 ]; then
                   pass=$((pass + 1))
                   echo "  ok    $name (wasm)"
@@ -166,7 +174,7 @@ jobs:
                   echo "$out" | sed 's/^/        /'
               fi
           done
-          echo "[wasm-regression] $pass passed, $fail failed"
+          echo "[wasm-regression] $pass passed, $fail failed, $skip skipped"
           [ $fail -eq 0 ]
 
   release:

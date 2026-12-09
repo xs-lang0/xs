@@ -20,7 +20,7 @@ c.send(4); c.send(5)
 c.close()
 assert_eq(total(c), 9)
 
-let w = channel(1)
+let w = channel()
 let t = spawn { for i in 0..5 { w.send(i) }; w.close() }
 assert_eq([v * 10 for v in w], [0, 10, 20, 30, 40])
 await t

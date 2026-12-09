@@ -474,6 +474,10 @@ WASM_SRCS = src/wasm_main.c \
 WASI_SDK ?= /opt/wasi-sdk
 WASI_CC = $(WASI_SDK)/bin/clang
 WASI_SYSROOT = $(WASI_SDK)/share/wasi-sysroot
+# The C stack lives in linear memory. wasm-ld's default is 64 KB, put
+# after the data, so a deep parse ran off it into the globals and the
+# heap. 8 MB, first in memory, so running off it is a clean trap.
+WASM_STACK = -Wl,-z,stack-size=8388608 -Wl,--stack-first
 
 WASM_FLAGS = -O2 -std=c11 -Isrc \
              --target=wasm32-wasi \
@@ -492,7 +496,7 @@ WASM_FLAGS = -O2 -std=c11 -Isrc \
              -Wno-int-conversion
 
 wasm:
-	$(WASI_CC) $(WASM_FLAGS) -lwasi-emulated-signal -lwasi-emulated-pthread -o xs.wasm $(WASM_SRCS)
+	$(WASI_CC) $(WASM_FLAGS) $(WASM_STACK) -lwasi-emulated-signal -lwasi-emulated-pthread -o xs.wasm $(WASM_SRCS)
 	@echo "built xs.wasm"
 
 # Browser-targeted wasm: strip TLS (no sockets in wasi anyway), SSL engine,
@@ -531,7 +535,7 @@ WASM_BROWSER_FLAGS = -Oz -std=c11 -Isrc \
 
 wasm-browser:
 	$(WASI_CC) $(WASM_BROWSER_FLAGS) \
-	    -Wl,--gc-sections -Wl,--strip-all \
+	    -Wl,--gc-sections -Wl,--strip-all $(WASM_STACK) \
 	    -lwasi-emulated-signal -lwasi-emulated-pthread \
 	    -o xs-browser.wasm $(WASM_BROWSER_SRCS)
 	@echo "built xs-browser.wasm ($$(wc -c < xs-browser.wasm) bytes)"

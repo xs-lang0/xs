@@ -1,3 +1,4 @@
+-- skip-backend: xs.wasm (nests deeper than a wasm engine's call stack allows)
 -- bug109: bigger programs. The VM's compiler kept 256 locals a
 -- function and 256 upvalues; C kept 128 function signatures and
 -- lambdas, 16 captures a closure and 64 try handlers; wasm kept 32

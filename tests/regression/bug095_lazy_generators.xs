@@ -1,6 +1,7 @@
 -- skip-emit: c, wasm
 -- (--emit c and wasm still fill a generator's values up front, so the
 -- endless ones here can't run there; see STATUS.md)
+-- skip-backend: xs.wasm (no threads under wasi, so its generators fill up front too)
 -- bug095: the VM ran a generator's whole body before handing out the
 -- first value, so an endless generator died with "yielded > 1M values"
 -- and a finally in one ran too early. Generators now stop at each

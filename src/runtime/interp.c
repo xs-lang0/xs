@@ -397,8 +397,12 @@ Interp *interp_new(const char *filename) {
        Linux, ASan inflates it heavily). 500 is the sanitiser-safe
        number; release builds tolerate higher but not by enough to
        advertise. Bump XS_MAX_DEPTH if you need more on a non-ASan
-       build. */
+       build. A wasm engine's call stack runs out sooner. */
+#if defined(__wasm__)
+    i->max_depth = 200;
+#else
     i->max_depth = 500;
+#endif
     const char *md = getenv("XS_MAX_DEPTH");
     if (md) {
         int v = atoi(md);
@@ -5790,12 +5794,27 @@ static Value *eval_spawn(Interp *i, Node *n) {
        and return a resolved-future map so `await` sees the result
        directly via the pre-completed path. Loses real concurrency
        but matches the observable semantics for sequential
-       await-all patterns. */
+       await-all patterns. An error in the body is kept in the future
+       and raised by `await`, as with a real task. */
+    extern __thread int g_xs_in_try;
+    extern __thread Value *g_xs_pending_throw;
+    g_xs_in_try++;
     Value *res = call_value(i, v, NULL, 0, "spawn");
+    g_xs_in_try--;
+    if (g_xs_pending_throw) { value_decref(g_xs_pending_throw); g_xs_pending_throw = NULL; }
     value_decref(v);
     Value *fut = xs_map_new();
-    Value *status_v = xs_str("done");
+    int errored = i->cf.signal == CF_THROW || i->cf.signal == CF_ERROR
+                  || i->cf.signal == CF_PANIC;
+    Value *status_v = xs_str(errored ? "error" : "done");
     map_set(fut->map, "_status", status_v); value_decref(status_v);
+    if (errored) {
+        Value *err = i->cf.value ? i->cf.value : value_incref(XS_NULL_VAL);
+        i->cf.signal = 0;
+        i->cf.value = NULL;
+        map_set(fut->map, "_error", err);
+        value_decref(err);
+    }
     map_set(fut->map, "_result", res ? res : value_incref(XS_NULL_VAL));
     if (res) value_decref(res);
     return fut;
@@ -6384,6 +6403,15 @@ static Value *eval_await(Interp *i, Node *n) {
             return r;
         }
         Value *status = map_get_lit(v->map, "_status");
+        Value *ferr = map_get_lit(v->map, "_error");
+        if (status && VAL_TAG(status) == XS_STR && strcmp(status->s, "error") == 0 && ferr) {
+            /* a task that already finished by throwing */
+            if (i->cf.value) value_decref(i->cf.value);
+            i->cf.signal = CF_THROW;
+            i->cf.value  = value_incref(ferr);
+            value_decref(v);
+            return value_incref(XS_NULL_VAL);
+        }
         if (status && VAL_TAG(status) == XS_STR && strcmp(status->s, "done") == 0) {
             Value *res = map_get_lit(v->map, "_result");
             Value *ret = res ? value_incref(res) : value_incref(XS_NULL_VAL);

@@ -784,7 +784,7 @@ These flags work with any subcommand or when running scripts directly.
 
 | Variable | Effect |
 |----------|--------|
-| `XS_MAX_DEPTH` | Interpreter call-depth cap (default 500). On overflow the interpreter throws a catchable `StackOverflow`. The VM has its own growable stack and ignores this. |
+| `XS_MAX_DEPTH` | Interpreter call-depth cap (default 500, or 200 in `xs.wasm`). On overflow the interpreter throws a catchable `StackOverflow`. The VM has its own growable stack and ignores this. |
 | `XS_JIT_CMPBR` | Compare+branch fusion peephole; defaults on. Set to `0`, `n`, or `N` to disable. |
 | `XS_JIT_INLINE` | Self-recursive inliner; defaults on. Same disable spelling as above. |
 | `XS_JIT_REFOPT` | Refcount-pair elimination peephole; defaults on. |

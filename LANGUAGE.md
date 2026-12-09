@@ -786,7 +786,8 @@ One exception: a range right after `in` or `not in` is its operand, so
 `x in 0..10` tests the range, as it reads.
 
 Code nested deeper than 30000 levels (parentheses, blocks, a run of one
-operator) is a parse error rather than a crash.
+operator) is a parse error rather than a crash. A wasm engine gives
+`xs.wasm` far less stack, so there the limit is 1000 levels.
 
 ---
 
@@ -1389,7 +1390,7 @@ for x in count_up(5) {
 
 Generators pause at each `yield` and resume when the next value is requested, so one can be endless: take what you need with `.next()` or `break` out of the loop. They work with `for..in` loops, spreads (`[...g]`), comprehensions and `.collect()`, which run them to the end. A `finally` or `defer` inside a generator runs when the generator does, not when it's made.
 
-On `--emit c` and `--emit wasm` a generator's values are worked out in full when it's created, so an endless one doesn't finish there.
+On `--emit c`, on `--emit wasm` and in the `xs.wasm` runtime (which has no threads to pause one on) a generator's values are worked out in full when it's created, so an endless one doesn't finish there.
 
 ---
 
@@ -2258,7 +2259,9 @@ structured-concurrency cleanup. Bytecode execution is GIL-serialized
 so two pure-compute spawns trade off rather than running on different
 cores at once, but blocking calls (`time.sleep`, channel `send` / `recv`,
 `io` reads) release the GIL so a sibling actually runs while one is
-waiting.
+waiting. `xs.wasm` has no threads, so there the block runs to the end
+before `spawn` returns; `await` still gives its value or raises its
+error.
 
 ```xs
 var done = false

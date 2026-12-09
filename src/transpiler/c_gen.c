@@ -8627,6 +8627,7 @@ char *transpile_c(Node *program, const char *filename) {
         "#include <stdio.h>\n"
         "#include <stdlib.h>\n"
         "#include <string.h>\n"
+        "#include <ctype.h>\n"
         "#include <stdint.h>\n"
         "#include <stdarg.h>\n"
         "#include <math.h>\n"

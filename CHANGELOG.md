@@ -87,6 +87,13 @@ and a long list of crashes, leaks and silent miscompiles went with it.
   parameter could read an outer variable of the same name; a function
   that handled its own effects became a generator; a sum of a few
   thousand terms couldn't be parsed by Node.
+- `xs.wasm` (and the browser build): its C stack was 64 KB and sat
+  after the program's data, so a deep parse wrote over globals and the
+  heap and died as "oom" or a trap; it's 8 MB now, and recursion or
+  nesting past the engine's stack is a catchable `StackOverflow` (200
+  calls deep) or a parse error (1000 levels). Parse errors were never
+  printed there. An error in a spawned task ended the program at
+  `spawn` instead of waiting for `await`.
 - A diagnostic for a long line with many operators hung while
   colouring it.
 - Leaks: `.chars()`, `sorted`, `[v; n]`, `scan` and about 200 other

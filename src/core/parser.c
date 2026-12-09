@@ -564,8 +564,14 @@ static Node *make_block(NodeList stmts, Node *expr, Span span) {
    tree-walker) recurses once per level of nesting, so the parser is
    where deep nesting stops: past XS_MAX_NESTING levels it reports one
    error and skips to the end. Each recursive rule counts a level, and
-   the operator and postfix loops count the chain they build. */
+   the operator and postfix loops count the chain they build. A wasm
+   engine gives the code it runs well under a megabyte of call stack,
+   so there the limit sits below where that runs out. */
+#if defined(__wasm__)
+#define XS_MAX_NESTING 1000
+#else
 #define XS_MAX_NESTING 30000
+#endif
 
 static void nesting_too_deep(Parser *p) {
     if (p->pos < p->ntokens - 1) {
