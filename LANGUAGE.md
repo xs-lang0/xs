@@ -237,7 +237,7 @@ println("\{not interpolated}")    -- {not interpolated}
 
 After the expression, an optional `:spec` controls how the value
 is rendered. Spec syntax follows Python's mini-language:
-`{value:[fill][align][width][,][.prec][type]}`.
+`{value:[fill][align][sign][#][0][width][,][.prec][type]}`.
 
 ```xs
 let pi = 3.14159
@@ -246,17 +246,29 @@ println("{pi:8.2}")               -- "    3.14"
 println("{pi:<8.2}")              -- "3.14    "
 println("{pi:^8.2}")              -- "  3.14  "
 println("{pi:.2%}")               -- 314.16%
+println("{pi:+.1f}")              -- +3.1
 
 let n = 1234567
 println("{n:,}")                  -- 1,234,567
 println("{255:x}")                -- ff
-println("{255:X}")                -- FF
+println("{255:#X}")               -- 0XFF
 println("{8:b}")                  -- 1000
 println("{8:o}")                  -- 10
+println("{3.9:d}")                -- 3
+
+-- scientific and general notation, as C's printf
+println("{n:.2e}")                -- 1.23e+06
+println("{n:g}")                  -- 1.23457e+06
+println("{0.5:g}")                -- 0.5
 
 -- Fill char before the alignment marker
 println("{42:0>5}")               -- 00042
 ```
+
+The types are `f` (fixed), `e` / `E` (scientific), `g` / `G` (the shorter
+of the two, without trailing zeros), `%`, `d`, `x` / `X`, `b` and `o`. A
+precision with no type means fixed for a number and a maximum length for
+anything else. Float output is exact on every backend, past any width.
 
 ### Escape Sequences
 
@@ -346,7 +358,7 @@ form so it's clear at the call site that the operands are strings.
 ## String Methods
 
 ```xs
--- case conversion
+-- case conversion (Unicode letters too: "été".upper() is "ÉTÉ")
 "hello".upper()                  -- "HELLO"
 "HELLO".lower()                  -- "hello"
 "hello world".title()            -- "Hello World"
@@ -417,7 +429,9 @@ form so it's clear at the call site that the operands are strings.
 
 **`.len()` counts codepoints.** For raw byte length use `.bytes().len()`; for ASCII the two are equal.
 
-**String indexing (`s[i]`)** returns a one-byte string. `.bytes()` and `s[i]` work in bytes; `.len()`, `.chars()` and `.char_at()` work in codepoints. Negative indices count from the end. Out-of-bounds returns `null`.
+**String indexing (`s[i]`)** returns a one-byte string. `.bytes()` and `s[i]` work in bytes; `.len()`, `.chars()`, `.char_at()`, a `for` loop over a string, `[...s]` and a comprehension over one all work in codepoints, so `for c in "héy"` gives `"h"`, `"é"`, `"y"`. Negative indices count from the end. Out-of-bounds returns `null`.
+
+`.upper()` and `.lower()` map every character with a simple one-to-one case mapping; a letter whose uppercase is two letters (`ß`) stays as it is.
 
 **Method aliases:**
 - `.find()` / `.index_of()`
@@ -441,11 +455,12 @@ arr[100]                         -- IndexError: out of bounds
 arr.get(100)                     -- null (explicit nullable lookup)
 arr.get(100, "missing")          -- "missing" (default fallback)
 
--- mutating methods (modify in-place, return null)
-arr.push(6)                      -- append element
+-- mutating methods (change the array itself)
+arr.push(6)                      -- append element (returns null)
 arr.pop()                        -- remove and return last element
-arr.reverse()                    -- reverse in-place
-arr.sort()                       -- sort in-place (ascending)
+arr.extend([7, 8])               -- append every element of another array (returns null)
+arr.reverse()                    -- reverse in place, and return the array
+arr.sort()                       -- sort in place (ascending), and return the array
 arr.sort(fn(a, b) { a - b })    -- sort with comparator
 
 -- non-mutating methods (return new values)
@@ -464,6 +479,8 @@ arr.flatten()                    -- flatten one level
 arr.zip([10, 20, 30])            -- [(1, 10), (2, 20), (3, 30)]
 arr.enumerate()                  -- [(0, 1), (1, 2), (2, 3), ...]
 arr.step(2)                      -- every n-th element (alias: stride)
+[1, 1, 2, 1].dedup()             -- [1, 2, 1] (drops repeats that follow each other)
+arr.partition(fn(x) { x > 2 })   -- ([3, 4, 5], [1, 2]): a tuple, matches first
 
 -- higher-order methods
 arr.map(fn(x) { x * 2 })
@@ -491,7 +508,7 @@ let combined = [...arr, 6, 7, 8]
 
 **`reduce` vs `fold`:** Same operation, different argument order. `reduce(fn, init)` puts the function first; `fold(init, fn)` puts the initial value first.
 
-**Mutating vs non-mutating:** `.reverse()` and `.sort()` modify in-place and return `null`. `.reversed()` and `.sorted()` return a new array.
+**Mutating vs non-mutating:** `.reverse()` and `.sort()` change the array and also return it, so `arr.sort().first()` reads naturally; `.reversed()` and `.sorted()` leave it alone and return a new array.
 
 ---
 
@@ -765,6 +782,12 @@ player.score *= 2
 16. Unary: `-` `!` `not` `~` (prefix)
 17. Postfix: `?.` `.` `[]` `()` (access, call)
 
+One exception: a range right after `in` or `not in` is its operand, so
+`x in 0..10` tests the range, as it reads.
+
+Code nested deeper than 30000 levels (parentheses, blocks, a run of one
+operator) is a parse error rather than a crash.
+
 ---
 
 ## Numeric Behavior
@@ -795,14 +818,23 @@ println(7 % (-3))                -- 1   (sign follows 7)
 
 ### Division by Zero
 
-Dividing by zero raises a catchable runtime error:
+Dividing an int by zero raises a catchable runtime error:
 
 ```xs
 try { let d = 10 / 0 } catch e { println(e.kind) }   -- "division by zero"
 try { let m = 10 % 0 } catch e { println(e.kind) }   -- "modulo by zero"
+try { let q = 10 // 0 } catch e { println(e.kind) }  -- "division by zero"
 ```
 
-Guard the divisor or wrap the operation in `try`/`catch`.
+Guard the divisor or wrap the operation in `try`/`catch`. Once a float is
+involved the arithmetic is IEEE 754's instead, and nothing is raised:
+
+```xs
+println(1.0 / 0)                 -- Infinity
+println(-1 // 0.0)               -- -Infinity
+println(5.0 % 0)                 -- NaN
+println(7.5 % 2)                 -- 1.5  (float % is exact, like C's fmod)
+```
 
 ### Float-to-Integer Conversion
 
@@ -1048,6 +1080,11 @@ match url {
 }
 ```
 
+A literal or range pattern only takes a value of its own kind. `1` matches
+the int `1` but not the float `1.0`, though `1 == 1.0` is true; `0` doesn't
+match `null` or `false`; and `2..=5` skips a string or an array instead of
+comparing it with the bounds. Write `1.0` (or `1 | 1.0`) to take the float.
+
 The semantic analyzer checks that `match` covers all cases. A wildcard `_` or variable pattern makes a match exhaustive. For enum matches, the checker verifies all variants are covered.
 
 ---
@@ -1089,6 +1126,9 @@ fn greet(name, greeting = "hello") {
 }
 println(greet("world"))          -- hello, world
 println(greet("world", "hi"))    -- hi, world
+println(greet("world", null))    -- null, world: passing null is passing a value
+fn span(a, b = a + 1) { [a, b] } -- a default can use the parameters before it
+println(span(4))                 -- [4, 5]
 
 -- variadic
 fn sum(...args) {
@@ -1347,7 +1387,9 @@ for x in count_up(5) {
 }
 ```
 
-Generators pause at each `yield` and resume when the next value is requested. They work with `for..in` loops.
+Generators pause at each `yield` and resume when the next value is requested, so one can be endless: take what you need with `.next()` or `break` out of the loop. They work with `for..in` loops, spreads (`[...g]`), comprehensions and `.collect()`, which run them to the end. A `finally` or `defer` inside a generator runs when the generator does, not when it's made.
+
+On `--emit c` and `--emit wasm` a generator's values are worked out in full when it's created, so an endless one doesn't finish there.
 
 ---
 
@@ -1529,6 +1571,10 @@ println(c.y)                    -- 6
 ```
 
 Overloadable operators: `+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `>`, `<=`, `>=`, `++`, `&&`, `||`.
+Compound assignment uses them too: `a += b` is `a = a + b`. A type that
+defines `==` but not `!=` gets the opposite of its `==` for `!=`; without
+either, two values compare field by field. Classes overload the same way,
+with the methods in the class body.
 
 ### Spread / Update Syntax
 
@@ -1996,6 +2042,10 @@ try {
 }
 ```
 
+`finally` runs on every way out of its `try`: falling off the end, `return`,
+`break` and `continue` out of a loop around it, and an error the `catch`
+throws again (the `finally` runs first, then the error goes on).
+
 ### Nested Try/Catch
 
 ```xs
@@ -2069,6 +2119,8 @@ example()
 -- undo step 0
 -- finished: done
 ```
+
+A `defer` belongs to its function, not to the block it's in: one made inside a `try`, a loop or an `if` still waits for the function to return. When an error leaves a function that a `try` further up catches, that function's defers run on the way out, before the `catch`.
 
 A function's defers run after a `return f(...)` call has finished, and before an error (a `throw` or a runtime error such as dividing by zero) leaves the function, whether something further up catches it or not. A `try` only catches what happens inside it: `try { return f() } catch e { ... }` catches errors from `f`. If the right side of `x = f()` throws, `x` keeps its old value.
 
@@ -2166,30 +2218,33 @@ The `handle` form can take a block as the computation (not just a function call)
 
 ### Multi-Shot Resume
 
-`resume` is multi-shot on every backend: an arm body can call it more than once and each invocation re-enters the captured continuation, returning the body's value back into the arm:
+An arm can call `resume` more than once. Each call runs the rest of the
+handle's body with that value and returns what the body ends with; the
+arm's own value is what the whole `handle` gives. A `perform` met while
+resuming goes to the same handler again, so two choices make four runs:
 
 ```xs
 effect Choose { fn pick() }
 
-fn run() {
-    let x = perform Choose.pick()
-    return x
-}
-
-var leaves = []
-handle {
-    let r = run()
-    leaves.push(r)
+let all = handle {
+    let a = perform Choose.pick()
+    let b = perform Choose.pick()
+    "{a}{b}"
 } {
-    Choose.pick() => {
-        resume(1)
-        resume(2)
-    }
+    Choose.pick() => [resume("x"), resume("y")]
 }
-println(leaves)                  -- [1, 2]
+println(all)                     -- [[xx, xy], [yx, yy]]
 ```
 
-The VM and JIT capture a stack snapshot at perform time and replay it for each resume. The interpreter, lacking real continuations, gets the same observable result by re-evaluating the handle body with a per-call perform-override and unwinding the outer body via a delimited `CF_HANDLE_DONE` signal -- only triggered for arms that statically contain more than one resume call, so single-shot bodies keep their original cheap path.
+`resume(v)` reads like a call, so `resume(1) + resume(2)` adds the two
+results; `resume v` without parentheses takes the whole expression after it.
+
+The interpreter, VM, JIT and `--emit js` resume any number of times. The C
+and WebAssembly transpilers can only resume a continuation once, so on
+`--emit c` and `--emit wasm` keep to arms that resume at most once.
+
+An effect the arms don't take goes on to the handles around this one, and
+the body gets that handler's answer.
 
 ---
 
@@ -2519,7 +2574,7 @@ let p2 = Point { ...p, y: 30 }
 
 | Function | Description |
 |----------|-------------|
-| `println(args...)` | Print with newline. Supports `{}` placeholders |
+| `println(args...)` | Print the arguments separated by spaces, then a newline |
 | `print(args...)` | Print without trailing newline |
 | `eprint(args...)` | Print to stderr without newline |
 | `eprintln(args...)` | Print to stderr with newline |
@@ -2527,8 +2582,9 @@ let p2 = Point { ...p, y: 30 }
 | `clear()` | Clear terminal screen |
 
 ```xs
-println("x = {}", 42)           -- x = 42  (positional {} placeholder)
-println("hi", "there")          -- hi there (space-separated if no {})
+let x = 42
+println("x = {x}")              -- x = 42
+println("hi", "there", x)       -- hi there 42
 
 -- read stdin until it runs out
 loop {

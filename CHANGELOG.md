@@ -1,5 +1,98 @@
 # Changelog
 
+## 1.3.2
+
+The same program now gives the same answer on every backend: the VM,
+the JIT and the three transpilers were brought in line with the
+interpreter method by method, pattern by pattern and number by number,
+and a long list of crashes, leaks and silent miscompiles went with it.
+
+### Added
+
+- The transpilers (`--emit js`, `c`, `wasm`) have the interpreter's
+  whole set of string, array, map, number and range methods, its
+  `math` module and its format specs, from one library of xs code they
+  all compile in. On JS and WebAssembly, math functions the target
+  lacks are correctly rounded.
+- Operator methods (`fn +(self, o)`), struct field defaults, `..base`
+  in struct literals and `Type::f()` on functions without `self` work
+  on every transpiler.
+- Format specs take `e` / `E`, `g` / `G` and `d`, and `{x:.3e}` keeps
+  its `e`.
+- `resume` can be called any number of times from one arm on the
+  interpreter, VM, JIT and JS, with `perform`s inside the resumed code
+  going to the same handler. On JS an effect a handle doesn't take
+  goes on to the handles around it.
+
+### Changed
+
+- `print` and `println` print their arguments as they are. The
+  interpreter alone used to read `{}` in the first argument as a
+  placeholder, so `println("{}")` printed an empty line; use `"x =
+  {x}"` or `.format()`.
+- A literal pattern only takes a value of its own kind: `1` no longer
+  matches `1.0` on the VM, C and WebAssembly (the interpreter already
+  worked this way).
+- `!=` on a type that defines `==` but not `!=` is the opposite of its
+  `==` on structs too, as it was on classes.
+- `resume(v)` reads like a call: `resume(1) + resume(2)` adds two
+  resumes instead of resuming with `1 + resume(2)`.
+- A `for` loop over a string, and a comprehension over one, go by
+  character on every backend; the interpreter and the VM went by byte.
+- Methods the interpreter and the VM disagreed on now do the same
+  everywhere: `.dedup()` drops repeats that follow each other,
+  `.extend()` adds to the array it's called on, `.partition()` gives a
+  tuple, `.clamp()` returns the bound as it was given, `.to_hex()` /
+  `.to_oct()` / `.to_bin()` keep their prefix and sign, and
+  `.char_at()` counts characters.
+- Code nested more than 30000 levels deep is a parse error. Below
+  that, everything runs on a large stack, so deep nesting no longer
+  crashes the parser, the compiler or the interpreter.
+
+### Fixed
+
+- JIT: a loop over a channel hung; functions with more than 127
+  spilled values wrote over the C stack.
+- VM: `finally` didn't run on `break`, `continue` or an error rethrown
+  from `catch`; generators ran their whole body up front, so an
+  endless one never returned; a method called with a default left out
+  lost its `self`; range patterns compared any value with their
+  bounds; a function was limited to 256 locals and 64 defers; resuming
+  a continuation more than once freed values twice, and a nested
+  `perform` under a multi-shot resume returned a dangling value.
+- Interpreter: method defaults were null; named arguments that skipped
+  a parameter left it null; a closure made in a comprehension saw the
+  last item; multi-shot arms that built their result in an array or
+  map ran single-shot; a comprehension over a string gave nothing; a
+  map comprehension ran its `for` clauses one after the other instead
+  of nesting them.
+- `2 in 0..3` parsed as `(2 in 0)..3`; `await` on a task that failed
+  returned null instead of raising.
+- C: a function's own variable named like a top-level one wrote the
+  top-level one; a closure captured more than 16 variables wrong; a
+  `defer` made inside a `try` ran when the `try` ended; recursion
+  deeper than 64 `try`s or 256 calls jumped to the wrong handler;
+  programs with more than 128 functions or lambdas didn't compile; a
+  block value with a `let` repeated in a sibling block didn't compile.
+- WebAssembly: a block's variable wrote the top-level one of the same
+  name, and a loop variable stayed visible after its loop; a closure
+  read a top-level variable instead of the parameter it captured; more
+  than 32 captures, 64 struct fields or enum variants, 512 locals or
+  functions, or 4096 strings were dropped silently or broke the
+  module; float `%` and `//` weren't there; a field shared by many
+  struct types made every access test them all.
+- JS: whole floats printed as ints; a float literal past 9e18 was
+  taken for an int; float division, `%` and `//` by zero raised
+  instead of giving infinity or NaN, while int `%` by zero gave NaN; a
+  parameter could read an outer variable of the same name; a function
+  that handled its own effects became a generator; a sum of a few
+  thousand terms couldn't be parsed by Node.
+- A diagnostic for a long line with many operators hung while
+  colouring it.
+- Leaks: `.chars()`, `sorted`, `[v; n]`, `scan` and about 200 other
+  places in the runtime kept an extra reference to every element they
+  put in an array.
+
 ## 1.3.1
 
 Faster on every backend, and kept that way: the interpreter, the VM

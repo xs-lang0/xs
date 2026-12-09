@@ -40,8 +40,8 @@ AST-level runtime hooks. Pass `--interp` to force it.
 | `@[macro]` procedural-macro markers | works |
 | Static purity inference + `__pure?(f)` introspection | works |
 | Decorators (`@on_start`/`@every`/`@cron`/`@watch`/`@once`/`@bench`/...) | works |
-| Algebraic effects: effect/perform/handle/resume (single-shot) | works |
-| Multi-shot effects (resume called more than once) | partial: VM and JIT replay correctly; the tree-walker still returns the resume's first value. Use `--vm` or `--jit` for cartesian-product effect arms. |
+| Algebraic effects: effect/perform/handle/resume | works |
+| Multi-shot effects (resume called more than once, nested performs) | works: the tree-walker re-runs the handle body for each resume, the VM and JIT replay a stack snapshot |
 | Concurrency (spawn, async/await, channels, actors, nurseries) | works |
 | Error handling (try/catch/finally, throw, defer) | works |
 | Result / Option (`Ok` / `Err` / `Some`, their methods, postfix `?`) | works |
@@ -99,7 +99,7 @@ Use `--vm` flag. Full feature parity with the interpreter (except reactive bindi
 | Optional chaining (?.) | works |
 | Range indexing (arr[1..3]) | works |
 | All builtins matching interpreter | works |
-| Growable stack and frames (no fixed limits) | works |
+| Growable stack, frames, locals, upvalues and defers (no fixed limits) | works |
 
 The VM test (`test_vm.xs`) runs through `--vm` automatically from `tests/run.sh`. Every other test also runs under both backends and the two outputs are diffed; a divergence fails the test even if each backend passes on its own. Use `xs build file.xs` to compile, `xs run file.xsc` to execute.
 
@@ -196,6 +196,8 @@ failing test does. `benchmarks/README.md` has the details.
 | Pattern matching (struct shorthand, slice rest, guards) | works |
 | Match by struct type name (`Point { x, y }`) | works (instances tagged with `__type__`) |
 | Closures, nested fn decls, mutable capture | works |
+| Operator methods (`fn +(self, o)`, `==` with its `!=`), struct field defaults, `..base` | works |
+| String / array / map / number / range methods | works: the interpreter's whole set, from a shared library of xs code |
 | Generators (`fn*`, `yield`, `g.next()`) | works (eager array fill) |
 | Async / await / spawn / nursery | works (sequential resolution) |
 | `try` / `catch` as expression, `defer` on throw + return | works |
@@ -205,6 +207,7 @@ failing test does. `benchmarks/README.md` has the details.
 | Stdlib `import` (math/json/fs/time) | works |
 | Algebraic effects (single-shot) | works (setjmp/longjmp; the arms compile to an ordinary closure) |
 | Algebraic effects (multi-shot resume) | not yet (needs delimited continuations) |
+| Large programs (functions, lambdas, captures, try depth, defers, recursion) | works: no fixed tables in the transpiler or the runtime it emits |
 | Plugins | not supported (requires runtime) |
 
 Conformance suite: **18 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT byte-for-byte. The regression corpus passes in full under gcc, clang and MinGW.
@@ -224,14 +227,15 @@ Conformance suite: **18 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT 
 | Match patterns (struct, tuple, slice with rest, OR, guards) | works |
 | `assert_eq` (float comparisons use the same tolerance as the runtime) | works |
 | Cross-file `use "./mod.xs"` (namespace, alias, selective destructure) | works |
-| Algebraic effects (perform/handle, handlers that don't resume) | works |
+| Algebraic effects (perform/handle/resume, multi-shot, effects passed on to outer handles) | works |
 | Top-level `await` (assertion wrappers auto-async-wrap) | works |
 | Generators, including user-defined ones that shadow builtin `range` | works |
 | Ints past 2^53 (BigInt, back to a number when they fit) | works |
 | Result / Option (`Ok` / `Err` / `Some`, methods, postfix `?`) | works |
+| Floats with an integral value | works: a whole float stays a float (`7.0` prints as `7.0`) |
+| String / array / map / number / range methods | works: the interpreter's whole set |
 | Concurrency | partial |
 | Reactive `bind`, wrapping decorators | refused with a clear error |
-| Floats with an integral value | print like ints (`7.0` as `7`): JS has one number type |
 
 Conformance suite: **18 / 18 PASS** under Node, and the regression corpus matches the interpreter.
 
@@ -266,7 +270,9 @@ methods, higher-order array methods (`.map` / `.filter` / `.reduce`
 bits like on the other backends (every operator, exact float
 conversion and printing), Result / Option with `?`, stdlib `import`
 (math / json / fs / time), cross-file `use "..."` with `as` rename and
-selective destructure, reactive `bind` (one-shot, no recompute). A
+selective destructure, reactive `bind` (one-shot, no recompute), the
+interpreter's string / array / map / number methods, operator methods,
+float `%` and `//`, and the full format-spec language. A
 `throw` stops the code after it, unwinds to the nearest `catch` (running
 defers), and when nothing catches it the module prints `uncaught: ...`
 and exits with status 1.
@@ -337,13 +343,20 @@ regression layers under wasmtime.
   the common shortcuts (`\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\b`),
   non-greedy quantifiers, non-capturing groups, and `(?=...)` /
   `(?!...)` lookaheads. No backrefs.
-- `.upper()` / `.lower()` are ASCII-only. Strings are byte-indexed;
-  multi-byte UTF-8 round-trips through everything that doesn't need
-  case mapping.
+- `s[i]` and `.bytes()` index a string by byte; `.len()`, `.chars()`,
+  `for c in s` and everything else go by character.
+- Code nested more than 30000 levels deep is a parse error. Below that
+  the parser, compiler and interpreter run on a large stack, so deep
+  nesting doesn't overflow.
 - Effects on the JS target lower through generator delegation
   (`yield*`); the handle body itself runs inside a `function*()` so
-  bare `yield` no longer escapes the wrapper. `perform` outside a
+  bare `yield` no longer escapes the wrapper. An effect a handle
+  doesn't take goes on to the handles around it, except from inside an
+  arm that resumes in the middle of its body. `perform` outside a
   `handle` is a parse error.
+- `math` functions on `--emit js` and `--emit wasm` that the target
+  lacks come from XS's own correctly rounded versions, so a last digit
+  can differ from the native backends, which use the C library's.
 - Effects on the C target run single-shot via setjmp/longjmp, with the
   handler arms compiled as an ordinary closure so the output builds
   with gcc and clang alike. Multi-shot resume on `--emit c` still needs
