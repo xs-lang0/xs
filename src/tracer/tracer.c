@@ -267,7 +267,9 @@ void tracer_record_call(XSTracer *t, const char *fn, int line) {
     TraceEvent *e = &t->events[t->n_events++];
     e->kind = TRACE_CALL;
     e->timestamp = elapsed_ns(t);
-    e->call.fn = fn;
+    /* names and strings are copied: the function or value they came
+       from can be freed long before the trace is written */
+    e->call.fn = fn ? strdup(fn) : NULL;
     e->call.line = line;
 }
 
@@ -280,7 +282,7 @@ static void extract_value(Value *v, int *tag, int64_t *ival, double *fval, const
     case XS_BOOL:  *ival = VAL_INT(v);  break;
     case XS_FLOAT: *fval = v->f;  break;
     case XS_STR:
-    case XS_CHAR:  *sval = v->s;  break;
+    case XS_CHAR:  *sval = v->s ? strdup(v->s) : NULL;  break;
     case XS_ARRAY:
     case XS_TUPLE:
         if (v->arr) *ival = (int64_t)v->arr->len;
@@ -301,7 +303,7 @@ void tracer_record_return(XSTracer *t, const char *fn, void *retval) {
     TraceEvent *e = &t->events[t->n_events++];
     e->kind = TRACE_RETURN;
     e->timestamp = elapsed_ns(t);
-    e->ret.fn = fn;
+    e->ret.fn = fn ? strdup(fn) : NULL;
     e->ret.deep_json = NULL;
     extract_value((Value *)retval, &e->ret.tag, &e->ret.ival, &e->ret.fval, &e->ret.sval);
     if (t->deep_serialize && retval) {
@@ -317,7 +319,7 @@ void tracer_record_store(XSTracer *t, const char *var, void *val) {
     TraceEvent *e = &t->events[t->n_events++];
     e->kind = TRACE_STORE;
     e->timestamp = elapsed_ns(t);
-    e->store.var = var;
+    e->store.var = var ? strdup(var) : NULL;
     e->store.deep_json = NULL;
     extract_value((Value *)val, &e->store.tag, &e->store.ival, &e->store.fval, &e->store.sval);
     if (t->deep_serialize && val) {
@@ -369,9 +371,9 @@ void tracer_record_provenance(XSTracer *t, const char *var,
     TraceEvent *e = &t->events[t->n_events++];
     e->kind = TRACE_PROVENANCE;
     e->timestamp = elapsed_ns(t);
-    e->prov.var = var;
-    e->prov.origin = origin;
-    e->prov.detail = detail;
+    e->prov.var = var ? strdup(var) : NULL;
+    e->prov.origin = origin ? strdup(origin) : NULL;
+    e->prov.detail = detail ? strdup(detail) : NULL;
     e->prov.line = line;
 }
 
@@ -385,9 +387,9 @@ void tracer_record_provenance_force(XSTracer *t, const char *var,
     TraceEvent *e = &t->events[t->n_events++];
     e->kind = TRACE_PROVENANCE;
     e->timestamp = elapsed_ns(t);
-    e->prov.var = var;
-    e->prov.origin = origin;
-    e->prov.detail = detail;
+    e->prov.var = var ? strdup(var) : NULL;
+    e->prov.origin = origin ? strdup(origin) : NULL;
+    e->prov.detail = detail ? strdup(detail) : NULL;
     e->prov.line = line;
 }
 
@@ -458,12 +460,24 @@ int tracer_flush(XSTracer *t) {
         if (ev->kind == TRACE_IO) {
             free(ev->io.data);
             ev->io.data = NULL;
+        } else if (ev->kind == TRACE_CALL) {
+            free((char *)ev->call.fn);
+            ev->call.fn = NULL;
         } else if (ev->kind == TRACE_RETURN) {
+            free((char *)ev->ret.fn);
+            free((char *)ev->ret.sval);
             free(ev->ret.deep_json);
-            ev->ret.deep_json = NULL;
+            ev->ret.fn = NULL; ev->ret.sval = NULL; ev->ret.deep_json = NULL;
+        } else if (ev->kind == TRACE_PROVENANCE) {
+            free((char *)ev->prov.var);
+            free((char *)ev->prov.origin);
+            free((char *)ev->prov.detail);
+            ev->prov.var = ev->prov.origin = ev->prov.detail = NULL;
         } else if (ev->kind == TRACE_STORE) {
+            free((char *)ev->store.var);
+            free((char *)ev->store.sval);
             free(ev->store.deep_json);
-            ev->store.deep_json = NULL;
+            ev->store.var = NULL; ev->store.sval = NULL; ev->store.deep_json = NULL;
         }
     }
 

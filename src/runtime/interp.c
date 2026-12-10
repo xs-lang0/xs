@@ -530,6 +530,20 @@ static void exit_walk_value(ExitWalk *w, Value *v) {
     }
 }
 
+/* Freeing everything at exit only helps a leak checker: the OS takes the
+   memory back at once either way. So it happens under ASan / LSan, or
+   with XS_FREE_AT_EXIT set (for valgrind), and is skipped otherwise. */
+static int free_at_exit(void) {
+#if defined(__SANITIZE_ADDRESS__)
+    return 1;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+    return 1;
+#endif
+#endif
+    return getenv("XS_FREE_AT_EXIT") != NULL;
+}
+
 static void free_reachable_cycles(Env *root) {
     ExitWalk w = {0};
     exit_walk_env(&w, root);
@@ -567,7 +581,7 @@ void interp_free(Interp *i) {
        closures and their scopes do; the program is over, so empty every
        scope the globals reach to let them all go. Only the main
        interpreter owns them: a spawned one can be sharing its parent's. */
-    if (i == g_current_interp) free_reachable_cycles(i->globals);
+    if (i == g_current_interp && free_at_exit()) free_reachable_cycles(i->globals);
     env_decref(i->env);
     env_decref(i->globals);
     for (int di = 0; di < i->defers.len; di++) env_decref(i->defers.envs[di]);
@@ -5282,6 +5296,18 @@ static Value *eval_binop(Interp *i, Node *n) {
     }
 
     if ((VAL_TAG(left) == XS_STR || VAL_TAG(right) == XS_STR) && op[0]=='+' && op[1]=='\0') {
+        /* A left side nothing else holds (the `a + b` in `a + b + c`) is
+           grown in place: building a string piece by piece then copies
+           it once per piece instead of twice. */
+        if (VAL_TAG(left) == XS_STR && left->refcount == 1 && left->s) {
+            char *rf = NULL;
+            const char *rs = VAL_TAG(right) == XS_STR && right->s ? right->s : (rf = value_str(right));
+            size_t la = strlen(left->s), lb = strlen(rs);
+            left->s = xs_realloc(left->s, la + lb + 1);
+            memcpy(left->s + la, rs, lb + 1);
+            free(rf);
+            result = value_incref(left); goto done;
+        }
         result = xs_str_cat(left, right); goto done;
     }
     if (VAL_TAG(left) == XS_STR) {
