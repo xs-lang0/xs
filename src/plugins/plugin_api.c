@@ -258,8 +258,8 @@ int plugin_register_type(Interp *i, const char *type_name, void *type_info) {
     entry->type_info = type_info;
 
     Value *type_map = xs_map_new();
-    map_set(type_map->map, "__plugin_type", value_incref(xs_str(type_name)));
-    map_set(type_map->map, "name", value_incref(xs_str(type_name)));
+    map_take(type_map->map, "__plugin_type", xs_str(type_name));
+    map_take(type_map->map, "name", xs_str(type_name));
 
     env_define(i->globals, type_name, type_map, 0);
     static int helper_registered = 0;

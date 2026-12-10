@@ -64,10 +64,10 @@ static Value *native_reflect_fields(Interp *ig, Value **a, int n) {
     Value *arr = xs_array_new();
     for (int i = 0; i < klen; i++) {
         XSMap *pair = map_new();
-        map_set(pair, "name", xs_str(keys[i]));
+        map_take(pair, "name", xs_str(keys[i]));
         Value *v = map_get(m, keys[i]);
-        if (v) map_set(pair, "value", value_incref(v));
-        else   map_set(pair, "value", value_incref(XS_NULL_VAL));
+        if (v) map_set(pair, "value", v);
+        else   map_set(pair, "value", XS_NULL_VAL);
         Value *pm = xs_module(pair);
         array_push(arr->arr, pm);
         value_decref(pm);

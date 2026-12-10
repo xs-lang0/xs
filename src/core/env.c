@@ -19,6 +19,16 @@ void env_set_reactive_interp(Interp *interp) {
 static __thread Env *g_env_pool[ENV_POOL_MAX];
 static __thread int  g_env_pool_len = 0;
 
+/* A thread's pool goes when the thread does; one that ends drains it
+   first (the main thread's is still reachable at exit). */
+void env_pool_drain(void) {
+    while (g_env_pool_len > 0) {
+        Env *e = g_env_pool[--g_env_pool_len];
+        free(e->bindings);
+        free(e);
+    }
+}
+
 Env *env_new(Env *parent) {
     Env *e;
     if (g_env_pool_len > 0) {
@@ -34,6 +44,48 @@ Env *env_new(Env *parent) {
     e->parent   = parent ? env_incref(parent) : NULL;
     e->refcount = 1;
     return e;
+}
+
+/* A scope that defines a function holds it, and the function holds the
+   scope: a cycle plain refcounting never frees. When the scope's owner
+   lets go and every reference left is from functions defined right here
+   that nothing but this scope holds, the scope is garbage, so its
+   bindings are dropped to break the cycle. Anything that escaped (a
+   returned closure, one stored in a list or a global) holds an extra
+   reference and keeps the scope as it is. */
+static int env_only_held_by_own_fns(Env *e) {
+    int internal = 0;
+    for (int j = 0; j < e->len; j++) {
+        Value *v = e->bindings[j].value;
+        if (!v || VAL_TAG(v) != XS_FUNC || !v->fn || v->fn->closure != e) continue;
+        int seen = 0, occ = 0;
+        for (int k = 0; k < e->len; k++)
+            if (e->bindings[k].value == v) { occ++; if (k < j) seen = 1; }
+        if (seen) continue;
+        if (v->refcount != occ || v->fn->refcount != 1) return 0;
+        internal++;
+    }
+    return internal > 0 && e->refcount - 1 == internal;
+}
+
+void env_clear_bindings(Env *e) {
+    if (!e) return;
+    /* the values dropped here can hold this scope; keep it alive meanwhile */
+    e->refcount++;
+    int n = e->len;
+    Binding *b = e->bindings;
+    e->len = 0;
+    for (int j = 0; j < n; j++) {
+        free(b[j].name);
+        b[j].name = NULL;
+        value_decref(b[j].value);
+        b[j].value = NULL;
+    }
+    e->refcount--;
+}
+
+void env_release_shared(Env *e) {
+    if (env_only_held_by_own_fns(e)) env_clear_bindings(e);
 }
 
 Env *env_incref(Env *e) {
@@ -73,7 +125,14 @@ static inline uint32_t name_hash(const char *s) {
     return h;
 }
 
-#define SAME_NAME(b, h, name) ((b).hash == (h) && strcmp((b).name, (name)) == 0)
+/* Names are short and the hash has already matched, so a plain loop
+   beats a call to libc's strcmp (whose cost also swings with where the
+   two strings happen to sit in memory). */
+static inline int name_eq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+#define SAME_NAME(b, h, name) ((b).hash == (h) && name_eq((b).name, (name)))
 
 void env_define(Env *e, const char *name, Value *val, int mutable) {
     uint32_t h = name_hash(name);

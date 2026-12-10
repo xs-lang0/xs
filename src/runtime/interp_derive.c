@@ -40,7 +40,7 @@ Value *builtin_clone(Interp *interp, Value **args, int argc) {
         int nk = 0; char **ks = map_keys(self->inst->fields, &nk);
         for (int j = 0; j < nk; j++) {
             Value *fv = map_get(self->inst->fields, ks[j]);
-            if (fv) map_set(inst->fields, ks[j], value_incref(fv));
+            if (fv) map_set(inst->fields, ks[j], fv);
             free(ks[j]);
         }
         free(ks);
@@ -49,7 +49,7 @@ Value *builtin_clone(Interp *interp, Value **args, int argc) {
         int nk = 0; char **ks = map_keys(self->inst->methods, &nk);
         for (int j = 0; j < nk; j++) {
             Value *mv = map_get(self->inst->methods, ks[j]);
-            if (mv) map_set(inst->methods, ks[j], value_incref(mv));
+            if (mv) map_set(inst->methods, ks[j], mv);
             free(ks[j]);
         }
         free(ks);

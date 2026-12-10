@@ -21,6 +21,7 @@ Value *xs_array_new(void);
 Value *xs_tuple_new(void);
 Value *xs_map_new(void);
 Value *xs_func_new(XSFunc *fn);
+Value *xs_func_take(XSFunc *fn);
 Value *xs_native(NativeFn fn);
 Value *xs_range(int64_t start, int64_t end, int inclusive);
 Value *xs_range_step(int64_t start, int64_t end, int inclusive, int64_t step);

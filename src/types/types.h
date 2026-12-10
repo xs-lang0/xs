@@ -25,6 +25,7 @@ typedef struct XsType XsType;
 struct XsType {
     TyKind kind;
     int    is_singleton;
+    int    in_arena;      /* freed with its arena, not by ty_free */
     union {
         struct { XsType *inner; }                             array;
         struct { XsType **elems; int nelems; }                tuple;
@@ -57,6 +58,9 @@ XsType *ty_generic(const char *name);
 int     ty_equal(const XsType *a, const XsType *b);
 char   *ty_to_str(const XsType *t);
 void    ty_free(XsType *t);
+/* types made between these are freed together by the end call */
+void    ty_arena_begin(void);
+void    ty_arena_end(void);
 XsType *ty_from_name(const char *name);
 
 #endif /* TYPES_H */

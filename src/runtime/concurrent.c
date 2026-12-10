@@ -64,6 +64,15 @@ static int          g_tasks_mu_init = 0;
 static ThreadTask  *g_tasks_head    = NULL;
 static int          g_next_task_id  = 1;
 
+/* Generator workers past their last value. The consumer moves on as
+   soon as it sees the end of the stream, while the worker still has the
+   body's closure to let go of; exit waits for those, not for workers
+   parked on a yield nobody will resume. */
+static xs_mutex_t g_gen_mu;
+static xs_cond_t  g_gen_cv;
+static int        g_gen_init = 0;
+static int        g_gen_finishing = 0;
+
 static void tasks_mu_init_once(void) {
     if (g_tasks_mu_init) return;
     xs_mutex_init(&g_tasks_mu);
@@ -181,6 +190,7 @@ static void *thread_entry(void *arg_) {
 
     tls_current_task = NULL;
     tls_self_cancel_ptr = NULL;
+    env_pool_drain();
     xs_gil_release();
     return NULL;
 }
@@ -263,7 +273,21 @@ Value *xs_await_task_ex(int task_id, int *errored_out, Value **err_out) {
    actually completes before the process exits, even on the
    interpreter backend (which previously detached its workers and
    then walked away while they were still mid-sleep). */
+static void gen_wait_finishing(void) {
+    if (!g_gen_init) return;
+    xs_mutex_lock(&g_gen_mu);
+    if (g_gen_finishing > 0) {
+        xs_gil_release();
+        while (g_gen_finishing > 0) xs_cond_wait(&g_gen_cv, &g_gen_mu);
+        xs_mutex_unlock(&g_gen_mu);
+        xs_gil_acquire();
+        return;
+    }
+    xs_mutex_unlock(&g_gen_mu);
+}
+
 void xs_drain_interp_tasks(void) {
+    gen_wait_finishing();
     if (!g_tasks_mu_init) return;
     for (;;) {
         xs_mutex_lock(&g_tasks_mu);
@@ -626,6 +650,10 @@ static void *gen_worker_entry(void *arg_) {
     if (ip->env) env_decref(ip->env);
     ip->env = saved_env;
 
+    xs_mutex_lock(&g_gen_mu);
+    g_gen_finishing++;
+    xs_mutex_unlock(&g_gen_mu);
+
     /* End-of-stream sentinel. The for-loop / .next() consumer sees
        _gen_eos=true and stops. */
     Value *eos = xs_map_new();
@@ -638,12 +666,22 @@ static void *gen_worker_entry(void *arg_) {
     value_decref(closure);
     value_decref(ych);
     value_decref(rch);
+    env_pool_drain();
+    xs_mutex_lock(&g_gen_mu);
+    g_gen_finishing--;
+    xs_cond_broadcast(&g_gen_cv);
+    xs_mutex_unlock(&g_gen_mu);
     xs_gil_release();
     return NULL;
 }
 
 void xs_spawn_generator(Interp *parent, Value *closure,
                         Value *yield_chan, Value *resume_chan) {
+    if (!g_gen_init) {
+        xs_mutex_init(&g_gen_mu);
+        xs_cond_init(&g_gen_cv);
+        g_gen_init = 1;
+    }
     GenArg *ga = xs_malloc(sizeof(GenArg));
     ga->parent      = parent;
     ga->closure     = value_incref(closure);

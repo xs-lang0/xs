@@ -18,6 +18,7 @@
 #include "vm/vm.h"
 #include "vm/bytecode.h"
 #include "core/value.h"
+#include "core/env.h"
 #include "core/xs_compat.h"
 #include "core/xs_thread.h"
 #include "runtime/concurrent.h"
@@ -147,6 +148,7 @@ static void *vm_thread_entry(void *arg_) {
     }
 
     xs_task_set_self_cancel_ptr(NULL);
+    env_pool_drain();
     xs_gil_release();
     return NULL;
 }

@@ -3,8 +3,8 @@
 #include <string.h>
 #include <stdio.h>
 
-#define PRIM(name, kind) \
-    static XsType _ty_##name = {kind, 1, {{0}}}; \
+#define PRIM(name, tk) \
+    static XsType _ty_##name = { .kind = tk, .is_singleton = 1 }; \
     XsType *ty_##name(void) { return &_ty_##name; }
 
 PRIM(unknown, TY_UNKNOWN)
@@ -28,34 +28,86 @@ PRIM(dyn,     TY_DYN)
 
 XsType *ty_char(void) { return ty_char_(); }
 
+/* The checker shares types between symbols (a parameter's type is also
+   in its function's), so nothing frees one on its own. While a check
+   runs, every type made goes on its arena instead, and the arena frees
+   them all when the check is done. */
+typedef struct TyArena {
+    XsType        **items;
+    int             len, cap;
+    struct TyArena *prev;
+} TyArena;
+static TyArena *g_ty_arena;
+
+static XsType *ty_alloc(void) {
+    XsType *t = xs_malloc(sizeof *t);
+    memset(t, 0, sizeof *t);
+    TyArena *a = g_ty_arena;
+    if (a) {
+        if (a->len == a->cap) {
+            a->cap = a->cap ? a->cap * 2 : 64;
+            a->items = xs_realloc(a->items, (size_t)a->cap * sizeof *a->items);
+        }
+        a->items[a->len++] = t;
+        t->in_arena = 1;
+    }
+    return t;
+}
+
+void ty_arena_begin(void) {
+    TyArena *a = xs_calloc(1, sizeof *a);
+    a->prev = g_ty_arena;
+    g_ty_arena = a;
+}
+
+void ty_arena_end(void) {
+    TyArena *a = g_ty_arena;
+    if (!a) return;
+    g_ty_arena = a->prev;
+    /* every part of every type is on the arena itself: free each alone */
+    for (int j = 0; j < a->len; j++) {
+        XsType *t = a->items[j];
+        switch (t->kind) {
+            case TY_TUPLE: free(t->tuple.elems); break;
+            case TY_FN:    free(t->fn_.params); break;
+            case TY_NAMED: free(t->named.name); free(t->named.args); break;
+            case TY_GENERIC: free(t->generic.name); break;
+            default: break;
+        }
+        free(t);
+    }
+    free(a->items);
+    free(a);
+}
+
 XsType *ty_array(XsType *elem) {
-    XsType *t = xs_malloc(sizeof *t); memset(t, 0, sizeof *t);
+    XsType *t = ty_alloc();
     t->kind = TY_ARRAY; t->array.inner = elem; return t;
 }
 XsType *ty_option(XsType *inner) {
-    XsType *t = xs_malloc(sizeof *t); memset(t, 0, sizeof *t);
+    XsType *t = ty_alloc();
     t->kind = TY_OPTION; t->option.inner = inner; return t;
 }
 XsType *ty_result(XsType *ok, XsType *err) {
-    XsType *t = xs_malloc(sizeof *t); memset(t, 0, sizeof *t);
+    XsType *t = ty_alloc();
     t->kind = TY_RESULT; t->result.ok = ok; t->result.err = err; return t;
 }
 XsType *ty_tuple(XsType **elems, int n) {
-    XsType *t = xs_malloc(sizeof *t); memset(t, 0, sizeof *t);
+    XsType *t = ty_alloc();
     t->kind = TY_TUPLE; t->tuple.nelems = n;
     t->tuple.elems = xs_malloc(sizeof(XsType*) * (n ? n : 1));
     if (n > 0) memcpy(t->tuple.elems, elems, sizeof(XsType*) * n);
     return t;
 }
 XsType *ty_fn(XsType **params, int n, XsType *ret) {
-    XsType *t = xs_malloc(sizeof *t); memset(t, 0, sizeof *t);
+    XsType *t = ty_alloc();
     t->kind = TY_FN; t->fn_.nparams = n; t->fn_.ret = ret;
     t->fn_.params = xs_malloc(sizeof(XsType*) * (n ? n : 1));
     if (n > 0) memcpy(t->fn_.params, params, sizeof(XsType*) * n);
     return t;
 }
 XsType *ty_named(const char *name, XsType **args, int n) {
-    XsType *t = xs_malloc(sizeof *t); memset(t, 0, sizeof *t);
+    XsType *t = ty_alloc();
     t->kind = TY_NAMED; t->named.name = xs_strdup(name);
     t->named.nargs = n;
     t->named.args = xs_malloc(sizeof(XsType*) * (n ? n : 1));
@@ -63,12 +115,12 @@ XsType *ty_named(const char *name, XsType **args, int n) {
     return t;
 }
 XsType *ty_generic(const char *name) {
-    XsType *t = xs_malloc(sizeof *t); memset(t, 0, sizeof *t);
+    XsType *t = ty_alloc();
     t->kind = TY_GENERIC; t->generic.name = xs_strdup(name); return t;
 }
 
 void ty_free(XsType *t) {
-    if (!t || t->is_singleton) return;
+    if (!t || t->is_singleton || t->in_arena) return;
     switch (t->kind) {
         case TY_ARRAY:  ty_free(t->array.inner); break;
         case TY_OPTION: ty_free(t->option.inner); break;

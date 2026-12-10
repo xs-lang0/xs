@@ -120,8 +120,8 @@ static Value *native_fs_stat(Interp *ig, Value **a, int n) {
     Value *r = xs_map_new();
     XSMap *m = r->map;
     map_take(m, "size", xs_int((int64_t)st.st_size));
-    map_set(m, "is_file", S_ISREG(st.st_mode) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
-    map_set(m, "is_dir", S_ISDIR(st.st_mode) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
+    map_take(m, "is_file", S_ISREG(st.st_mode) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
+    map_take(m, "is_dir", S_ISDIR(st.st_mode) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
     map_take(m, "mtime", xs_int((int64_t)st.st_mtime));
     map_take(m, "mode", xs_int((int64_t)(st.st_mode & 07777)));
     return r;
@@ -502,8 +502,8 @@ static void fs_walk_recurse(const char *dir, Value *arr) {
         Value *nv = xs_str(ent->d_name); map_set(entry->map, "name", nv); value_decref(nv);
         int isdir = S_ISDIR(st.st_mode);
         int isfile = S_ISREG(st.st_mode);
-        map_set(entry->map, "is_file", isfile ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
-        map_set(entry->map, "is_dir", isdir ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
+        map_take(entry->map, "is_file", isfile ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
+        map_take(entry->map, "is_dir", isdir ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
         Value *sv = xs_int((int64_t)st.st_size); map_set(entry->map, "size", sv); value_decref(sv);
         array_push(arr->arr, entry);
         value_decref(entry);

@@ -502,16 +502,16 @@ XSPromise *promise_all_settled(AsyncRuntime *rt, XSPromise **promises, int count
         Value *entry = xs_map_new();
 
         if (!p) {
-            map_set(entry->map, "status", xs_str("fulfilled"));
+            map_take(entry->map, "status", xs_str("fulfilled"));
             map_set(entry->map, "value", xs_null());
         } else if (p->state == PROMISE_RESOLVED) {
-            map_set(entry->map, "status", xs_str("fulfilled"));
+            map_take(entry->map, "status", xs_str("fulfilled"));
             map_set(entry->map, "value", p->result ? p->result : xs_null());
         } else if (p->state == PROMISE_REJECTED) {
-            map_set(entry->map, "status", xs_str("rejected"));
+            map_take(entry->map, "status", xs_str("rejected"));
             map_set(entry->map, "reason", p->error ? p->error : xs_null());
         } else {
-            map_set(entry->map, "status", xs_str("pending"));
+            map_take(entry->map, "status", xs_str("pending"));
             map_set(entry->map, "value", xs_null());
         }
 
@@ -621,7 +621,7 @@ Value *promise_to_value(XSPromise *p) {
     const char *state_str = "pending";
     if (p->state == PROMISE_RESOLVED) state_str = "resolved";
     else if (p->state == PROMISE_REJECTED) state_str = "rejected";
-    map_set(v->map, "state", xs_str(state_str));
+    map_take(v->map, "state", xs_str(state_str));
 
     if (p->state == PROMISE_RESOLVED && p->result)
         map_set(v->map, "value", p->result);

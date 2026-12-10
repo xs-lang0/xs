@@ -621,10 +621,12 @@ void sema_init(SemaCtx *ctx, int lenient, int strict) {
     ctx->lenient = lenient;
     ctx->strict = strict;
     ctx->st = symtab_new();
+    ty_arena_begin();
     g_nbinds = 0; g_ndefnames = 0; g_nimpls = 0; g_ntraits = 0; g_in_pure = 0; g_ret_ann_depth = 0; g_tc_ran = 0;
 }
 void sema_free(SemaCtx *ctx) {
     if (ctx->st) { symtab_free(ctx->st); ctx->st = NULL; }
+    ty_arena_end();
     memset(ctx, 0, sizeof *ctx);
 }
 int sema_analyze(SemaCtx *ctx, Node *program, const char *filename) {

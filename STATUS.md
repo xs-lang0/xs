@@ -349,6 +349,10 @@ regression layers under wasmtime.
   recursing deep. Tail calls (`return f(...)` outside a `try`, in a
   function without `defer`) don't count against it on the interpreter,
   VM or JIT. The transpilers make them ordinary calls.
+- On the interpreter, a closure that outlives the call that made it and
+  is then dropped keeps that call's scope until the program ends: the
+  two hold each other, and only scopes nothing outside them holds are
+  freed as the program runs. The VM doesn't have this.
 - `{` inside `"..."` is interpolation. For literal braces use a
   backtick raw string: `` `{"a": 1}` ``. `{{` collapses to one `{`
   but the contents are still parsed as an expression.

@@ -550,6 +550,7 @@ static void tc_walk(Node *n, SymTab *st, SemaCtx *ctx) {
                 fsym->type = fnty;
             }
         }
+        free(param_tys);   /* ty_fn keeps its own copy */
         if (n->fn_decl.body) tc_walk(n->fn_decl.body, st, ctx);
         ret_pop();
         tc_pop_generics(gpushed);

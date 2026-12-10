@@ -1039,7 +1039,7 @@ static Value *vm_load_user_module_file(const char *filepath) {
                     }
                 }
                 Value *v = map_get(child->globals, local);
-                if (v) map_set(m, publish_as, value_incref(v));
+                if (v) map_set(m, publish_as, v);
             }
         } else {
             /* No pub anywhere: expose everything the file added. We
@@ -1051,7 +1051,7 @@ static Value *vm_load_user_module_file(const char *filepath) {
                 Value *v = child->globals->vals[i];
                 if (!k || !v) continue;
                 if (parent && map_get(parent, k)) continue;
-                map_set(m, k, value_incref(v));
+                map_set(m, k, v);
             }
         }
         mod = xs_module(m);
@@ -4172,7 +4172,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                 if (mc_argc >= 2 && VAL_TAG(mc_args[0]) == XS_STR) {
                                     if (!map_has(dm, mc_args[0]->s))
                                         array_take(ka, xs_str(mc_args[0]->s));
-                                    map_set(dm, mc_args[0]->s, value_incref(mc_args[1]));
+                                    map_set(dm, mc_args[0]->s, mc_args[1]);
                                 }
                                 mc_result = value_incref(XS_NULL_VAL);
                             } else if (strcmp(mc_name, "get") == 0 && mc_argc >= 1 && VAL_TAG(mc_args[0]) == XS_STR) {
@@ -4466,7 +4466,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         frame = FRAME; VM_REFRESH_PROTO_LOCALS();
                         int keep = r && value_truthy(r);
                         if (r) value_decref(r);
-                        if (keep && v) map_set(out->map, mc_obj->map->keys[j], value_incref(v));
+                        if (keep && v) map_set(out->map, mc_obj->map->keys[j], v);
                         value_decref(k);
                     }
                     mc_result = out;
@@ -4475,12 +4475,10 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *out = xs_map_new();
                     for (int oj_ = 0, j = 0; oj_ < mc_obj->map->len && ((j = mc_obj->map->order[oj_]), 1); oj_++)
                         if (mc_obj->map->keys[j])
-                            map_set(out->map, mc_obj->map->keys[j],
-                                    value_incref(mc_obj->map->vals[j]));
+                            map_set(out->map, mc_obj->map->keys[j], mc_obj->map->vals[j]);
                     for (int oj_ = 0, j = 0; oj_ < mc_args[0]->map->len && ((j = mc_args[0]->map->order[oj_]), 1); oj_++)
                         if (mc_args[0]->map->keys[j])
-                            map_set(out->map, mc_args[0]->map->keys[j],
-                                    value_incref(mc_args[0]->map->vals[j]));
+                            map_set(out->map, mc_args[0]->map->keys[j], mc_args[0]->map->vals[j]);
                     mc_result = out;
                 } else if (strcmp(mc_name,"len")==0||strcmp(mc_name,"size")==0||
                            strcmp(mc_name,"length")==0||(strcmp(mc_name,"count")==0&&mc_argc==0)) {
@@ -4587,7 +4585,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 } else if (strcmp(mc_name,"merge")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_MAP) {
                     for(int oj_=0,j=0;oj_<mc_args[0]->map->len&&((j=mc_args[0]->map->order[oj_]),1);oj_++){
                         if(mc_args[0]->map->keys[j])
-                            map_set(mc_obj->map,mc_args[0]->map->keys[j],value_incref(mc_args[0]->map->vals[j]));
+                            map_set(mc_obj->map,mc_args[0]->map->keys[j], mc_args[0]->map->vals[j]);
                     }
                     mc_result=value_incref(XS_NULL_VAL);
                 } else if (strcmp(mc_name,"clone")==0||strcmp(mc_name,"copy")==0) {
@@ -4616,25 +4614,25 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     Value *m=xs_map_new();
                     for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j]&&map_get(mc_args[0]->map,mc_obj->map->keys[j]))
-                            map_set(m->map,mc_obj->map->keys[j],value_incref(mc_obj->map->vals[j]));
+                            map_set(m->map,mc_obj->map->keys[j], mc_obj->map->vals[j]);
                     }
                     mc_result=m;
                 } else if (strcmp(mc_name,"union")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_MAP) {
                     Value *m=xs_map_new();
                     for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j])
-                            map_set(m->map,mc_obj->map->keys[j],value_incref(mc_obj->map->vals[j]));
+                            map_set(m->map,mc_obj->map->keys[j], mc_obj->map->vals[j]);
                     }
                     for(int oj_=0,j=0;oj_<mc_args[0]->map->len&&((j=mc_args[0]->map->order[oj_]),1);oj_++){
                         if(mc_args[0]->map->keys[j]&&!map_get(m->map,mc_args[0]->map->keys[j]))
-                            map_set(m->map,mc_args[0]->map->keys[j],value_incref(mc_args[0]->map->vals[j]));
+                            map_set(m->map,mc_args[0]->map->keys[j], mc_args[0]->map->vals[j]);
                     }
                     mc_result=m;
                 } else if (strcmp(mc_name,"difference")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_MAP) {
                     Value *m=xs_map_new();
                     for(int oj_=0,j=0;oj_<mc_obj->map->len&&((j=mc_obj->map->order[oj_]),1);oj_++){
                         if(mc_obj->map->keys[j]&&!map_get(mc_args[0]->map,mc_obj->map->keys[j]))
-                            map_set(m->map,mc_obj->map->keys[j],value_incref(mc_obj->map->vals[j]));
+                            map_set(m->map,mc_obj->map->keys[j], mc_obj->map->vals[j]);
                     }
                     mc_result=m;
                 } else if (strcmp(mc_name,"most_common")==0) {
@@ -5828,7 +5826,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         Value *k = p->arr->items[0];
                         if (!k) continue;
                         char *ks = value_str(k);
-                        map_set(res->map, ks, value_incref(p->arr->items[1]));
+                        map_set(res->map, ks, p->arr->items[1]);
                         free(ks);
                     }
                     mc_result = res;
@@ -7348,7 +7346,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                    tests that exercise this path don't lose semantics. */
                 Value *task = xs_map_new();
                 { Value *sv = xs_str("done"); map_set(task->map, "_status", sv); value_decref(sv); }
-                map_set(task->map, "_result", value_incref(XS_NULL_VAL));
+                map_set(task->map, "_result", XS_NULL_VAL);
                 value_decref(fn);
                 PUSH(task);
                 break;
@@ -7376,15 +7374,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (state && VAL_TAG(state) == XS_MAP) {
                     for (int j = 0; j < state->map->cap; j++)
                         if (state->map->keys[j])
-                            map_set(actor_inst->map, state->map->keys[j],
-                                    value_incref(state->map->vals[j]));
+                            map_set(actor_inst->map, state->map->keys[j], state->map->vals[j]);
                 }
                 Value *methods = map_get_lit(fn->map, "__methods");
                 if (methods && VAL_TAG(methods) == XS_MAP) {
-                    map_set(actor_inst->map, "__methods", value_incref(methods));
+                    map_set(actor_inst->map, "__methods", methods);
                 }
                 Value *aname = map_get_lit(fn->map, "__actor_name");
-                if (aname) map_set(actor_inst->map, "__type", value_incref(aname));
+                if (aname) map_set(actor_inst->map, "__type", aname);
                 value_decref(fn);
                 PUSH(actor_inst);
                 break;
@@ -7807,8 +7804,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     for (int j = 0; j < base_methods->map->cap; j++) {
                         if (base_methods->map->keys[j] &&
                             !map_get(child_methods->map, base_methods->map->keys[j]))
-                            map_set(child_methods->map, base_methods->map->keys[j],
-                                    value_incref(base_methods->map->vals[j]));
+                            map_set(child_methods->map, base_methods->map->keys[j], base_methods->map->vals[j]);
                     }
                 }
             }

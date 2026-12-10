@@ -146,7 +146,7 @@ static Value *db_execute(Value *db_val, const char *sql, int return_rows) {
         (void)rest;
         if (tname[0] == '\0') return xs_str("error: missing table name");
         if (!map_get(tables, tname)) return xs_str("error: no such table");
-        map_set(tables, tname, value_incref(XS_NULL_VAL));
+        map_set(tables, tname, XS_NULL_VAL);
         return xs_str("ok");
     }
 
@@ -344,7 +344,7 @@ static Value *native_db_open(Interp *ig, Value **a, int n) {
     (void)ig;
     XSMap *db = map_new();
     const char *name = (n > 0 && VAL_TAG(a[0]) == XS_STR) ? a[0]->s : "memdb";
-    map_set(db, "_name", xs_str(name));
+    map_take(db, "_name", xs_str(name));
     XSMap *tables = map_new();
     Value *tv = xs_module(tables);
     map_set(db, "_tables", tv);
@@ -380,8 +380,8 @@ static Value *native_db_close(Interp *ig, Value **a, int n) {
     if (n < 1 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE))
         return xs_str("error: db.close requires a db handle");
     /* Mark db as closed by removing _tables */
-    map_set(a[0]->map, "_tables", value_incref(XS_NULL_VAL));
-    map_set(a[0]->map, "_closed", value_incref(XS_TRUE_VAL));
+    map_set(a[0]->map, "_tables", XS_NULL_VAL);
+    map_set(a[0]->map, "_closed", XS_TRUE_VAL);
     return xs_str("ok");
 }
 

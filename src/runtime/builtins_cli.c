@@ -38,7 +38,7 @@ static Value *native_cli_parse(Interp *ig, Value **a, int n) {
                 value_decref(val);
                 free(key);
             } else {
-                map_set(result, s + 2, value_incref(XS_TRUE_VAL));
+                map_set(result, s + 2, XS_TRUE_VAL);
             }
         } else if (s[0] == '-' && s[1] != '\0') {
             /* -f (short flag) */
@@ -51,7 +51,7 @@ static Value *native_cli_parse(Interp *ig, Value **a, int n) {
                 map_set(result, key, val);
                 value_decref(val);
             } else {
-                map_set(result, key, value_incref(XS_TRUE_VAL));
+                map_set(result, key, XS_TRUE_VAL);
             }
         } else {
             array_push(positionals->arr, arg);
@@ -66,14 +66,14 @@ static Value *native_cli_flag(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     XSMap *spec = map_new();
-    map_set(spec, "name", value_incref(a[0]));
-    map_set(spec, "type", xs_str("flag"));
+    map_set(spec, "name", a[0]);
+    map_take(spec, "type", xs_str("flag"));
     if (n > 1 && VAL_TAG(a[1]) == XS_MAP) {
         /* merge opts */
         int klen; char **keys = map_keys(a[1]->map, &klen);
         for (int i = 0; i < klen; i++) {
             Value *v = map_get(a[1]->map, keys[i]);
-            if (v) map_set(spec, keys[i], value_incref(v));
+            if (v) map_set(spec, keys[i], v);
             free(keys[i]);
         }
         free(keys);
@@ -85,8 +85,8 @@ static Value *native_cli_option(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     XSMap *spec = map_new();
-    map_set(spec, "name", value_incref(a[0]));
-    map_set(spec, "type", xs_str("option"));
+    map_set(spec, "name", a[0]);
+    map_take(spec, "type", xs_str("option"));
     return xs_module(spec);
 }
 
@@ -94,8 +94,8 @@ static Value *native_cli_positional(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     XSMap *spec = map_new();
-    map_set(spec, "name", value_incref(a[0]));
-    map_set(spec, "type", xs_str("positional"));
+    map_set(spec, "name", a[0]);
+    map_take(spec, "type", xs_str("positional"));
     return xs_module(spec);
 }
 

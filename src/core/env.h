@@ -36,6 +36,18 @@ struct Env {
 Env    *env_new(Env *parent);
 Env    *env_incref(Env *e);
 void    env_decref(Env *e);
+/* env_decref for the owner of a scope (a call, a block). One something
+   else still holds is checked for a cycle with its own functions. */
+void    env_release_shared(Env *e);
+static inline void env_release(Env *e) {
+    if (!e) return;
+    if (e->refcount > 1) env_release_shared(e);
+    env_decref(e);
+}
+/* drop every binding (a scope that's done, at exit) */
+void    env_clear_bindings(Env *e);
+/* free the calling thread's pool of spare scopes (a thread about to end) */
+void    env_pool_drain(void);
 
 void    env_define(Env *e, const char *name, Value *val, int mutable);
 Value  *env_get(Env *e, const char *name);

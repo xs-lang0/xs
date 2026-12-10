@@ -35,7 +35,7 @@ static Value *native_ffi_load(Interp *ig, Value **a, int n) {
     if (!handle) return value_incref(XS_NULL_VAL);
     XSMap *h = map_new();
     map_take(h, "_handle", xs_int((int64_t)(uintptr_t)handle));
-    map_set(h, "path", value_incref(a[0]));
+    map_set(h, "path", a[0]);
     return xs_module(h);
 #else
     (void)a; (void)n;
@@ -59,7 +59,7 @@ static Value *native_ffi_sym(Interp *ig, Value **a, int n) {
     if (!sym) return value_incref(XS_NULL_VAL);
     XSMap *s = map_new();
     map_take(s, "_sym", xs_int((int64_t)(uintptr_t)sym));
-    map_set(s, "name", value_incref(a[1]));
+    map_set(s, "name", a[1]);
     return xs_module(s);
 #else
     (void)a; (void)n;
@@ -110,7 +110,7 @@ static Value *native_ffi_close(Interp *ig, Value **a, int n) {
 #endif
     /* Invalidate the handle */
     map_take(a[0]->map, "_handle", xs_int(0));
-    map_set(a[0]->map, "_closed", value_incref(XS_TRUE_VAL));
+    map_set(a[0]->map, "_closed", XS_TRUE_VAL);
     return xs_str("ok");
 #else
     (void)a; (void)n;

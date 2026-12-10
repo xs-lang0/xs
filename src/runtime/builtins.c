@@ -2086,7 +2086,7 @@ Value *wrap_call_dispatch(Interp *interp, Value *wrap, Value **args, int argc) {
         Value *cached = map_get(cache_v->map, kbuf);
         if (cached) { Value *r = value_incref(cached); free(kbuf); return r; }
         Value *r = call_value(interp, fn, args, argc, name);
-        if (r) map_set(cache_v->map, kbuf, value_incref(r));
+        if (r) map_set(cache_v->map, kbuf, r);
         free(kbuf);
         return r;
     }

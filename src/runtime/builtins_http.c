@@ -138,7 +138,7 @@ static Value *native_http_request(Interp *ig, Value **a, int n) {
         Value *sv = map_get(result->map, "status");
         if (sv && VAL_TAG(sv) == XS_INT) {
             int ok = (VAL_INT(sv) >= 200 && VAL_INT(sv) < 300) ? 1 : 0;
-            map_set(result->map, "ok", ok ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
+            map_take(result->map, "ok", ok ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
         }
     }
     return result;

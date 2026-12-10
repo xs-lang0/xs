@@ -19,12 +19,12 @@ static Value *native_async_spawn(Interp *ig, Value **a, int n) {
        wrap the result in a task map with _result / _status fields. */
     XSMap *task = map_new();
     if (n < 1 || (VAL_TAG(a[0]) != XS_NATIVE && VAL_TAG(a[0]) != XS_FUNC)) {
-        map_set(task, "_status", xs_str("rejected"));
-        map_set(task, "_error",  xs_str("spawn requires a callable"));
+        map_take(task, "_status", xs_str("rejected"));
+        map_take(task, "_error",  xs_str("spawn requires a callable"));
         return xs_module(task);
     }
     Value *result = call_value(ig, a[0], (n > 1 ? a + 1 : NULL), (n > 1 ? n - 1 : 0), "async.spawn");
-    map_set(task, "_status", xs_str("resolved"));
+    map_take(task, "_status", xs_str("resolved"));
     map_set(task, "_result", result);
     value_decref(result);
     return xs_module(task);
@@ -203,7 +203,7 @@ Value *native_async_select(Interp *ig, Value **a, int n) {
             Value *result = xs_map_new();
             Value *iv = xs_int(i);
             map_set(result->map, "index", iv); value_decref(iv);
-            map_set(result->map, "value", value_incref(res));
+            map_set(result->map, "value", res);
             return result;
         }
     }
@@ -253,11 +253,11 @@ static Value *native_async_resolve(Interp *ig, Value **a, int n) {
     (void)ig;
     /* Create a resolved task/future with the given value */
     XSMap *task = map_new();
-    map_set(task, "_status", xs_str("resolved"));
+    map_take(task, "_status", xs_str("resolved"));
     if (n > 0) {
-        map_set(task, "_result", value_incref(a[0]));
+        map_set(task, "_result", a[0]);
     } else {
-        map_set(task, "_result", value_incref(XS_NULL_VAL));
+        map_set(task, "_result", XS_NULL_VAL);
     }
     return xs_module(task);
 }
@@ -266,11 +266,11 @@ static Value *native_async_reject(Interp *ig, Value **a, int n) {
     (void)ig;
     /* Create a rejected task/future with an error value */
     XSMap *task = map_new();
-    map_set(task, "_status", xs_str("rejected"));
+    map_take(task, "_status", xs_str("rejected"));
     if (n > 0) {
-        map_set(task, "_error", value_incref(a[0]));
+        map_set(task, "_error", a[0]);
     } else {
-        map_set(task, "_error", xs_str("rejected"));
+        map_take(task, "_error", xs_str("rejected"));
     }
     return xs_module(task);
 }

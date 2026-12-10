@@ -32,6 +32,7 @@ static void *thread_entry(void *arg) {
        the function receives no arguments and its return value is
        stored for later retrieval via thread.join(). */
     ta->result = call_value(ta->interp, ta->fn, NULL, 0, "thread.spawn");
+    env_pool_drain();
     return NULL;
 }
 
@@ -57,7 +58,7 @@ static Value *native_thread_spawn(Interp *ig, Value **a, int n) {
     XSMap *handle = map_new();
     map_take(handle, "_tid", xs_int((int64_t)(uintptr_t)tid));
     map_take(handle, "_targ", xs_int((int64_t)(uintptr_t)ta));
-    map_set(handle, "status", xs_str("running"));
+    map_take(handle, "status", xs_str("running"));
     return xs_module(handle);
 }
 
@@ -82,7 +83,7 @@ static Value *native_thread_join(Interp *ig, Value **a, int n) {
     free(ta);
 
     /* Update handle status */
-    map_set(a[0]->map, "status", xs_str("joined"));
+    map_take(a[0]->map, "status", xs_str("joined"));
 
     return result;
 }
@@ -127,7 +128,7 @@ static Value *native_mutex_lock_fn(Interp *ig, Value **a, int n) {
     xs_mutex_t *mtx = mutex_from_map(a[0]->map);
     if (!mtx) return value_incref(XS_FALSE_VAL);
     int err = xs_mutex_lock(mtx);
-    if (err == 0) map_set(a[0]->map, "locked", value_incref(XS_TRUE_VAL));
+    if (err == 0) map_set(a[0]->map, "locked", XS_TRUE_VAL);
     return err == 0 ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL);
 }
 
@@ -138,7 +139,7 @@ static Value *native_mutex_unlock_fn(Interp *ig, Value **a, int n) {
     xs_mutex_t *mtx = mutex_from_map(a[0]->map);
     if (!mtx) return value_incref(XS_FALSE_VAL);
     int err = xs_mutex_unlock(mtx);
-    if (err == 0) map_set(a[0]->map, "locked", value_incref(XS_FALSE_VAL));
+    if (err == 0) map_set(a[0]->map, "locked", XS_FALSE_VAL);
     return err == 0 ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL);
 }
 
@@ -150,7 +151,7 @@ static Value *native_mutex_try_lock_fn(Interp *ig, Value **a, int n) {
     if (!mtx) return value_incref(XS_FALSE_VAL);
     int err = xs_mutex_trylock(mtx);
     if (err == 0) {
-        map_set(a[0]->map, "locked", value_incref(XS_TRUE_VAL));
+        map_set(a[0]->map, "locked", XS_TRUE_VAL);
         return value_incref(XS_TRUE_VAL);
     }
     return value_incref(XS_FALSE_VAL);
@@ -180,7 +181,7 @@ static Value *native_thread_mutex(Interp *ig, Value **a, int n) {
     XSMap *m = map_new();
     /* Store the mutex pointer as an opaque int (same pattern as XSBuf) */
     map_take(m, "_ptr", xs_int((int64_t)(uintptr_t)mtx));
-    map_set(m, "locked", value_incref(XS_FALSE_VAL));
+    map_set(m, "locked", XS_FALSE_VAL);
     map_take(m, "lock",    xs_native(native_mutex_lock_fn));
     map_take(m, "unlock",  xs_native(native_mutex_unlock_fn));
     map_take(m, "try_lock", xs_native(native_mutex_try_lock_fn));

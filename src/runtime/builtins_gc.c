@@ -39,8 +39,8 @@ static Value *native_gc_stats(Interp *ig, Value **a, int n) {
     map_take(s, "gen2_collections", xs_int(st.gen2_collections));
     map_take(s, "tracked", xs_int(gc_tracked_count()));
     map_take(s, "peak_tracked", xs_int(st.peak_tracked));
-    map_set(s, "gc_time_ms",        xs_float(st.total_gc_time_ms));
-    map_set(s, "strategy",          xs_str("generational-refcount"));
+    map_take(s, "gc_time_ms",        xs_float(st.total_gc_time_ms));
+    map_take(s, "strategy",          xs_str("generational-refcount"));
     return xs_module(s);
 }
 

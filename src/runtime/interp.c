@@ -361,10 +361,13 @@ static void push_env(Interp *i) {
     i->env = child;
 }
 
+/* push_env leaves i->env's reference on the parent where it was (the
+   child takes one of its own), so popping goes back to that one; taking
+   another here kept every scope a loop or block ran in alive for good. */
 static void pop_env(Interp *i) {
     Env *old = i->env;
-    i->env = old->parent ? env_incref(old->parent) : NULL;
-    env_decref(old);
+    i->env = old->parent;
+    env_release(old);
 }
 
 static const char *find_similar_name(Env *env, const char *name) {
@@ -434,6 +437,108 @@ Interp *interp_new(const char *filename) {
     return i;
 }
 
+/* ---- exit: cycles still reachable from the globals ----
+   A closure that escaped its scope (returned, stored in a list) and the
+   scope that defines it hold each other, so emptying the globals isn't
+   enough at exit. Walk everything the globals reach, pin every scope
+   found, empty them all, then let them go. */
+typedef struct { void **slots; int cap, len; } PtrSet;
+
+static int ptrset_add(PtrSet *s, void *p) {
+    if ((s->len + 1) * 2 > s->cap) {
+        int ncap = s->cap ? s->cap * 2 : 256;
+        void **ns = xs_calloc((size_t)ncap, sizeof(void *));
+        for (int k = 0; k < s->cap; k++) {
+            void *q = s->slots[k];
+            if (!q) continue;
+            size_t h = ((uintptr_t)q >> 4) & (size_t)(ncap - 1);
+            while (ns[h]) h = (h + 1) & (size_t)(ncap - 1);
+            ns[h] = q;
+        }
+        free(s->slots);
+        s->slots = ns; s->cap = ncap;
+    }
+    size_t h = ((uintptr_t)p >> 4) & (size_t)(s->cap - 1);
+    while (s->slots[h]) {
+        if (s->slots[h] == p) return 0;
+        h = (h + 1) & (size_t)(s->cap - 1);
+    }
+    s->slots[h] = p; s->len++;
+    return 1;
+}
+
+typedef struct {
+    PtrSet  seen;
+    Env   **envs;
+    int     nenvs, cap;
+} ExitWalk;
+
+static void exit_walk_value(ExitWalk *w, Value *v);
+
+static void exit_walk_map(ExitWalk *w, XSMap *m) {
+    if (!m || !ptrset_add(&w->seen, m)) return;
+    for (int k = 0; k < m->len; k++) exit_walk_value(w, m->vals[m->order[k]]);
+}
+
+static void exit_walk_arr(ExitWalk *w, XSArray *a) {
+    if (!a || !ptrset_add(&w->seen, a)) return;
+    for (int k = 0; k < a->len; k++) exit_walk_value(w, a->items[k]);
+}
+
+static void exit_walk_env(ExitWalk *w, Env *e) {
+    while (e && ptrset_add(&w->seen, e)) {
+        if (w->nenvs == w->cap) {
+            w->cap = w->cap ? w->cap * 2 : 64;
+            w->envs = xs_realloc(w->envs, (size_t)w->cap * sizeof(Env *));
+        }
+        w->envs[w->nenvs++] = env_incref(e);
+        for (int k = 0; k < e->len; k++) exit_walk_value(w, e->bindings[k].value);
+        e = e->parent;
+    }
+}
+
+static void exit_walk_value(ExitWalk *w, Value *v) {
+    if (!v || xs_is_smi(v) || !ptrset_add(&w->seen, v)) return;
+    switch (VAL_TAG(v)) {
+    case XS_FUNC:   if (v->fn) exit_walk_env(w, v->fn->closure); break;
+    case XS_ARRAY: case XS_TUPLE: exit_walk_arr(w, v->arr); break;
+    case XS_MAP: case XS_MODULE: exit_walk_map(w, v->map); break;
+    case XS_OVERLOAD: exit_walk_arr(w, v->overload); break;
+    case XS_STRUCT_VAL: if (v->st) exit_walk_map(w, v->st->fields); break;
+    case XS_ENUM_VAL:
+        if (v->en) { exit_walk_arr(w, v->en->arr_data); exit_walk_map(w, v->en->map_data); }
+        break;
+    case XS_INST:
+        if (v->inst) {
+            exit_walk_map(w, v->inst->fields);
+            exit_walk_map(w, v->inst->methods);
+            if (v->inst->class_ && ptrset_add(&w->seen, v->inst->class_)) {
+                exit_walk_map(w, v->inst->class_->fields);
+                exit_walk_map(w, v->inst->class_->methods);
+                exit_walk_map(w, v->inst->class_->static_methods);
+            }
+        }
+        break;
+    case XS_CLASS_VAL:
+        if (v->cls && ptrset_add(&w->seen, v->cls)) {
+            exit_walk_map(w, v->cls->fields);
+            exit_walk_map(w, v->cls->methods);
+            exit_walk_map(w, v->cls->static_methods);
+        }
+        break;
+    default: break;
+    }
+}
+
+static void free_reachable_cycles(Env *root) {
+    ExitWalk w = {0};
+    exit_walk_env(&w, root);
+    for (int k = 0; k < w.nenvs; k++) env_clear_bindings(w.envs[k]);
+    for (int k = 0; k < w.nenvs; k++) env_decref(w.envs[k]);
+    free(w.envs);
+    free(w.seen.slots);
+}
+
 void interp_free(Interp *i) {
     if (!i) return;
     /* run plugin teardown callbacks only for the main interpreter */
@@ -458,6 +563,11 @@ void interp_free(Interp *i) {
         async_shutdown();
     }
     CF_CLEAR(i);
+    /* Top-level functions and the globals hold each other, as escaped
+       closures and their scopes do; the program is over, so empty every
+       scope the globals reach to let them all go. Only the main
+       interpreter owns them: a spawned one can be sharing its parent's. */
+    if (i == g_current_interp) free_reachable_cycles(i->globals);
     env_decref(i->env);
     env_decref(i->globals);
     for (int di = 0; di < i->defers.len; di++) env_decref(i->defers.envs[di]);
@@ -1152,6 +1262,8 @@ Value *call_value(Interp *i, Value *callee, Value **args, int argc,
         }
         i->depth++;
 
+        /* the caller's scope, held for the call and given back after
+           (i->env keeps its own reference to it meanwhile) */
         Env *saved_env = i->env;
         env_incref(saved_env);
 
@@ -1192,8 +1304,8 @@ tail_call_entry: ;
                                 if (!hook->callback) continue;
                                 if (hook->tag_filter >= 0 && hook->tag_filter != NODE_LET) continue;
                                 Value *node_map = xs_map_new();
-                                map_set(node_map->map, "tag", xs_str("let"));
-                                map_set(node_map->map, "name", xs_str(param->pat_ident.name));
+                                map_take(node_map->map, "tag", xs_str("let"));
+                                map_take(node_map->map, "name", xs_str(param->pat_ident.name));
                                 /* value is null: classify will fall through to param entry */
                                 map_take(node_map->map, "line", xs_int(param->span.line));
                                 Value *hargs[2] = { node_map, cur_args[arg_idx] };
@@ -1304,7 +1416,10 @@ tail_call_entry: ;
         }
 
         if (i->cf.signal) {
-            pop_env(i);
+            /* binding the arguments failed: back to the caller's scope */
+            env_release(i->env);
+            i->env = saved_env;
+            env_decref(saved_env);
             i->depth--;
             interp_pop_frame(i);
             return value_incref(XS_NULL_VAL);
@@ -1389,7 +1504,7 @@ tail_call_entry: ;
                                              fn->body, call_env,
                                              NULL, NULL);
                 gen_fn->is_generator = 0;
-                Value *closure = xs_func_new(gen_fn);
+                Value *closure = xs_func_take(gen_fn);
 
                 xs_spawn_generator(i, closure, yield_chan, resume_chan);
                 value_decref(closure);
@@ -1433,7 +1548,7 @@ tail_call_entry: ;
                     owns_args = 1;
                     i->cf.signal = 0;
 
-                    env_decref(i->env);
+                    env_release(i->env);
                     if (VAL_TAG(tc_callee) == XS_FUNC) {
                         fn = tc_callee->fn;
                         value_decref(tc_callee);
@@ -1441,6 +1556,7 @@ tail_call_entry: ;
                     }
 
                     i->env = saved_env;
+                    env_decref(saved_env);
                     i->depth--;
                     Value *r = call_value(i, tc_callee, tc_args, tc_argc, NULL);
                     value_decref(tc_callee);
@@ -1494,8 +1610,9 @@ tail_call_entry: ;
         }
 
         TRACE_RETURN(i, fn->name ? fn->name : "<fn>", result);
-        env_decref(i->env);
+        env_release(i->env);
         i->env = saved_env;
+        env_decref(saved_env);
         i->depth--;
         interp_pop_frame(i);
         return result;
@@ -1606,7 +1723,7 @@ tail_call_entry: ;
             int nk = 0; char **ks = map_keys(src->state, &nk);
             for (int j = 0; j < nk; j++) {
                 Value *sv = map_get(src->state, ks[j]);
-                if (sv) map_set(actor->state, ks[j], value_incref(sv));
+                if (sv) map_set(actor->state, ks[j], sv);
                 free(ks[j]);
             }
             free(ks);
@@ -1615,7 +1732,7 @@ tail_call_entry: ;
             int nk = 0; char **ks = map_keys(src->methods, &nk);
             for (int j = 0; j < nk; j++) {
                 Value *mv = map_get(src->methods, ks[j]);
-                if (mv) map_set(actor->methods, ks[j], value_incref(mv));
+                if (mv) map_set(actor->methods, ks[j], mv);
                 free(ks[j]);
             }
             free(ks);
@@ -1653,7 +1770,7 @@ tail_call_entry: ;
                 int nk2 = 0; char **ks2 = map_keys(actor->state, &nk2);
                 for (int j = 0; j < nk2; j++) {
                     Value *upd = env_get(wrapper, ks2[j]);
-                    if (upd) map_set(actor->state, ks2[j], value_incref(upd));
+                    if (upd) map_set(actor->state, ks2[j], upd);
                     free(ks2[j]);
                 }
                 free(ks2);
@@ -1888,7 +2005,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                     int nk = 0; char **ks = map_keys(obj->inst->fields, &nk);
                     for (int j = 0; j < nk; j++) {
                         Value *new_fv = env_get(wrapper, ks[j]);
-                        if (new_fv) map_set(obj->inst->fields, ks[j], value_incref(new_fv));
+                        if (new_fv) map_set(obj->inst->fields, ks[j], new_fv);
                         free(ks[j]);
                     }
                     free(ks);
@@ -1947,7 +2064,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                     int nk = 0; char **ks = map_keys(actor->state, &nk);
                     for (int j = 0; j < nk; j++) {
                         Value *updated = env_get(wrapper, ks[j]);
-                        if (updated) map_set(actor->state, ks[j], value_incref(updated));
+                        if (updated) map_set(actor->state, ks[j], updated);
                         free(ks[j]);
                     }
                     free(ks);
@@ -1985,7 +2102,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 int nk = 0; char **ks = map_keys(actor->state, &nk);
                 for (int j = 0; j < nk; j++) {
                     Value *updated = env_get(wrapper, ks[j]);
-                    if (updated) map_set(actor->state, ks[j], value_incref(updated));
+                    if (updated) map_set(actor->state, ks[j], updated);
                     free(ks[j]);
                 }
                 free(ks);
@@ -2978,7 +3095,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 Value *k = p->arr->items[0];
                 if (!k) continue;
                 char *ks = value_str(k);
-                map_set(res->map, ks, value_incref(p->arr->items[1]));
+                map_set(res->map, ks, p->arr->items[1]);
                 free(ks);
             }
             return res;
@@ -3609,13 +3726,13 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                     int idx = idx_v && VAL_TAG(idx_v) == XS_INT ? (int)VAL_INT(idx_v) : 0;
                     Value *result = xs_map_new();
                     if (yields && VAL_TAG(yields) == XS_ARRAY && idx < yields->arr->len) {
-                        map_set(result->map, "value", value_incref(yields->arr->items[idx]));
+                        map_set(result->map, "value", yields->arr->items[idx]);
                         Value *dv = value_incref(XS_FALSE_VAL);
                         map_set(result->map, "done", dv); value_decref(dv);
                         Value *new_idx = xs_int(idx + 1);
                         map_set(m, "_index", new_idx); value_decref(new_idx);
                     } else {
-                        map_set(result->map, "value", value_incref(XS_NULL_VAL));
+                        map_set(result->map, "value", XS_NULL_VAL);
                         Value *dv = value_incref(XS_TRUE_VAL);
                         map_set(result->map, "done", dv); value_decref(dv);
                         Value *done_v = value_incref(XS_TRUE_VAL);
@@ -3682,7 +3799,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                     }
                     if (strcmp(method,"set")==0) {
                         if (argc<1) return value_incref(XS_NULL_VAL);
-                        map_set(m,"_val",value_incref(args[0]));
+                        map_set(m,"_val", args[0]);
                         /* call subscribers */
                         Value *subs=map_get_lit(m, "_subs");
                         if (subs&&VAL_TAG(subs)==XS_ARRAY) {
@@ -3780,7 +3897,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             for (int j = 0; j < nk; j++) {
                 int in_o = map_get(o, ks[j]) != NULL;
                 if (method[0] == 'u' || (method[0] == 'i') == in_o)
-                    map_set(res->map, ks[j], value_incref(map_get(m, ks[j])));
+                    map_set(res->map, ks[j], map_get(m, ks[j]));
                 free(ks[j]);
             }
             free(ks);
@@ -3788,7 +3905,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 ks = map_keys(o, &nk);
                 for (int j = 0; j < nk; j++) {
                     if (!map_get(res->map, ks[j]))
-                        map_set(res->map, ks[j], value_incref(map_get(o, ks[j])));
+                        map_set(res->map, ks[j], map_get(o, ks[j]));
                     free(ks[j]);
                 }
                 free(ks);
@@ -3879,7 +3996,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             int nk=0; char **ks=map_keys(m,&nk);
             for (int j=0;j<nk;j++) {
                 Value *v=map_get(m,ks[j]);
-                if (v) map_set(res->map, ks[j], value_incref(v));
+                if (v) map_set(res->map, ks[j], v);
                 free(ks[j]);
             }
             free(ks); return res;
@@ -3917,7 +4034,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 Value *r=call_value(i, args[0], a, 2, "filter");
                 value_decref(kv);
                 int ok=value_truthy(r); value_decref(r);
-                if (!i->cf.signal && ok && v) map_set(res->map, ks[j], value_incref(v));
+                if (!i->cf.signal && ok && v) map_set(res->map, ks[j], v);
                 free(ks[j]);
                 if (i->cf.signal) break;
             }
@@ -3929,7 +4046,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             int nk=0; char **ks=map_keys(m,&nk);
             for (int j=0;j<nk;j++) {
                 Value *v=map_get(m,ks[j]);
-                if (v) map_set(res->map, ks[j], value_incref(v));
+                if (v) map_set(res->map, ks[j], v);
                 free(ks[j]);
             }
             free(ks);
@@ -3937,7 +4054,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                 int nk2=0; char **ks2=map_keys(args[0]->map,&nk2);
                 for (int j=0;j<nk2;j++) {
                     Value *v=map_get(args[0]->map,ks2[j]);
-                    if (v) map_set(res->map, ks2[j], value_incref(v));
+                    if (v) map_set(res->map, ks2[j], v);
                     free(ks2[j]);
                 }
                 free(ks2);
@@ -4172,7 +4289,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                             const char *key = args[0]->s;
                             if (!map_has(dm, key))
                                 array_push(ka, args[0]);
-                            map_set(dm, key, value_incref(args[1]));
+                            map_set(dm, key, args[1]);
                             return value_incref(XS_NULL_VAL);
                         }
                         if (strcmp(method, "get") == 0) {
@@ -4321,7 +4438,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
                         for (int j = 0; j < nk; j++) {
                             if (strcmp(ks[j], "_type") != 0) {
                                 Value *v = map_get(m, ks[j]);
-                                if (v) map_set(res->map, ks[j], value_incref(v));
+                                if (v) map_set(res->map, ks[j], v);
                             }
                             free(ks[j]);
                         }
@@ -5756,13 +5873,13 @@ static Value *eval_spawn(Interp *i, Node *n) {
 #ifdef XS_WASM
         XSFunc *fn = func_new_ex("__spawn__", NULL, 0,
                                  n->spawn_.expr, i->env, NULL, NULL);
-        Value *task = xs_func_new(fn);
+        Value *task = xs_func_take(fn);
         array_push(i->nursery_queue->arr, task);
         return value_incref(XS_NULL_VAL);
 #else
         XSFunc *fn = func_new_ex("__spawn__", NULL, 0,
                                  n->spawn_.expr, i->env, NULL, NULL);
-        Value *task_fn = xs_func_new(fn);
+        Value *task_fn = xs_func_take(fn);
         Value *fut = xs_spawn_thread(i, task_fn);
         value_decref(task_fn);
         array_push(i->nursery_queue->arr, fut);
@@ -5788,7 +5905,7 @@ static Value *eval_spawn(Interp *i, Node *n) {
        xs_await_task to block until completion. */
     XSFunc *spawn_fn = func_new_ex("__spawn__", NULL, 0,
                                    n->spawn_.expr, i->env, NULL, NULL);
-    Value *v = xs_func_new(spawn_fn);
+    Value *v = xs_func_take(spawn_fn);
 #ifdef XS_WASM
     /* WASI has no usable threads; run the spawned body synchronously
        and return a resolved-future map so `await` sees the result
@@ -5867,7 +5984,7 @@ static Value *eval_send_expr(Interp *i, Node *n) {
             char **keys = map_keys(actor->state, &nkeys);
             for (int j = 0; j < nkeys; j++) {
                 Value *updated = env_get(wrapper, keys[j]);
-                if (updated) map_set(actor->state, keys[j], value_incref(updated));
+                if (updated) map_set(actor->state, keys[j], updated);
                 free(keys[j]);
             }
             free(keys);
@@ -5991,7 +6108,7 @@ static Value *eval_struct_init(Interp *i, Node *n) {
                     int nk=0; char **ks=map_keys(base->inst->fields,&nk);
                     for (int j=0;j<nk;j++) {
                         Value *v=map_get(base->inst->fields,ks[j]);
-                        if (v) map_set(inst->inst->fields,ks[j],value_incref(v));
+                        if (v) map_set(inst->inst->fields,ks[j], v);
                         free(ks[j]);
                     }
                     free(ks);
@@ -5999,7 +6116,7 @@ static Value *eval_struct_init(Interp *i, Node *n) {
                     int nk=0; char **ks=map_keys(base->map,&nk);
                     for (int j=0;j<nk;j++) {
                         Value *v=map_get(base->map,ks[j]);
-                        if (v) map_set(inst->inst->fields,ks[j],value_incref(v));
+                        if (v) map_set(inst->inst->fields,ks[j], v);
                         free(ks[j]);
                     }
                     free(ks);
@@ -6010,7 +6127,7 @@ static Value *eval_struct_init(Interp *i, Node *n) {
             for (int j=0;j<n->struct_init.fields.len;j++) {
                 char *fname = n->struct_init.fields.items[j].key;
                 Value *fv = EVAL(i, n->struct_init.fields.items[j].val);
-                map_set(inst->inst->fields, fname, value_incref(fv));
+                map_set(inst->inst->fields, fname, fv);
                 value_decref(fv);
             }
             /* Validate: check for missing required fields */
@@ -6046,7 +6163,7 @@ static Value *eval_struct_init(Interp *i, Node *n) {
     for (int j=0;j<n->struct_init.fields.len;j++) {
         char *fname = n->struct_init.fields.items[j].key;
         Value *fv = EVAL(i, n->struct_init.fields.items[j].val);
-        map_set(m->map, fname, value_incref(fv));
+        map_set(m->map, fname, fv);
         value_decref(fv);
     }
     if (n->struct_init.rest) {
@@ -6056,7 +6173,7 @@ static Value *eval_struct_init(Interp *i, Node *n) {
             for (int j=0;j<nk;j++) {
                 if (!map_has(m->map, ks[j])) {
                     Value *v=map_get(base->map,ks[j]);
-                    if (v) map_set(m->map,ks[j],value_incref(v));
+                    if (v) map_set(m->map,ks[j], v);
                 }
                 free(ks[j]);
             }
@@ -6538,7 +6655,7 @@ Value *interp_eval(Interp *i, Node *n) {
                 value_decref(sv);
             } else {
                 Value *ev = EVAL(i, elem);
-                if (!i->cf.signal) array_push(arr->arr, ev);
+                if (!i->cf.signal) array_take(arr->arr, ev);
                 else { value_decref(ev); break; }
             }
         }
@@ -6587,11 +6704,11 @@ Value *interp_eval(Interp *i, Node *n) {
             Value *vv = EVAL(i, n->lit_map.vals.items[j]);
             /* Identifier keys (e.g. { x: 5 }) are treated as string keys "x" */
             if (VAL_TAG(kn) == NODE_IDENT) {
-                map_set(map->map, kn->ident.name, value_incref(vv));
+                map_set(map->map, kn->ident.name, vv);
             } else {
                 Value *kv = EVAL(i, kn);
                 if (VAL_TAG(kv) == XS_STR) {
-                    map_set(map->map, kv->s, value_incref(vv));
+                    map_set(map->map, kv->s, vv);
                 }
                 value_decref(kv);
             }
@@ -6748,10 +6865,10 @@ Value *interp_eval(Interp *i, Node *n) {
                 }
             } else if (VAL_TAG(obj) == XS_MAP || VAL_TAG(obj) == XS_MODULE) {
                 if (VAL_TAG(idx) == XS_STR) {
-                    map_set(obj->map, idx->s, value_incref(result));
+                    map_set(obj->map, idx->s, result);
                 } else {
                     char *ks = value_str(idx);
-                    map_set(obj->map, ks, value_incref(result));
+                    map_set(obj->map, ks, result);
                     free(ks);
                 }
             }
@@ -6805,13 +6922,13 @@ Value *interp_eval(Interp *i, Node *n) {
         } else if (VAL_TAG(target) == NODE_FIELD) {
             Value *obj = EVAL(i, target->field.obj);
             if (VAL_TAG(obj) == XS_INST) {
-                map_set(obj->inst->fields, target->field.name, value_incref(result));
+                map_set(obj->inst->fields, target->field.name, result);
             } else if (VAL_TAG(obj) == XS_MAP || VAL_TAG(obj) == XS_MODULE) {
-                map_set(obj->map, target->field.name, value_incref(result));
+                map_set(obj->map, target->field.name, result);
             } else if (VAL_TAG(obj) == XS_STRUCT_VAL) {
-                map_set(obj->st->fields, target->field.name, value_incref(result));
+                map_set(obj->st->fields, target->field.name, result);
             } else if (VAL_TAG(obj) == XS_ACTOR && obj->actor) {
-                map_set(obj->actor->state, target->field.name, value_incref(result));
+                map_set(obj->actor->state, target->field.name, result);
             }
             value_decref(obj);
             /* Reactive notify: see comment above. */
@@ -7727,7 +7844,7 @@ do_call: ;
                 }
             }
         }
-        Value *v = xs_func_new(fn);
+        Value *v = xs_func_take(fn);
         return v;
     }
 
@@ -8087,8 +8204,7 @@ static Value *load_xs_module_file(Interp *i, const char *filepath) {
            so that scripts and throwaway files just work. */
         if (has_exports && !pubname_has(pubs, bname)) continue;
         const char *publish_as = alias_lookup(aliases, bname);
-        map_set(m, publish_as ? publish_as : bname,
-                value_incref(i->env->bindings[j].value));
+        map_set(m, publish_as ? publish_as : bname, i->env->bindings[j].value);
     }
     alias_free(aliases);
     pubname_free(pubs);
@@ -8457,8 +8573,8 @@ static Value *native_parser_peek(Interp *interp, Value **args, int argc) {
         offset = (int)VAL_INT(args[0]);
     Token *tok = parser_peek_token(g_active_parser, offset);
     Value *m = xs_map_new();
-    map_set(m->map, "kind", xs_str(token_kind_name(tok->kind)));
-    map_set(m->map, "value", xs_str(tok->sval ? tok->sval : token_kind_name(tok->kind)));
+    map_take(m->map, "kind", xs_str(token_kind_name(tok->kind)));
+    map_take(m->map, "value", xs_str(tok->sval ? tok->sval : token_kind_name(tok->kind)));
     map_take(m->map, "line", xs_int(tok->span.line));
     map_take(m->map, "col", xs_int(tok->span.col));
     return m;
@@ -8481,8 +8597,8 @@ static Node *plugin_try_syntax_handler_impl(Parser *p, Token *tok) {
 
     /* build token map: #{ kind: "...", value: "...", line: N, col: N } */
     Value *token_map = xs_map_new();
-    map_set(token_map->map, "kind", xs_str(token_kind_name(tok->kind)));
-    map_set(token_map->map, "value", xs_str(tok->sval ? tok->sval : token_kind_name(tok->kind)));
+    map_take(token_map->map, "kind", xs_str(token_kind_name(tok->kind)));
+    map_take(token_map->map, "value", xs_str(tok->sval ? tok->sval : token_kind_name(tok->kind)));
     map_take(token_map->map, "line", xs_int(tok->span.line));
     map_take(token_map->map, "col", xs_int(tok->span.col));
 
@@ -8547,8 +8663,8 @@ static Node *plugin_try_syntax_expr_handler_impl(Parser *p, Token *tok) {
     if (g_n_syntax_expr_handlers == 0 || !g_plugin_interp) return NULL;
 
     Value *token_map = xs_map_new();
-    map_set(token_map->map, "kind", xs_str(token_kind_name(tok->kind)));
-    map_set(token_map->map, "value", xs_str(tok->sval ? tok->sval : token_kind_name(tok->kind)));
+    map_take(token_map->map, "kind", xs_str(token_kind_name(tok->kind)));
+    map_take(token_map->map, "value", xs_str(tok->sval ? tok->sval : token_kind_name(tok->kind)));
     map_take(token_map->map, "line", xs_int(tok->span.line));
     map_take(token_map->map, "col", xs_int(tok->span.col));
 
@@ -8841,8 +8957,7 @@ static Value *native_plugin_hooks(Interp *interp, Value **args, int argc) {
     Value *ov_map = xs_map_new();
     for (int j = 0; j < g_n_parser_overrides; j++) {
         if (g_parser_overrides[j].callback && g_parser_overrides[j].keyword[0])
-            map_set(ov_map->map, g_parser_overrides[j].keyword,
-                    value_incref(g_parser_overrides[j].callback));
+            map_set(ov_map->map, g_parser_overrides[j].keyword, g_parser_overrides[j].callback);
     }
     map_set(hooks->map, "overrides", ov_map); value_decref(ov_map);
 
@@ -9904,7 +10019,7 @@ void interp_exec(Interp *i, Node *stmt) {
     case NODE_FN_DECL: {
         if (!stmt->fn_decl.body) break;
         XSFunc *fn = func_from_decl(i, stmt);
-        Value *v = xs_func_new(fn);
+        Value *v = xs_func_take(fn);
         if (stmt->fn_decl.name) {
             Value *existing = env_get(i->env, stmt->fn_decl.name);
             /* hoist_functions already bound this exact decl at top
@@ -10030,17 +10145,17 @@ void interp_exec(Interp *i, Node *stmt) {
             if (VAL_TAG(mem) == NODE_FN_DECL) {
                 XSFunc *fn = func_from_decl(i, mem);
                 fn->owner = cls;
-                Value *fv = xs_func_new(fn);
+                Value *fv = xs_func_take(fn);
                 if (mem->fn_decl.name) {
                     if (mem->fn_decl.is_static)
-                        map_set(cls->static_methods, mem->fn_decl.name, fv);
+                        map_take(cls->static_methods, mem->fn_decl.name, fv);
                     else
-                        map_set(cls->methods, mem->fn_decl.name, fv);
+                        map_take(cls->methods, mem->fn_decl.name, fv);
                 }
                 else value_decref(fv);
             } else if (VAL_TAG(mem) == NODE_LET || VAL_TAG(mem) == NODE_VAR) {
                 Value *def = mem->let.value ? EVAL(i, mem->let.value) : value_incref(XS_NULL_VAL);
-                if (mem->let.name) map_set(cls->fields, mem->let.name, def);
+                if (mem->let.name) map_take(cls->fields, mem->let.name, def);
                 else value_decref(def);
             }
         }
@@ -10080,7 +10195,7 @@ void interp_exec(Interp *i, Node *stmt) {
             }
             /* Store all methods (including handle) in methods map */
             if (m->fn_decl.name) {
-                Value *fv = xs_func_new(fn);
+                Value *fv = xs_func_take(fn);
                 map_set(actor->methods, m->fn_decl.name, fv);
                 value_decref(fv);
             }
@@ -10121,13 +10236,13 @@ void interp_exec(Interp *i, Node *stmt) {
             if (strcmp(tname, "Debug") == 0) {
                 Value *dbg_fn = xs_native(builtin_debug_to_string);
                 map_set(cls->methods, "to_string", dbg_fn);
-                map_set(cls->methods, "debug", value_incref(dbg_fn));
+                map_take(cls->methods, "debug", dbg_fn);
             } else if (strcmp(tname, "Clone") == 0) {
                 Value *clone_fn = xs_native(builtin_clone);
-                map_set(cls->methods, "clone", clone_fn);
+                map_take(cls->methods, "clone", clone_fn);
             } else if (strcmp(tname, "PartialEq") == 0 || strcmp(tname, "Eq") == 0) {
                 Value *eq_fn = xs_native(builtin_struct_eq);
-                map_set(cls->methods, "eq", eq_fn);
+                map_take(cls->methods, "eq", eq_fn);
             }
         }
         Value *cls_val = xs_calloc(1, sizeof(Value));
@@ -10151,11 +10266,10 @@ void interp_exec(Interp *i, Node *stmt) {
                 en->refcount  = 1;
                 Value *ev = xs_calloc(1, sizeof(Value));
                 ev->tag = XS_ENUM_VAL; ev->refcount = 1; ev->en = en;
-                map_set(enum_map, v->name, ev);
+                map_take(enum_map, v->name, ev);
                 value_decref(vv);
             } else {
-                Value *ctor = make_enum_ctor_native(stmt->enum_decl.name, v->name);
-                map_set(enum_map, v->name, ctor);
+                map_take(enum_map, v->name, make_enum_ctor_native(stmt->enum_decl.name, v->name));
             }
         }
 
@@ -10191,7 +10305,7 @@ void interp_exec(Interp *i, Node *stmt) {
                         if (!found) {
                             Value *dfn = map_get(defaults->map, ks[j]);
                             if (dfn && VAL_TAG(dfn) == XS_FUNC) {
-                                map_set(cls->methods, ks[j], value_incref(dfn));
+                                map_set(cls->methods, ks[j], dfn);
                             }
                         }
                         free(ks[j]);
@@ -10216,11 +10330,11 @@ void interp_exec(Interp *i, Node *stmt) {
             Node *mem = stmt->impl_decl.members.items[j];
             if (VAL_TAG(mem) == NODE_FN_DECL && mem->fn_decl.body) {
                 XSFunc *fn = func_from_decl(i, mem);
-                Value *fv = xs_func_new(fn);
+                Value *fv = xs_func_take(fn);
                 if (cls && mem->fn_decl.name)
-                    map_set(cls->methods, mem->fn_decl.name, value_incref(fv));
+                    map_set(cls->methods, mem->fn_decl.name, fv);
                 if (enum_impl && mem->fn_decl.name)
-                    map_set(enum_impl, mem->fn_decl.name, value_incref(fv));
+                    map_set(enum_impl, mem->fn_decl.name, fv);
                 if (mem->fn_decl.name)
                     env_define(i->env, mem->fn_decl.name, fv, 1);
                 value_decref(fv);
@@ -10827,7 +10941,7 @@ void interp_exec(Interp *i, Node *stmt) {
         }
         XSMap *m = map_new();
         for (int j=0;j<i->env->len;j++)
-            map_set(m, i->env->bindings[j].name, value_incref(i->env->bindings[j].value));
+            map_set(m, i->env->bindings[j].name, i->env->bindings[j].value);
         pop_env(i);
         i->env = saved;
         Value *mod = xs_module(m);
@@ -10843,27 +10957,26 @@ void interp_exec(Interp *i, Node *stmt) {
         for (int j = 0; j < stmt->trait_decl.n_methods; j++) {
             array_take(methods_arr->arr, xs_str(stmt->trait_decl.method_names[j]));
         }
-        map_set(trait_map->map, "__methods__", methods_arr);
+        map_take(trait_map->map, "__methods__", methods_arr);
         Value *defaults_map = xs_map_new();
         for (int j = 0; j < stmt->trait_decl.methods.len; j++) {
             Node *meth = stmt->trait_decl.methods.items[j];
             if (VAL_TAG(meth) == NODE_FN_DECL && meth->fn_decl.body) {
                 XSFunc *fn = func_from_decl(i, meth);
-                Value *fv = xs_func_new(fn);
-                map_set(defaults_map->map, meth->fn_decl.name, fv);
+                map_take(defaults_map->map, meth->fn_decl.name, xs_func_take(fn));
             }
         }
-        map_set(trait_map->map, "__defaults__", defaults_map);
+        map_take(trait_map->map, "__defaults__", defaults_map);
         if (stmt->trait_decl.super_trait) {
-            map_set(trait_map->map, "__super__", xs_str(stmt->trait_decl.super_trait));
+            map_take(trait_map->map, "__super__", xs_str(stmt->trait_decl.super_trait));
         }
         if (stmt->trait_decl.n_assoc_types > 0) {
             Value *assoc = xs_array_new();
             for (int j = 0; j < stmt->trait_decl.n_assoc_types; j++)
                 array_take(assoc->arr, xs_str(stmt->trait_decl.assoc_types[j]));
-            map_set(trait_map->map, "__assoc_types__", assoc);
+            map_take(trait_map->map, "__assoc_types__", assoc);
         }
-        map_set(trait_map->map, "__name__", xs_str(stmt->trait_decl.name));
+        map_take(trait_map->map, "__name__", xs_str(stmt->trait_decl.name));
         env_define(i->env, stmt->trait_decl.name, trait_map, 1);
         value_decref(trait_map);
         break;
@@ -11085,7 +11198,7 @@ void interp_exec(Interp *i, Node *stmt) {
 
         XSFunc *fn = func_new_ex(stmt->tag_decl.name, params, nparams,
                                  stmt->tag_decl.body, i->env, defaults, varflags);
-        Value *v = xs_func_new(fn);
+        Value *v = xs_func_take(fn);
         if (stmt->tag_decl.name)
             env_define(i->env, stmt->tag_decl.name, v, 1);
         value_decref(v);
@@ -11116,7 +11229,7 @@ static void hoist_functions(Interp *i, NodeList *stmts) {
         }
 
         XSFunc *fn = func_from_decl(i, stmt);
-        Value *v = xs_func_new(fn);
+        Value *v = xs_func_take(fn);
         Value *existing = overloads_earlier ? env_get(i->env, stmt->fn_decl.name) : NULL;
         if (existing && VAL_TAG(existing) == XS_OVERLOAD) {
             array_push(existing->overload, v);

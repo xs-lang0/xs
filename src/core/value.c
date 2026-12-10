@@ -187,10 +187,18 @@ Value *xs_map_new(void) {
     return v;
 }
 
+/* a new value for a function something else also holds */
 Value *xs_func_new(XSFunc *fn) {
     Value *v = val_alloc(XS_FUNC);
     v->fn = fn;
     fn->refcount++;
+    return v;
+}
+
+/* a value for a function just made: it takes the maker's reference */
+Value *xs_func_take(XSFunc *fn) {
+    Value *v = val_alloc(XS_FUNC);
+    v->fn = fn;
     return v;
 }
 
@@ -238,6 +246,18 @@ Value *xs_regex(const char *pattern) {
 // refcount
 Value *(value_incref)(Value *v) {
     return value_incref_inl(v);
+}
+
+static void class_release(XSClass *c) {
+    if (!c || --c->refcount > 0) return;
+    free(c->name);
+    if (c->fields)         map_free(c->fields);
+    if (c->methods)        map_free(c->methods);
+    if (c->static_methods) map_free(c->static_methods);
+    free(c->bases); /* base pointers only, not the classes themselves */
+    for (int ti = 0; ti < c->ntraits; ti++) free(c->traits[ti]);
+    free(c->traits);
+    free(c);
 }
 
 static void free_value(Value *v) {
@@ -310,19 +330,7 @@ static void free_value(Value *v) {
             }
             break;
         case XS_CLASS_VAL:
-            if (v->cls) {
-                v->cls->refcount--;
-                if (v->cls->refcount <= 0) {
-                    free(v->cls->name);
-                    if (v->cls->fields)         map_free(v->cls->fields);
-                    if (v->cls->methods)        map_free(v->cls->methods);
-                    if (v->cls->static_methods) map_free(v->cls->static_methods);
-                    free(v->cls->bases); /* base pointers only, not the classes themselves */
-                    for (int ti = 0; ti < v->cls->ntraits; ti++) free(v->cls->traits[ti]);
-                    free(v->cls->traits);
-                    free(v->cls);
-                }
-            }
+            class_release(v->cls);
             break;
         case XS_INST:
             if (v->inst) {
@@ -330,6 +338,8 @@ static void free_value(Value *v) {
                 if (v->inst->refcount <= 0) {
                     if (v->inst->fields)  map_free(v->inst->fields);
                     if (v->inst->methods) map_free(v->inst->methods);
+                    /* every instance holds its class */
+                    class_release(v->inst->class_);
                     free(v->inst);
                 }
             }

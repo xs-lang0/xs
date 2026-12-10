@@ -116,7 +116,7 @@ int node_tag_from_string(const char *s) {
 Value *node_to_xs_map(Node *n) {
     if (!n) return value_incref(XS_NULL_VAL);
     Value *m = xs_map_new();
-    map_set(m->map, "tag", xs_str(node_tag_to_string((NodeTag)VAL_TAG(n))));
+    map_take(m->map, "tag", xs_str(node_tag_to_string((NodeTag)VAL_TAG(n))));
     if (n->span.line > 0) map_take(m->map, "line", xs_int(n->span.line));
 
     switch (VAL_TAG(n)) {
@@ -124,71 +124,71 @@ Value *node_to_xs_map(Node *n) {
         map_take(m->map, "value", xs_int(n->lit_int.ival));
         break;
     case NODE_LIT_FLOAT:
-        map_set(m->map, "value", xs_float(n->lit_float.fval));
+        map_take(m->map, "value", xs_float(n->lit_float.fval));
         break;
     case NODE_LIT_STRING:
     case NODE_INTERP_STRING:
-        map_set(m->map, "value", xs_str(n->lit_string.sval ? n->lit_string.sval : ""));
+        map_take(m->map, "value", xs_str(n->lit_string.sval ? n->lit_string.sval : ""));
         break;
     case NODE_LIT_BOOL:
-        map_set(m->map, "value", n->lit_bool.bval ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
+        map_take(m->map, "value", n->lit_bool.bval ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL));
         break;
     case NODE_LIT_NULL:
         break;
     case NODE_IDENT:
-        map_set(m->map, "name", xs_str(n->ident.name ? n->ident.name : ""));
+        map_take(m->map, "name", xs_str(n->ident.name ? n->ident.name : ""));
         break;
     case NODE_BINOP:
-        map_set(m->map, "op", xs_str(n->binop.op));
-        map_set(m->map, "left", node_to_xs_map(n->binop.left));
-        map_set(m->map, "right", node_to_xs_map(n->binop.right));
+        map_take(m->map, "op", xs_str(n->binop.op));
+        map_take(m->map, "left", node_to_xs_map(n->binop.left));
+        map_take(m->map, "right", node_to_xs_map(n->binop.right));
         break;
     case NODE_UNARY:
-        map_set(m->map, "op", xs_str(n->unary.op));
-        map_set(m->map, "expr", node_to_xs_map(n->unary.expr));
+        map_take(m->map, "op", xs_str(n->unary.op));
+        map_take(m->map, "expr", node_to_xs_map(n->unary.expr));
         break;
     case NODE_CALL: {
-        map_set(m->map, "callee", node_to_xs_map(n->call.callee));
+        map_take(m->map, "callee", node_to_xs_map(n->call.callee));
         Value *args = xs_array_new();
         for (int j = 0; j < n->call.args.len; j++)
-            array_push(args->arr, node_to_xs_map(n->call.args.items[j]));
-        map_set(m->map, "args", args);
+            array_take(args->arr, node_to_xs_map(n->call.args.items[j]));
+        map_take(m->map, "args", args);
         break;
     }
     case NODE_IF:
-        map_set(m->map, "cond", node_to_xs_map(n->if_expr.cond));
-        map_set(m->map, "then", node_to_xs_map(n->if_expr.then));
+        map_take(m->map, "cond", node_to_xs_map(n->if_expr.cond));
+        map_take(m->map, "then", node_to_xs_map(n->if_expr.then));
         if (n->if_expr.else_branch)
-            map_set(m->map, "else", node_to_xs_map(n->if_expr.else_branch));
+            map_take(m->map, "else", node_to_xs_map(n->if_expr.else_branch));
         break;
     case NODE_BLOCK: {
         Value *stmts = xs_array_new();
         for (int j = 0; j < n->block.stmts.len; j++)
-            array_push(stmts->arr, node_to_xs_map(n->block.stmts.items[j]));
-        map_set(m->map, "stmts", stmts);
+            array_take(stmts->arr, node_to_xs_map(n->block.stmts.items[j]));
+        map_take(m->map, "stmts", stmts);
         if (n->block.expr)
-            map_set(m->map, "expr", node_to_xs_map(n->block.expr));
+            map_take(m->map, "expr", node_to_xs_map(n->block.expr));
         break;
     }
     case NODE_LET: case NODE_VAR:
-        map_set(m->map, "name", xs_str(n->let.name ? n->let.name : ""));
-        if (n->let.value) map_set(m->map, "value", node_to_xs_map(n->let.value));
+        map_take(m->map, "name", xs_str(n->let.name ? n->let.name : ""));
+        if (n->let.value) map_take(m->map, "value", node_to_xs_map(n->let.value));
         break;
     case NODE_RETURN:
-        if (n->ret.value) map_set(m->map, "value", node_to_xs_map(n->ret.value));
+        if (n->ret.value) map_take(m->map, "value", node_to_xs_map(n->ret.value));
         break;
     case NODE_ASSIGN:
-        map_set(m->map, "target", node_to_xs_map(n->assign.target));
-        map_set(m->map, "value", node_to_xs_map(n->assign.value));
+        map_take(m->map, "target", node_to_xs_map(n->assign.target));
+        map_take(m->map, "value", node_to_xs_map(n->assign.value));
         break;
     case NODE_FOR:
-        map_set(m->map, "pattern", node_to_xs_map(n->for_loop.pattern));
-        map_set(m->map, "iter", node_to_xs_map(n->for_loop.iter));
-        map_set(m->map, "body", node_to_xs_map(n->for_loop.body));
+        map_take(m->map, "pattern", node_to_xs_map(n->for_loop.pattern));
+        map_take(m->map, "iter", node_to_xs_map(n->for_loop.iter));
+        map_take(m->map, "body", node_to_xs_map(n->for_loop.body));
         break;
     case NODE_WHILE:
-        map_set(m->map, "cond", node_to_xs_map(n->while_loop.cond));
-        map_set(m->map, "body", node_to_xs_map(n->while_loop.body));
+        map_take(m->map, "cond", node_to_xs_map(n->while_loop.cond));
+        map_take(m->map, "body", node_to_xs_map(n->while_loop.body));
         break;
     case NODE_LAMBDA: {
         Value *params = xs_array_new();
@@ -196,45 +196,45 @@ Value *node_to_xs_map(Node *n) {
             Param *pm = &n->lambda.params.items[j];
             array_take(params->arr, xs_str(pm->name ? pm->name : "_"));
         }
-        map_set(m->map, "params", params);
-        map_set(m->map, "body", node_to_xs_map(n->lambda.body));
+        map_take(m->map, "params", params);
+        map_take(m->map, "body", node_to_xs_map(n->lambda.body));
         break;
     }
     case NODE_FN_DECL: {
-        map_set(m->map, "name", xs_str(n->fn_decl.name ? n->fn_decl.name : ""));
+        map_take(m->map, "name", xs_str(n->fn_decl.name ? n->fn_decl.name : ""));
         Value *params = xs_array_new();
         for (int j = 0; j < n->fn_decl.params.len; j++) {
             Param *pm = &n->fn_decl.params.items[j];
             array_take(params->arr, xs_str(pm->name ? pm->name : "_"));
         }
-        map_set(m->map, "params", params);
-        map_set(m->map, "body", node_to_xs_map(n->fn_decl.body));
+        map_take(m->map, "params", params);
+        map_take(m->map, "body", node_to_xs_map(n->fn_decl.body));
         break;
     }
     case NODE_LIT_DURATION:
         map_take(m->map, "ns", xs_int(n->lit_duration.ns));
         break;
     case NODE_PAUSE:
-        map_set(m->map, "duration", node_to_xs_map(n->pause_.duration));
+        map_take(m->map, "duration", node_to_xs_map(n->pause_.duration));
         break;
     case NODE_DEL:
-        map_set(m->map, "name", xs_str(n->del_.name));
+        map_take(m->map, "name", xs_str(n->del_.name));
         break;
     case NODE_METHOD_CALL: {
-        map_set(m->map, "obj", node_to_xs_map(n->method_call.obj));
-        map_set(m->map, "method", xs_str(n->method_call.method ? n->method_call.method : ""));
+        map_take(m->map, "obj", node_to_xs_map(n->method_call.obj));
+        map_take(m->map, "method", xs_str(n->method_call.method ? n->method_call.method : ""));
         Value *mc_args = xs_array_new();
         for (int j = 0; j < n->method_call.args.len; j++)
-            array_push(mc_args->arr, node_to_xs_map(n->method_call.args.items[j]));
-        map_set(m->map, "args", mc_args);
+            array_take(mc_args->arr, node_to_xs_map(n->method_call.args.items[j]));
+        map_take(m->map, "args", mc_args);
         break;
     }
     case NODE_INDEX:
-        map_set(m->map, "obj", node_to_xs_map(n->index.obj));
-        map_set(m->map, "index", node_to_xs_map(n->index.index));
+        map_take(m->map, "obj", node_to_xs_map(n->index.obj));
+        map_take(m->map, "index", node_to_xs_map(n->index.index));
         break;
     case NODE_THROW:
-        if (n->throw_.value) map_set(m->map, "value", node_to_xs_map(n->throw_.value));
+        if (n->throw_.value) map_take(m->map, "value", node_to_xs_map(n->throw_.value));
         break;
     default:
         break;
