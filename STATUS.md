@@ -246,15 +246,19 @@ AOT transpiler.
 
 | Build | What it gives you | Where |
 |-------|-------------------|-------|
-| `make wasm` | full runtime as `xs.wasm` (~1.4 MB), wasi target. The native binary's feature set, less what needs threads or a deep stack (below). | release artefact |
+| `make wasm` | full runtime as `xs.wasm` (~1.4 MB), wasi target: the VM, the tree-walker and the transpilers. The native binary's feature set, less the JIT and what needs threads or a deep stack (below). | release artefact |
 | `make wasm-browser` | stripped runtime as `xs-browser.wasm` (~600 kB after wasm-opt). TLS / x509 / RSA / EC / http_server / pkg / lint / doc / coverage are dropped, hashes / mac / kdf / symcipher kept. | release artefact, hosted at `static.xslang.org/xs.wasm` |
 
-WASI has no threads and a wasm engine gives the code it runs well under
-a megabyte of call stack, so both builds differ from the native binary
-in four ways: `spawn` runs its block to the end before going on (an
-error in it still waits for `await`), a generator works out all its
-values when it's made, the interpreter's call-depth cap is 200, and
-the nesting limit is 1000 levels. Going past either limit is a
+Both builds run programs on the VM, as the native binary does, after
+the same checks; `--interp` picks the tree-walker, and a program that
+hooks the evaluator or the parser gets it anyway. WASI has no threads
+and a wasm engine gives the code it runs well under a megabyte of call
+stack, so they differ from the native binary in a few ways: `spawn`
+runs its block to the end before going on (an error in it still waits
+for `await`), and code nested more than 1000 levels deep is a parse
+error. Under `--interp` the call-depth cap is 200 and a generator works
+out all its values when it's made; the VM pauses generators as usual
+and recurses as deep as it does natively. Going past a limit is a
 catchable `StackOverflow` or a parse error, not a crash.
 
 The browser SDK at `static.xslang.org/xs.js` wraps `xs-browser.wasm`
@@ -322,7 +326,7 @@ regression layers under wasmtime.
 | Linux (x86-64) | builds and tests pass; ASan + UBSan also clean |
 | macOS (aarch64) | builds and tests pass |
 | Windows (MinGW, x86-64) | builds and tests pass, statically linked (`-static` in Makefile) |
-| WASM (wasi-sdk 25) | conformance + regression layers pass under wasmtime 25; the three regression files that need threads or a native-sized stack are skipped there |
+| WASM (wasi-sdk 25) | conformance + regression layers pass under wasmtime 25 on both the VM and `--interp`; the few regression files that need threads or a native-sized stack are skipped there |
 | iOS (arm64 device + x86_64 sim) | `make ios` produces `xs-ios.a` static archive (no JIT, App Store policy) |
 | Android (arm64-v8a, armeabi-v7a, x86_64) | `make android` via NDK r25+ produces `libxs.so` per ABI |
 | ESP32 (xtensa) | `make esp32` produces `libxs.a` for an ESP-IDF component (VM-only build) |
@@ -339,8 +343,8 @@ regression layers under wasmtime.
 
 ## Known Footguns
 
-- Interpreter has a 500-frame call-depth cap (200 in `xs.wasm`;
-  `XS_MAX_DEPTH` overrides).
+- Interpreter has a 500-frame call-depth cap (200 in `xs.wasm`'s
+  `--interp`; `XS_MAX_DEPTH` overrides).
   Hitting it throws `StackOverflow`; switch to the VM if you're
   recursing deep. Tail calls (`return f(...)` outside a `try`, in a
   function without `defer`) don't count against it on the interpreter,

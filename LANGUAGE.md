@@ -1390,7 +1390,7 @@ for x in count_up(5) {
 
 Generators pause at each `yield` and resume when the next value is requested, so one can be endless: take what you need with `.next()` or `break` out of the loop. They work with `for..in` loops, spreads (`[...g]`), comprehensions and `.collect()`, which run them to the end. A `finally` or `defer` inside a generator runs when the generator does, not when it's made.
 
-On `--emit c`, on `--emit wasm` and in the `xs.wasm` runtime (which has no threads to pause one on) a generator's values are worked out in full when it's created, so an endless one doesn't finish there.
+On `--emit c`, on `--emit wasm` and under `xs.wasm --interp` (a tree-walker with no threads to pause one on) a generator's values are worked out in full when it's created, so an endless one doesn't finish there.
 
 ---
 
@@ -3672,19 +3672,20 @@ The `build` command compiles to a `.xsc` file that can be distributed and run wi
 
 ### WebAssembly (WASM)
 
-XS can be compiled to WebAssembly using wasi-sdk, allowing the full interpreter to run in the browser or any WASM runtime.
+XS can be compiled to WebAssembly using wasi-sdk, so the whole runtime runs in the browser or any WASM runtime.
 
 ```bash
 make wasm    # produces xs.wasm
 ```
 
-The WASM build includes the interpreter, VM, semantic analysis, type checking, effects, pattern matching, generators, closures, enums, structs, classes, duration literals, temporal primitives, and the JS/C transpiler. Output matches the native binary on the suites that don't require networking, real filesystem access, signals, or native plugins.
+The WASM build includes the VM (the default, as natively), the tree-walker (`--interp`), semantic analysis, type checking, effects, pattern matching, generators, closures, enums, structs, classes, duration literals, temporal primitives, and the JS/C transpiler. Output matches the native binary on the suites that don't require networking, real filesystem access, signals, or native plugins.
 
 Not available in WASM:
 - Networking (HTTP, sockets, TLS) - no raw sockets in browser
 - File system - uses a custom virtual FS in the browser, not real disk
 - Native plugins (.so/.dll) - no dlopen in WASM
-- JIT compilation - can't map executable memory
+- JIT compilation - can't map executable memory (`--jit` runs on the VM)
+- Threads - `spawn` runs its block to the end before going on
 - REPL - needs terminal stdin
 - LSP/DAP - needs stdio/socket communication
 - Profiler sampling (SIGPROF) - no signals in WASM

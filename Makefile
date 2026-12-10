@@ -71,6 +71,7 @@ CORE_SRCS = src/core/value.c \
 COMPILER_SRCS = src/compiler/match_compiler.c
 
 RUNTIME_SRCS = src/runtime/interp.c \
+               src/runtime/backend_pick.c \
                src/runtime/interp_ast.c \
                src/runtime/interp_enum.c \
                src/runtime/interp_nodemap.c \

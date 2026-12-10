@@ -12,6 +12,13 @@
 #include "core/lexer.h"
 #include "core/parser.h"
 #include "diagnostic/diagnostic.h"
+#include "runtime/backend_pick.h"
+#ifdef XSC_ENABLE_VM
+#include "vm/compiler.h"
+#include "vm/vm.h"
+#include "vm/bytecode.h"
+extern void vm_drain_tasks(void);
+#endif
 #include "runtime/interp.h"
 #include "runtime/error.h"
 #include "semantic/sema.h"
@@ -29,6 +36,7 @@ int main(int argc, char **argv) {
         printf("usage: xs [options] <file.xs>\n");
         printf("  --emit js    transpile to JavaScript\n");
         printf("  --emit c     transpile to C\n");
+        printf("  --interp     run on the tree-walker instead of the VM\n");
         printf("  --check      type check only\n");
         printf("  --strict     require type annotations\n");
         return 0;
@@ -39,6 +47,7 @@ int main(int argc, char **argv) {
     const char *stdin_file = NULL;
     int check_only = 0;
     int strict = 0;
+    int use_interp = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--emit") == 0 && i + 1 < argc) {
@@ -55,6 +64,11 @@ int main(int argc, char **argv) {
             check_only = 1;
         } else if (strcmp(argv[i], "--strict") == 0) {
             strict = 1;
+        } else if (strcmp(argv[i], "--interp") == 0) {
+            use_interp = 1;
+        } else if (strcmp(argv[i], "--vm") == 0 || strcmp(argv[i], "--jit") == 0) {
+            /* no JIT in wasm: --jit is the VM */
+            use_interp = 0;
         } else {
             filename = argv[i];
         }
@@ -134,10 +148,47 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    /* the checks the native binary runs before either backend */
+    int has_plugins = program_has_plugin_use(program);
+    {
+        DiagContext *sdiag = diag_context_new();
+        diag_context_add_source(sdiag, filename, src);
+        if (has_plugins) diag_context_set_lenient(sdiag, 1);
+        SemaCtx sema;
+        sema_init(&sema, has_plugins, strict);
+        sema.diag = sdiag;
+        int sema_errors = sema_analyze(&sema, program, filename);
+        diag_render_all(sdiag);
+        sema_free(&sema);
+        diag_context_free(sdiag);
+        if (sema_errors > 0 && !has_plugins) {
+            fprintf(stderr, "\n%d error%s found.\n", sema_errors, sema_errors > 1 ? "s" : "");
+            free(src);
+            return 1;
+        }
+    }
+
+    extern int g_xs_runtime_error_count;
+#ifdef XSC_ENABLE_VM
+    /* The VM is the default, as on the native binary. Its generators
+       pause without threads, which wasi doesn't have; only programs that
+       hook the evaluator or the parser need the tree-walker. */
+    if (!use_interp && !program_uses_plugin_runtime_hook(program)) {
+        XSProto *proto = compile_program(program);
+        VM *vm = vm_new();
+        int rc = vm_run(vm, proto);
+        vm_drain_tasks();
+        vm_free(vm);
+        proto_free(proto);
+        free(src);
+        if (rc == 0 && g_xs_runtime_error_count > 0) rc = 1;
+        return rc;
+    }
+#endif
+
     Interp *interp = interp_new(filename);
     interp_run(interp, program);
 
-    extern int g_xs_runtime_error_count;
     int had_error = (interp->cf.signal != 0)
                  || interp->had_unhandled_exception
                  || g_xs_runtime_error_count > 0;

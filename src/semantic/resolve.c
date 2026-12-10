@@ -672,6 +672,7 @@ static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx) {
     case NODE_PAT_IDENT:
     case NODE_PAT_RANGE:
     case NODE_PAT_EXPR:
+        break;
     case NODE_IMPORT:
         if (n->import.alias) {
             sym_define(st, n->import.alias, SYM_MODULE_ITEM, NULL, n, 0);

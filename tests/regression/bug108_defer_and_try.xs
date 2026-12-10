@@ -1,4 +1,4 @@
--- skip-backend: xs.wasm (recurses deeper than a wasm engine's call stack allows)
+-- skip-backend: xs.wasm-interp (recurses deeper than the tree-walker can in a wasm engine)
 -- bug108: defer and try. A defer made inside a try body ran when the
 -- try ended in C and wasm instead of when the function returned; a
 -- throw from a call inside a try left that call's defers waiting; C's

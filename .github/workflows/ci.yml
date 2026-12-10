@@ -136,43 +136,51 @@ jobs:
         run: make
       - name: Conformance suite through wasm
         run: |
+          # on the VM (the default, as in the browser) and the tree-walker
           pass=0; fail=0
           for f in tests/conformance/*.xs; do
               name=$(basename "$f" .xs)
-              rc=0; out=$(wasmtime run --dir . xs.wasm -- --interp "$f" 2>&1) || rc=$?
-              if [ $rc -eq 0 ] && echo "$out" | grep -q "CONFORMANCE OK"; then
-                  pass=$((pass + 1))
-                  echo "  ok    $name (wasm)"
-              else
-                  fail=$((fail + 1))
-                  echo "  FAIL  $name (wasm)"
-                  echo "$out" | sed 's/^/        /'
-              fi
+              for be in vm interp; do
+                  rc=0; out=$(wasmtime run --dir . xs.wasm -- --$be "$f" 2>&1) || rc=$?
+                  if [ $rc -eq 0 ] && echo "$out" | grep -q "CONFORMANCE OK"; then
+                      pass=$((pass + 1))
+                      echo "  ok    $name (wasm $be)"
+                  else
+                      fail=$((fail + 1))
+                      echo "  FAIL  $name (wasm $be)"
+                      echo "$out" | sed 's/^/        /'
+                  fi
+              done
           done
           echo "[wasm-conformance] $pass passed, $fail failed"
           [ $fail -eq 0 ]
       - name: Regression corpus through wasm
         run: |
-          # `-- skip-backend: xs.wasm (why)` in a test's first lines
-          # skips it here: no threads under wasi, and a wasm engine's
-          # call stack is a fraction of a native one
+          # A test's first lines can hold `-- skip-backend: xs.wasm (why)`,
+          # which skips it here on both backends, or `xs.wasm-interp`, on
+          # the tree-walker only: no threads under wasi, and a wasm
+          # engine's call stack is a fraction of a native one.
           pass=0; fail=0; skip=0
           for f in tests/regression/*.xs; do
               name=$(basename "$f" .xs)
-              if head -5 "$f" | grep -q "^-- skip-backend:.*xs\.wasm"; then
-                  skip=$((skip + 1))
-                  echo "  skip  $name (wasm)"
-                  continue
-              fi
-              rc=0; out=$(wasmtime run --dir . xs.wasm -- --interp "$f" 2>&1) || rc=$?
-              if [ $rc -eq 0 ]; then
-                  pass=$((pass + 1))
-                  echo "  ok    $name (wasm)"
-              else
-                  fail=$((fail + 1))
-                  echo "  FAIL  $name (wasm)"
-                  echo "$out" | sed 's/^/        /'
-              fi
+              marks=$(head -5 "$f" | grep "^-- skip-backend:" || true)
+              for be in vm interp; do
+                  if echo "$marks" | grep -qE "xs\.wasm([^-]|$)" ||
+                     { [ $be = interp ] && echo "$marks" | grep -q "xs\.wasm-interp"; }; then
+                      skip=$((skip + 1))
+                      echo "  skip  $name (wasm $be)"
+                      continue
+                  fi
+                  rc=0; out=$(wasmtime run --dir . xs.wasm -- --$be "$f" 2>&1) || rc=$?
+                  if [ $rc -eq 0 ]; then
+                      pass=$((pass + 1))
+                      echo "  ok    $name (wasm $be)"
+                  else
+                      fail=$((fail + 1))
+                      echo "  FAIL  $name (wasm $be)"
+                      echo "$out" | sed 's/^/        /'
+                  fi
+              done
           done
           echo "[wasm-regression] $pass passed, $fail failed, $skip skipped"
           [ $fail -eq 0 ]

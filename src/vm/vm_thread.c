@@ -177,8 +177,12 @@ Value *vm_spawn_real(VM *parent, Value *closure) {
     if (xs_thread_create(&th, vm_thread_entry, arg) != 0) {
         free(arg);
         /* Fall back to synchronous execution so the program still makes
-           progress on platforms without thread support. */
+           progress on platforms without thread support (wasi). As on a
+           thread, an error in the body is the awaiter's, not reported here. */
+        extern __thread int g_xs_in_try;
+        g_xs_in_try++;
         Value *r = vm_invoke_public(parent, t->closure, NULL, 0);
+        g_xs_in_try--;
         extern __thread Value *g_xs_pending_throw;
         Value *err = g_xs_pending_throw;
         g_xs_pending_throw = NULL;
