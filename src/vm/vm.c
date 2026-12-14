@@ -2462,6 +2462,30 @@ static int vm_unwind_pending(VM *vm) {
     return 0;
 }
 
+/* A function kept on a map itself is the answer whatever the method cache
+   says, and two maps that land on the same address can hold different
+   ones, so those never go in the cache and hide what is there. Modules
+   live as long as the program and keep it. These stay out of vm_dispatch,
+   where one more variable costs every opcode. */
+static int map_holds_fn(Value *obj, const char *name) {
+    if (VAL_TAG(obj) != XS_MAP) return 0;
+    Value *own = map_get(obj->map, name);
+    return own && (VAL_TAG(own) == XS_CLOSURE || VAL_TAG(own) == XS_NATIVE);
+}
+
+static __attribute__((noinline)) Value *map_ic_lookup(int site, int64_t tag, const char *name,
+                                                      uint8_t *is_module, uint8_t *needs_self,
+                                                      Value *obj) {
+    if (map_holds_fn(obj, name)) return NULL;
+    return ic_lookup_ex(site, tag, name, is_module, needs_self);
+}
+
+static __attribute__((noinline)) void map_ic_update(int site, int64_t tag, const char *name,
+                                                    Value *fn, uint8_t is_module,
+                                                    uint8_t needs_self, Value *obj) {
+    if (!map_holds_fn(obj, name)) ic_update_ex(site, tag, name, fn, is_module, needs_self);
+}
+
 static int vm_dispatch(VM *vm, int stop_frame) {
     CallFrame   *frame      = FRAME;
     XSProto     *cur_proto  = NULL;
@@ -3943,7 +3967,6 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             uint8_t mc_cached_is_module = 0;
             uint8_t mc_cached_needs_self = 0;
             int mc_cache_hit = 0;
-            int mc_own = 0;   /* found on the map itself: never cached */
 
             /* Universal to_str / to_string: works on every value (incl.
                instances stored as XS_MAP{__type}). Inserted before the
@@ -4356,17 +4379,6 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         goto map_generic_method;
                     }
                 } else {
-                    /* a function kept on a map itself is the answer
-                       whatever else matches, and two maps that land on
-                       the same address can hold different ones, so it's
-                       looked up each time and never cached. Modules live
-                       as long as the program and keep the cache. */
-                    Value *own = VAL_TAG(mc_obj) == XS_MAP ? map_get(mc_obj->map, mc_name) : NULL;
-                    if (own && (VAL_TAG(own) == XS_CLOSURE || VAL_TAG(own) == XS_NATIVE)) {
-                        mc_cached_fn = own;
-                        mc_own = 1;
-                        goto map_generic_method;
-                    }
                     int64_t type_tag = (int64_t)(intptr_t)mc_obj->map;
                     Value *type_name = map_get_lit(mc_obj->map, "__type");
                     if (type_name && VAL_TAG(type_name) == XS_STR && type_name->s) {
@@ -4376,9 +4388,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         }
                         type_tag ^= (int64_t)h;
                     }
-                    Value *cached = ic_lookup_ex(mc_site_id, type_tag, mc_name,
-                                                 &mc_cached_is_module,
-                                                 &mc_cached_needs_self);
+                    Value *cached = map_ic_lookup(mc_site_id, type_tag, mc_name,
+                                                  &mc_cached_is_module,
+                                                  &mc_cached_needs_self, mc_obj);
                     if (cached && (VAL_TAG(cached) == XS_CLOSURE ||
                                    VAL_TAG(cached) == XS_NATIVE ||
                                    VAL_TAG(cached) == XS_FUNC)) {
@@ -4834,7 +4846,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                the same receiver + method name hits fast and
                                can skip the probes above. Match the lookup
                                keying above: fold __type into the tag. */
-                            if (!mc_obj->map->proto && !mc_own && !mc_cache_hit) {
+                            if (!mc_obj->map->proto) {
                             int64_t upd_tag = (int64_t)(intptr_t)mc_obj->map;
                             Value *tn = map_get_lit(mc_obj->map, "__type");
                             if (tn && VAL_TAG(tn) == XS_STR && tn->s) {
@@ -4844,11 +4856,11 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                 }
                                 upd_tag ^= (int64_t)h;
                             }
-                            ic_update_ex(mc_site_id,
-                                         upd_tag,
-                                         mc_name, fn,
-                                         (uint8_t)is_module_call,
-                                         (uint8_t)needs_self);
+                            map_ic_update(mc_site_id,
+                                          upd_tag,
+                                          mc_name, fn,
+                                          (uint8_t)is_module_call,
+                                          (uint8_t)needs_self, mc_obj);
                             }
                         }
                         if (VAL_TAG(fn) == XS_CLOSURE && needs_self && !is_module_call) {
