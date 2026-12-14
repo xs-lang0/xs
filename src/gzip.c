@@ -279,14 +279,12 @@ static void lz_emit(LZ *z, int a, int d) {
     if (++z->ns == BLOCK) { write_block(z->w, z->syms, z->ns, 0); z->ns = 0; }
 }
 
-unsigned char *xs_gzip(const unsigned char *d, size_t n, size_t *out_len) {
-    GBuf o = {0};
-    static const unsigned char hdr[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255 };
-    gb_add(&o, hdr, 10);
-    BitW w = { &o, 0, 0 };
+/* a raw deflate stream for d, appended to o; 0 on success */
+static int deflate_into(GBuf *o, const unsigned char *d, size_t n) {
+    BitW w = { o, 0, 0 };
     LZ z = { d, n, malloc(sizeof(int32_t) << HBITS), malloc(sizeof(int32_t) * WSIZE),
              malloc(sizeof(Sym) * BLOCK), 0, &w };
-    if (!z.head || !z.prev || !z.syms) { free(z.head); free(z.prev); free(z.syms); free(o.d); return NULL; }
+    if (!z.head || !z.prev || !z.syms) { free(z.head); free(z.prev); free(z.syms); return -1; }
     for (size_t i = 0; i < ((size_t)1 << HBITS); i++) z.head[i] = -1;
 
     size_t p = 0;
@@ -324,14 +322,31 @@ unsigned char *xs_gzip(const unsigned char *d, size_t n, size_t *out_len) {
     }
     if (have) lz_emit(&z, plen, pdist);
     write_block(&w, z.syms, z.ns, 1);
-    if (w.n) gb_byte(&o, (unsigned char)w.bits);
+    if (w.n) gb_byte(o, (unsigned char)w.bits);
     free(z.head); free(z.prev); free(z.syms);
+    return 0;
+}
 
+unsigned char *xs_gzip(const unsigned char *d, size_t n, size_t *out_len) {
+    GBuf o = {0};
+    static const unsigned char hdr[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255 };
+    gb_add(&o, hdr, 10);
+    if (deflate_into(&o, d, n) != 0) { free(o.d); return NULL; }
     gb_u32(&o, crc32_of(d, n));
     gb_u32(&o, (uint32_t)n);
     *out_len = o.n;
     return o.d;
 }
+
+unsigned char *xs_deflate(const unsigned char *d, size_t n, size_t *out_len) {
+    GBuf o = {0};
+    gb_grow(&o, 1);
+    if (deflate_into(&o, d, n) != 0) { free(o.d); return NULL; }
+    *out_len = o.n;
+    return o.d;
+}
+
+uint32_t xs_crc32(const unsigned char *d, size_t n) { return crc32_of(d, n); }
 
 /* ---- reading ---------------------------------------------------------- */
 
@@ -458,6 +473,15 @@ static int inflate_all(In *s) {
         }
     } while (!final);
     return 0;
+}
+
+unsigned char *xs_inflate(const unsigned char *d, size_t n, size_t *out_len) {
+    GBuf o = {0};
+    gb_grow(&o, 1);
+    In s = { d, n, 0, 0, 0, &o };
+    if (inflate_all(&s) != 0) { free(o.d); return NULL; }
+    *out_len = o.n;
+    return o.d;
 }
 
 unsigned char *xs_gunzip(const unsigned char *d, size_t n, size_t *out_len) {

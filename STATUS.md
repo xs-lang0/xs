@@ -334,12 +334,34 @@ regression layers under wasmtime.
 
 ## Standard Library
 
-36 modules are lazy-loaded on first `import` (`stdlib_load_module` in
+37 modules are lazy-loaded on first `import` (`stdlib_load_module` in
 `src/runtime/builtins.c`):
 `math`, `time`, `io`, `string`, `path`, `base64`, `hash`, `uuid`, `collections`, `process`,
 `random`, `os`, `json`, `log`, `fmt`, `test`, `csv`, `url`, `re`, `msgpack`, `Promise`,
 `async`, `net`, `crypto`, `thread`, `buf`, `encode`, `db`, `cli`, `ffi`, `reflect`, `gc`,
-`toml`, `http`, `fs`, `tracing`.
+`toml`, `http`, `fs`, `tracing`, `gfx`.
+
+### Graphics (`gfx`)
+
+Drawing (shapes, the built-in font, alpha blending, PNG and BMP in,
+PNG out) is plain C over a pixel buffer, the same on every platform
+and every backend; `tests/test_gfx.xs` checks it pixel by pixel on the
+interpreter, the VM and the JIT, including a PNG of every colour type
+and bit depth, interlaced ones, and BMPs of each kind it reads.
+
+Windows go through whatever the platform already has, with nothing
+linked in that isn't on every machine:
+
+| Where | How | Tested |
+|-------|-----|--------|
+| Windows | Win32 (user32 / gdi32) | drawing and input, locally and in the Windows CI job |
+| Linux | the X11 protocol over the server's socket, no Xlib; Xauthority cookies, local or TCP displays | drawing, keyboard, text, mouse and wheel under Xvfb in the Linux CI job; a server or window that goes away ends the loop with `quit` |
+| macOS | AppKit through the Objective-C runtime, loaded when the first window opens | in the macOS CI job only |
+| Playground (`xs.js`) | a `<canvas>` fed by the worker through a shared event ring | Chromium, Firefox and WebKit |
+| `--everywhere` pages | a `<canvas>` on the page, frames paced by `requestAnimationFrame` | Chromium, Firefox and WebKit; needs JSPI |
+
+`tests/test_gfx_window.sh` opens real windows: on Linux in an Xvfb it
+starts itself, on Windows and macOS only under CI.
 
 ## Known Footguns
 
@@ -390,6 +412,8 @@ regression layers under wasmtime.
 
 ## Known Limitations
 
+- `gfx` has no sound, no fonts beyond the built-in 5x7 one, and draws on
+  the CPU. Programs that import it can't go through `--emit`.
 - VM effects: multi-shot resume captures the live stack at perform
   time. Mutable heap state (arrays, maps, closures) is shared by
   reference between resumes, not deep-cloned. Matches the "values

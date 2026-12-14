@@ -3510,6 +3510,107 @@ ffi.close(lib)
 
 ---
 
+### `gfx`
+
+Windows, drawing and input, in the spirit of pygame. A window is a
+canvas you draw on and then `present()`; a loop reads input once a
+frame. The same program runs in a native window on Windows (Win32),
+Linux (X11) and macOS (Cocoa), in a `<canvas>` in the playground and
+in `xs build --everywhere` pages, and with no screen at all. Nothing
+is installed or linked for any of them.
+
+```xs
+import gfx
+
+let win = gfx.window(160, 120, "dodge", 4)   -- 160x120 pixels, each 4x4 on screen
+var x = 80
+while win.open() {
+    for ev in win.events() {
+        if ev.kind == "key_down" and ev.key == "escape" { win.close() }
+    }
+    if win.key_down("left")  { x -= 2 }
+    if win.key_down("right") { x += 2 }
+    win.clear(gfx.rgb(20, 20, 40))
+    win.rect(x - 8, 100, 16, 8, gfx.ORANGE)
+    win.text(4, 4, "fps {win.fps()}")
+    win.present()                             -- shows the frame, then waits for the next one (60 a second)
+}
+```
+
+| Function | Description |
+|----------|-------------|
+| `window(w, h, title="xs", scale=1)` | Open a window `w` by `h` pixels, each shown `scale` times as big |
+| `canvas(w, h)` | An off-screen canvas, see-through to start with |
+| `load(path)` | A canvas from a PNG (any kind) or BMP (8, 16, 24 or 32 bit) |
+| `rgb(r, g, b)` / `rgba(r, g, b, a)` | A colour from 0-255 channels |
+| `hex(s)` | A colour from `"#rgb"`, `"#rrggbb"` or `"#rrggbbaa"` |
+| `text_size(s, size=1)` | `(width, height)` that `text` would cover |
+| `backend()` | Where windows go: `"win32"`, `"x11"`, `"cocoa"`, `"web"`, `"headless"` or `"none"` |
+
+Colours are plain ints, `0xAARRGGBB`. The module has `BLACK`, `WHITE`,
+`GRAY`, `RED`, `GREEN`, `BLUE`, `YELLOW`, `CYAN`, `MAGENTA`, `ORANGE`
+and `CLEAR` (fully see-through).
+
+Canvases and windows draw the same way. Shapes blend what they draw
+over what's there, so a colour with alpha below 255 lets the pixels
+under it show through; `pixel` sets a pixel outright, alpha and all,
+so it can also rub one out. Anything off the edge is clipped, and
+`get` outside the canvas gives `CLEAR`.
+
+| Method | Description |
+|--------|-------------|
+| `width()` / `height()` | Size in pixels |
+| `clear(color)` | Fill the whole canvas, replacing what's there |
+| `pixel(x, y, color)` / `get(x, y)` | Set / read one pixel |
+| `line(x0, y0, x1, y1, color)` | A line, both ends included |
+| `rect(x, y, w, h, color)` / `frame(x, y, w, h, color)` | A filled / outlined rectangle |
+| `circle(x, y, r, color)` / `ring(x, y, r, color)` | A filled / outlined circle |
+| `ellipse(x, y, rx, ry, color)` | A filled ellipse |
+| `triangle(x0, y0, x1, y1, x2, y2, color)` | A filled triangle; two that share an edge don't overlap |
+| `text(x, y, s, color=WHITE, size=1)` | Text in the built-in 5x7 font, `size` times as big |
+| `draw(img, x, y)` | Draw another canvas at `x, y`, blending its alpha |
+| `draw(img, x, y, sx, sy, sw, sh)` | Draw just the `sw` by `sh` part of `img` at `sx, sy`, for sprite sheets |
+| `copy()` | A separate copy |
+| `scaled(w, h)` | A copy resized to `w` by `h`, pixels kept square-edged |
+| `flipped(horizontal=true)` | A mirrored copy; `false` flips top to bottom |
+| `save(path)` | Write a PNG |
+
+Windows add:
+
+| Method | Description |
+|--------|-------------|
+| `open()` | `false` once the window is closed (by the program or by its close button) |
+| `present()` | Show what's been drawn, then wait out the rest of the frame |
+| `events()` | Input since the last call, as maps (below) |
+| `key_down(name)` | Whether a key is held now |
+| `mouse()` | `(x, y)` in canvas pixels |
+| `mouse_down(button=1)` | Whether a button is held: 1 left, 2 right, 3 middle |
+| `limit(fps=60)` | Frames a second `present` keeps to; 0 for no wait |
+| `fps()` / `delta()` / `frames()` / `time()` | Frames last second / seconds since the last frame / frames so far / seconds since opening |
+| `title(s)` | Rename the window |
+| `close()` | Close it |
+
+Each event has a `kind`: `"key_down"` / `"key_up"` with `key`, `"text"`
+with `text` (what a key typed, shift and layout applied),
+`"mouse_move"` / `"mouse_down"` / `"mouse_up"` with `x`, `y` and
+`button`, `"wheel"` with `dx` and `dy`, and `"quit"` when the window is
+asked to close. Keys are named by where they are on the keyboard, the
+same everywhere: `"a"` to `"z"`, `"0"` to `"9"`, `"f1"` to `"f12"`,
+`"left"`, `"right"`, `"up"`, `"down"`, `"space"`, `"enter"`,
+`"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"insert"`, `"home"`,
+`"end"`, `"pageup"`, `"pagedown"`, `"shift"`, `"ctrl"`, `"alt"`,
+`"meta"`, `"capslock"`, and punctuation as itself (`"-"`, `"="`, `"["`,
+`"]"`, `";"`, `"'"`, `","`, `"."`, `"/"`, `"\\"`, `` "`" ``).
+
+A window that can't open (no display, say) throws a `GfxError` that
+says why. Set `XS_GFX=headless` to run without a screen instead: the
+window works as a canvas, `present` doesn't wait, and no input comes
+in. `XS_GFX_FRAMES=n` closes it after `n` frames and `XS_GFX_SHOT=out.png`
+saves the last frame, which together make a graphical program
+testable from a script. On macOS, windows open from the main thread.
+
+---
+
 ## Duration
 
 XS has a first-class `Duration` type. Any number written with a time suffix is a duration; no pragma or import is required:
@@ -3700,6 +3801,12 @@ Not available in WASM:
 - Profiler sampling (SIGPROF) - no signals in WASM
 - `input()` - no stdin in browser context
 
+`gfx` windows work there: the playground and `xs build --everywhere`
+pages show each one as a `<canvas>` and feed it the page's keyboard and
+mouse. An `--everywhere` page needs a browser with WebAssembly JSPI
+for it, since the program runs on the page's own thread and has to
+let the page paint between frames.
+
 The WASM binary is ~650KB and loads in under a second. It powers the playground at xslang.org/playground.
 
 ### Transpilation
@@ -3712,7 +3819,7 @@ xs --emit wasm script.xs   # transpile to a standalone WebAssembly module
 
 The JS transpiler maps XS constructs to idiomatic JavaScript: classes become JS classes, pattern matching becomes if/else chains, channels become array-backed queues, and builtins like `str()`, `len()`, `type()` map to their JS equivalents. The output runs in any browser or Node.js. The C output builds with gcc and clang (MinGW included), and the WebAssembly module runs under any WASI runtime.
 
-All three pass the conformance suite with the interpreter's output. The differences that remain: tail calls are ordinary calls there (see Tail Calls), and JavaScript has one number type, so an integral float prints like an int under `--emit js` (`7.0` as `7`).
+All three pass the conformance suite with the interpreter's output. The differences that remain: tail calls are ordinary calls there (see Tail Calls), JavaScript has one number type, so an integral float prints like an int under `--emit js` (`7.0` as `7`), and `gfx` draws through the xs runtime, so a program that imports it is refused with an error saying so; `xs build` packages one with the runtime instead.
 
 ---
 

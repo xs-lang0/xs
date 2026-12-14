@@ -96,7 +96,7 @@ static const char *PURE_MODULES[] = {
 static const char *IMPURE_MODULES[] = {
     "fs","io","os","net","http","https","time","random","db","sql",
     "process","log","trace","tracer","thread","tls","cli","ffi",
-    "gc","tracing","watch","input",
+    "gc","tracing","watch","input","gfx",
     NULL
 };
 

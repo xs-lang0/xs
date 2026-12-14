@@ -1735,6 +1735,7 @@ Value *make_gc_module(void);
 Value *make_toml_module(void);
 Value *make_http_module(void);
 Value *make_fs_module(void);
+Value *make_gfx_module(void);
 
 /* register all */
 void stdlib_register(Interp *i) {
@@ -1937,6 +1938,7 @@ Value *stdlib_load_module(Interp *i, const char *name) {
         { "toml",        make_toml_module },
         { "http",        make_http_module },
         { "fs",          make_fs_module },
+        { "gfx",         make_gfx_module },
         { NULL,          NULL }
     };
     for (const struct StdMod *m = stdmods; m->n; m++) {

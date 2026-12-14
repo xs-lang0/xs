@@ -378,6 +378,10 @@ xs --emit c script.xs         # transpile to C
 xs --emit wasm script.xs      # transpile to WebAssembly
 ```
 
+A program that imports `gfx` can't be transpiled, since its windows
+and drawing live in the xs runtime; `--emit` says so and stops. `xs
+build` keeps the runtime and packages it fine.
+
 ### `xs transpile --target <js|c|wasm32|wasi> <file.xs>`
 
 Explicit transpile command with target selection.
@@ -457,7 +461,9 @@ How each platform sees the file:
   so renaming to `.html` and opening it is enough; a server just has to
   send it as `text/html`. Reading input without freezing the page needs
   JSPI (Chrome / Edge 137+, Firefox 153+, Safari 27+); older browsers fall
-  back to `prompt()`.
+  back to `prompt()`. A `gfx` window becomes a `<canvas>` on the page that
+  takes the keyboard and mouse; it needs JSPI too, and without it opening
+  one is a `GfxError` that says so.
 
 The xs runtimes for other platforms come from, in order: `--runtimes
 <dir>` (any xs release binaries, matched by their headers), the xs
@@ -788,6 +794,9 @@ These flags work with any subcommand or when running scripts directly.
 | `XS_JIT_CMPBR` | Compare+branch fusion peephole; defaults on. Set to `0`, `n`, or `N` to disable. |
 | `XS_JIT_INLINE` | Self-recursive inliner; defaults on. Same disable spelling as above. |
 | `XS_JIT_REFOPT` | Refcount-pair elimination peephole; defaults on. |
+| `XS_GFX` | `headless` runs `gfx` windows without a screen: they draw as usual, `present()` doesn't wait and no input comes in. |
+| `XS_GFX_FRAMES` | Closes each `gfx` window after this many frames, so a graphical program ends on its own. |
+| `XS_GFX_SHOT` | Saves a `gfx` window's last frame to this PNG file when it closes. |
 
 **Flag placement:** Global flags like `--no-color`, `--vm`, and `--check` can
 appear anywhere in the argument list: before or after the filename or

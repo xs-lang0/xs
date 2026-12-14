@@ -26,7 +26,7 @@ STRIP_FLAG = -s
 ifeq ($(OS),Windows_NT)
   CFLAGS  += -D__USE_MINGW_ANSI_STDIO=1 -D_WIN32 -D_FILE_OFFSET_BITS=64
   # a 256 MB main stack, reserved (deep nesting recurses; see main.c)
-  LDFLAGS += -lws2_32 -lpsapi -static -Wl,--stack,268435456
+  LDFLAGS += -lws2_32 -lpsapi -lgdi32 -static -Wl,--stack,268435456
   TARGET  = xs.exe
 else
   UNAME := $(shell uname -s)
@@ -66,12 +66,21 @@ CORE_SRCS = src/core/value.c \
             src/core/gc_concurrent.c \
             src/core/utf8.c \
             src/core/strbuf.c \
-            src/core/limits.c
+            src/core/limits.c \
+            src/gzip.c
 
 COMPILER_SRCS = src/compiler/match_compiler.c
 
 RUNTIME_SRCS = src/runtime/interp.c \
                src/runtime/backend_pick.c \
+               src/runtime/builtins_gfx.c \
+               src/gfx/gfx.c \
+               src/gfx/gfx_backend.c \
+               src/gfx/gfx_keys.c \
+               src/gfx/gfx_x11.c \
+               src/gfx/gfx_web.c \
+               src/gfx/gfx_win32.c \
+               src/gfx/gfx_cocoa.c \
                src/runtime/interp_ast.c \
                src/runtime/interp_enum.c \
                src/runtime/interp_nodemap.c \
@@ -150,7 +159,7 @@ NET_SRCS = src/net/http_server.c src/net/http_tls.c src/net/sock_compat.c
 
 REGEX_SRCS = src/core/regex.c
 
-MAIN_SRCS = src/main.c src/exe_run.c src/everywhere.c src/everywhere_page.c src/gzip.c
+MAIN_SRCS = src/main.c src/exe_run.c src/everywhere.c src/everywhere_page.c
 
 CHECKER_SRCS = src/types/checker.c
 

@@ -722,6 +722,23 @@ static void xs_grow_stack(void) {
 #endif
 }
 
+#ifdef XSC_ENABLE_TRANSPILER
+/* gfx draws through the xs runtime, which a transpiled program doesn't have */
+static int emit_refuses(Node *program, const char *target) {
+    if (!program || VAL_TAG(program) != NODE_PROGRAM) return 0;
+    for (int i = 0; i < program->program.stmts.len; i++) {
+        Node *s = program->program.stmts.items[i];
+        if (s && VAL_TAG(s) == NODE_IMPORT && s->import.nparts > 0 && s->import.path[0] &&
+            strcmp(s->import.path[0], "gfx") == 0) {
+            fprintf(stderr, "error: --emit %s can't take gfx, which needs the xs runtime; "
+                            "run the program with xs, or package it with xs build\n", target);
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     xs_grow_stack();
     /* a file made by `xs build --everywhere` becomes `xs -- main.xs args` */
@@ -1840,6 +1857,7 @@ test_again: ;
 #ifdef XSC_ENABLE_TRANSPILER
             Node *prog = parse_file(src_file, NULL);
             if (!prog) return 1;
+            if (emit_refuses(prog, target_lang)) { node_free(prog); return 1; }
             char *out = NULL;
             int wasm_mode = 0;
             if      (strcmp(target_lang, "js")     == 0) out = transpile_js(prog, src_file);
@@ -2487,6 +2505,12 @@ run_file:;
 
 #ifdef XSC_ENABLE_TRANSPILER
     if (emit_js || emit_c || emit_wasm) {
+        if (emit_refuses(program, emit_js ? "js" : emit_c ? "c" : "wasm")) {
+            node_free(program);
+            free(src_for_cache);
+            cache_free(g_sema_cache);
+            return 1;
+        }
         int rc = 0;
         if (emit_js || emit_c) {
             char *out = NULL;

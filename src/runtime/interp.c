@@ -3766,10 +3766,12 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             if (fn && VAL_TAG(fn) == XS_FUNC) {
                 return call_value(i, fn, args, argc, method);
             }
-            /* for native fns on maps that have _hook_idx (hook handles),
-               prepend the map as self so the native can access fields */
+            /* a native on an object (a map tagged with __type, as the VM
+               treats it, or a hook handle) gets the object as its first
+               argument, so it can read its fields */
             if (fn && VAL_TAG(fn) == XS_NATIVE) {
-                if (map_has(m, "_hook_idx")) {
+                Value *tn = VAL_TAG(obj) == XS_MAP ? map_get_lit(m, "__type") : NULL;
+                if (map_has(m, "_hook_idx") || (tn && VAL_TAG(tn) == XS_STR)) {
                     Value **new_args = xs_malloc((argc + 1) * sizeof(Value*));
                     new_args[0] = obj;
                     for (int j = 0; j < argc; j++) new_args[j + 1] = args[j];

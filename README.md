@@ -59,6 +59,20 @@ xs build --everywhere app.xs --include assets -o app.exe
 
 `app.exe` is one file that runs as a Windows program, as `./app.exe` on Linux and macOS, and as a web page when renamed to `.html` and opened in a browser. The program, the files it reads and an XS runtime for each platform are all inside it. See [COMMANDS.md](COMMANDS.md#xs-build---everywhere-filexs--o-appexe---include-path).
 
+That includes graphical programs. The `gfx` module opens a window, draws into it and reads the keyboard and mouse, pygame style; the same game gets a native window on Windows, Linux and macOS and a canvas when it's opened as a page or run in the playground:
+
+```xs
+import gfx
+
+let win = gfx.window(160, 120, "hello", 4)
+while win.open() {
+    win.clear(gfx.rgb(20, 20, 40))
+    let (mx, my) = win.mouse()
+    win.circle(mx, my, 6, gfx.ORANGE)
+    win.present()
+}
+```
+
 ## Benchmarks
 
 Linux x86-64 (i7-13700F), release build, best of five runs. Times in milliseconds.

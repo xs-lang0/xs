@@ -200,7 +200,7 @@ if [ -d examples ] && ls examples/*.xs >/dev/null 2>&1; then
     for f in examples/*.xs; do
         name=$(basename "$f")
         [ "$name" = "check_demo.xs" ] && continue
-        out=$(./xs "$f" 2>&1)
+        out=$(XS_GFX=headless XS_GFX_FRAMES=120 ./xs "$f" 2>&1)
         if [ $? -ne 0 ]; then
             ex_fail=$((ex_fail + 1))
             fails="$fails\n  FAIL: examples/$name"

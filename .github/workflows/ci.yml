@@ -47,6 +47,11 @@ jobs:
       - name: Test (full run-all suite)
         run: make test
 
+      - name: gfx windows (X11, under Xvfb)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y xvfb xdotool
+          bash tests/test_gfx_window.sh
+
       - name: Sanitizers
         run: |
           make clean
@@ -99,6 +104,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: make
       - run: make test
+      - name: gfx windows (Cocoa)
+        run: bash tests/test_gfx_window.sh
 
   windows:
     if: "!startsWith(github.ref, 'refs/tags/')"
@@ -115,6 +122,9 @@ jobs:
       - name: Test
         shell: msys2 {0}
         run: make test
+      - name: gfx windows (Win32)
+        shell: msys2 {0}
+        run: bash tests/test_gfx_window.sh
 
   wasm:
     if: "!startsWith(github.ref, 'refs/tags/')"
@@ -184,6 +194,11 @@ jobs:
           done
           echo "[wasm-regression] $pass passed, $fail failed, $skip skipped"
           [ $fail -eq 0 ]
+      - name: gfx through wasm
+        run: |
+          for be in vm interp; do
+              wasmtime run --dir . xs.wasm -- --$be tests/test_gfx.xs
+          done
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
