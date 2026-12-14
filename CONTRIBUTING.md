@@ -15,13 +15,14 @@ You need gcc or clang and GNU make. No other dependencies.
 ## Run the tests
 
 ```
-make test        # all 7 layers via tests/run-all.sh
+make test        # all 8 layers via tests/run-all.sh
 make test-asan   # the layer-2 behavioural suite under AddressSanitizer + UBSan
 make test-unit   # just the C-level unit tests (tests/unit/*_test.c)
 ```
 
-The 7 layers are unit, end-to-end behavioural (`tests/run.sh`),
-negative, property, golden, regression, and conformance. The
+The 8 layers are unit, end-to-end behavioural (`tests/run.sh`),
+negative, property, golden, regression, conformance, and the guide
+(`LEARN.md`, below). The
 behavioural layer runs each `test_*.xs` through `--interp`, `--vm`,
 and `--jit`, then diffs the stdout: backend divergence fails the test
 even if each backend passes on its own. This is how silent VM/JIT
@@ -70,6 +71,31 @@ a file fails if any assertion fires.
 
 If you're adding a test for a bug you hit, also add a minimal repro in
 `tests/adversarial/` so future regressions get caught under sanitizers.
+
+## LEARN.md
+
+`LEARN.md` teaches all of XS on one page, basics first, and is what
+[xslang.org/learn](https://xslang.org/learn) shows. `tests/test_learn.py`
+holds it to what xs does: every example runs on every backend and has to
+print what its comments say, everything the binary has must be in it, and
+it has a size limit. The top of that file says how to mark a block that
+shouldn't run or is meant to fail.
+
+It also names the version it was reviewed for, and the suite fails when
+that isn't `VERSION`, so a release can't go out without this being done:
+
+1. Read it from top to bottom, next to the changelog for the release.
+   Not just the parts that changed.
+2. Work each change into the section it belongs to, as if it had always
+   been there. No "new in" notes, and nothing added at the end.
+3. Cut what it replaces, and anything that no longer earns its place.
+4. Go through "Rough edges". What's fixed leaves the list, and the
+   section it belonged to loses its workaround.
+5. Write a small program or two using only the page. Wherever it let you
+   down, fix it.
+6. Change the version near the top.
+
+Raising the size limit is the last resort, not the first.
 
 ## Code style
 

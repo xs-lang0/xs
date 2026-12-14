@@ -8,6 +8,7 @@
 #   Layer 7 - golden/snapshot tests                  (tests/golden/run.sh)
 #            +  regression corpus                    (tests/regression/*.xs)
 #            +  conformance suite                    (tests/conformance/*.xs)
+#            +  the one-page guide, LEARN.md         (tests/test_learn.py)
 #
 # Each layer prints its own summary. The orchestrator is bisect-friendly:
 # the line "=== LAYER <n>: PASS ===" (or FAIL) is guaranteed to appear
@@ -19,7 +20,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-LAYERS="${LAYERS:-1 2 3 4 7 R C}"
+LAYERS="${LAYERS:-1 2 3 4 7 R C G}"
 FAST="${FAST:-0}"
 
 pass_total=0
@@ -98,6 +99,11 @@ for L in $LAYERS; do
         7) run_layer 7 "golden snapshot"  bash tests/golden/run.sh ;;
         R) run_layer R "regression corpus" run_xs_dir tests/regression regression ;;
         C) run_layer C "conformance"      run_xs_dir tests/conformance conformance ;;
+        G) if py=$(command -v python3 || command -v python); then
+               run_layer G "guide (LEARN.md)"  "$py" tests/test_learn.py
+           else
+               echo; echo "=== LAYER G: skipped, no python ==="
+           fi ;;
         *) echo "unknown layer: $L" >&2 ;;
     esac
 done

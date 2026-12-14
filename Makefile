@@ -419,7 +419,7 @@ test-conformance: $(TARGET)
 	    ./$(TARGET) "$$f" >/dev/null || { echo "FAIL $$f"; exit 1; }; \
 	done; echo "[conformance] ok"
 
-# Full 7-layer test architecture. See tests/run-all.sh for details.
+# Full 8-layer test architecture. See tests/run-all.sh for details.
 test-all: $(TARGET)
 	@bash tests/run-all.sh
 

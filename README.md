@@ -102,6 +102,7 @@ Needs a C compiler and GNU make, nothing else; TLS comes from the bundled BearSS
 
 ## Docs
 
+- [LEARN.md](LEARN.md): the whole language on one page, basics first ([online](https://xslang.org/learn))
 - [LANGUAGE.md](LANGUAGE.md): the language reference
 - [COMMANDS.md](COMMANDS.md): every command and flag
 - [STATUS.md](STATUS.md): what works on which backend and platform
