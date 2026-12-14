@@ -1,5 +1,67 @@
 # Changelog
 
+## 1.3.3
+
+XS can open a window. The new `gfx` module draws, loads images and
+reads the keyboard and mouse, pygame style, and the same program gets a
+native window on Windows, Linux and macOS and a canvas in the browser.
+The browser runtime also moves to the VM, and the interpreter gives its
+memory back.
+
+### Added
+
+- `gfx`: windows, shapes, text, PNG and BMP images, alpha blending,
+  and key, mouse and wheel input. It talks to Win32, X11 and Cocoa
+  directly, so there is nothing to install. In `xs build --everywhere`
+  files a window is a `<canvas>` when the file is opened as a page,
+  which needs a browser with WebAssembly JSPI.
+- `XS_GFX=headless` runs a graphical program without a screen;
+  `XS_GFX_FRAMES` ends it after a number of frames and `XS_GFX_SHOT`
+  saves the last one, so it can be tested from a script.
+
+### Changed
+
+- `import` of a module that doesn't exist is an error where it
+  happens, with the likely name if it looks misspelt, and `xs check`
+  finds it (S0044). It used to give `null` on the VM, so the program
+  failed later with something like "value of type 'null' has no
+  method". The same goes for `from math import { nosuchfn }` and for a
+  `use` that finds no file. An import inside `try` can be caught.
+- A plain function can't be named after a keyword: `fn spawn()` used
+  to be accepted, and `spawn()` then started a task instead of calling
+  it. It's a parse error now. Methods can still use any name.
+- A function declared below a variable of the same name is an error
+  (S0043). The interpreter called the function there and the VM the
+  variable.
+- `xs.wasm` and the browser build run programs on the VM, as the native
+  binary does, so generators are lazy there and recursion goes as deep
+  as it does natively. `--interp` still picks the tree-walker.
+- `--emit` refuses a program that imports `gfx`, which needs the xs
+  runtime.
+
+### Fixed
+
+- `import` finds installed packages on the VM and the JIT; only the
+  interpreter looked for them.
+- VM: the method cache could call a function that had been freed, when
+  an object holding its own functions went away and another of the same
+  type took its place in memory.
+- A function kept in a map under a built-in method's name (`get`,
+  `push`, `len`) runs instead of the built-in in C, JS and WebAssembly
+  output, as on the other backends. In C output this covers calls on a
+  variable, not on the result of another call. WebAssembly output
+  trapped on any stored function called without arguments, and refused
+  one called with three or more.
+- The interpreter held on to every call's scope, and to functions,
+  classes and many values stored in arrays and maps, so a long-running
+  program kept growing. It frees them now, and is faster for it.
+- A string built up with `+` on the interpreter grows in place instead
+  of being copied each time.
+- `xs.wasm` checks a program before running it, as the native binary
+  does.
+- Errors that point at a second place in the code printed that label
+  twice.
+
 ## 1.3.2
 
 The same program now gives the same answer on every backend: the VM,
