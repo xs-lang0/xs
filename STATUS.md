@@ -181,61 +181,63 @@ failing test does. `benchmarks/README.md` has the details.
 
 ## C Transpiler
 
-`xs --emit c file.xs` generates standalone C that compiles with gcc or clang, including MinGW on Windows.
+`xs --emit c file.xs` generates standalone C that compiles with gcc, clang (MinGW included) or Microsoft's compiler. It's written from the VM's bytecode, so what the compiler settles (scoping, patterns, defaults, what runs on the way out) means the same there, with only the parts of a small C runtime that the program uses in front.
+
+What it can't take it refuses: no output, a non-zero exit and one line saying what and where, as in `error: --emit c can't take the http module (app.xs:3); run the program with xs`.
 
 | Feature | Status |
 |---------|--------|
 | Variables, arithmetic, control flow | works |
-| Functions, default params, expression bodies | works |
+| Functions, named arguments, defaults, rest params and spread, in any kind of call | works |
 | Strings, interpolation, string methods | works |
 | Arrays, maps, higher-order array methods | works |
 | Structs with impl methods, trait default methods | works |
-| Classes with inheritance and super | works |
-| Types declared inside functions | works, unless they use the function's variables (reported as an error) |
+| Classes with inheritance and super, `is` with classes, traits and built-in types | works |
+| Types declared inside functions | works |
 | Enums with constructors and matching | works |
-| Pattern matching (struct shorthand, slice rest, guards) | works |
-| Match by struct type name (`Point { x, y }`) | works (instances tagged with `__type__`) |
+| Pattern matching, every pattern | works |
 | Closures, nested fn decls, mutable capture | works |
 | Operator methods (`fn +(self, o)`, `==` with its `!=`), struct field defaults, `..base` | works |
 | String / array / map / number / range methods | works: the interpreter's whole set, from a shared library of xs code |
-| Generators (`fn*`, `yield`, `g.next()`) | works (eager array fill) |
-| Async / await / spawn / nursery | works (sequential resolution) |
-| `try` / `catch` as expression, `defer` on throw + return | works |
+| Generators (`fn*`, `yield`, `g.next()`) | works, endless ones too; not a `yield` inside a `handle` |
+| Async / await / spawn / nursery, channels, actors | works: tasks take turns on one thread, changing over where one waits |
+| Tail calls | constant stack, as on the VM |
+| `try` / `catch` / `finally`, `defer`, `with` | works |
 | Ints past 64 bits | works (every operator; results that fit become ints again) |
 | Result / Option (`Ok` / `Err` / `Some`, methods, postfix `?`) | works |
 | Cross-file `use "./mod.xs"` (alias + selective destructure) | works |
-| Stdlib `import` (math/json/fs/time) | works |
-| Algebraic effects (single-shot) | works (setjmp/longjmp; the arms compile to an ordinary closure) |
-| Algebraic effects (multi-shot resume) | not yet (needs delimited continuations) |
+| Stdlib `import` | `async`, `base64`, `cli`, `collections`, `csv`, `db`, `fmt`, `fs` (not `watch`), `json`, `log`, `math`, `os`, `path`, `process` (not `on_signal`), `random`, `re`, `reflect`, `string`, `test`, `time`; anything else is refused |
+| Triggers (`@every`, `@delayed`, `@cron`, `@watch`, `@on_start`, `@on_exit`, `@on_signal`) and `@memoize`, `@retry`, `@timed`, `@trace` | works |
+| Algebraic effects | works: the body of a handle has a stack of its own, so it can be anywhere when it performs |
+| An arm that can resume twice | refused |
 | Large programs (functions, lambdas, captures, try depth, defers, recursion) | works: no fixed tables in the transpiler or the runtime it emits |
-| Plugins | not supported (requires runtime) |
+| Plugins, `gfx` | refused (they need the xs runtime) |
 
-Conformance suite: **18 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT byte-for-byte. The regression corpus passes in full under gcc, clang and MinGW.
+Conformance suite: **18 / 18 PASS** under `gcc -O2`, matching interp / VM / JIT byte-for-byte. So does the regression corpus, less the files that need something refused above.
 
 ## JavaScript Transpiler
 
-`xs --emit js file.xs` generates Node.js-compatible JavaScript.
+`xs --emit js file.xs` generates JavaScript for Node (18 and up) and browsers,
+in one file with no packages. What it can't do it says, with the line, and
+writes nothing.
 
 | Feature | Status |
 |---------|--------|
-| Variables, functions, control flow | works |
-| Closures, arrow lambdas | works |
-| Arrays, maps | works |
-| Structs / classes / trait dispatch (incl. trait default methods) | works |
-| Class inheritance and super | works |
-| Types declared inside functions | works, unless they use the function's variables (reported as an error) |
-| Match patterns (struct, tuple, slice with rest, OR, guards) | works |
-| `assert_eq` (float comparisons use the same tolerance as the runtime) | works |
-| Cross-file `use "./mod.xs"` (namespace, alias, selective destructure) | works |
-| Algebraic effects (perform/handle/resume, multi-shot, effects passed on to outer handles) | works |
-| Top-level `await` (assertion wrappers auto-async-wrap) | works |
-| Generators, including user-defined ones that shadow builtin `range` | works |
-| Ints past 2^53 (BigInt, back to a number when they fit) | works |
-| Result / Option (`Ok` / `Err` / `Some`, methods, postfix `?`) | works |
-| Floats with an integral value | works: a whole float stays a float (`7.0` prints as `7.0`) |
-| String / array / map / number / range methods | works: the interpreter's whole set |
-| Concurrency | partial |
-| Reactive `bind`, wrapping decorators | refused with a clear error |
+| Control flow, as statements or in the middle of an expression (`return`, `break`, `?` included) | works |
+| Functions, closures, named arguments everywhere (methods, constructors, values only known when run), rest, spread, overloads, `where` | works |
+| Structs, classes (several bases, `super`, positional fields), enums, traits, operator methods, modules, `use` | works |
+| Match patterns, all of them, nested | works |
+| Errors, with the kinds and messages of the VM; `defer`, `with`, `finally` on every way out | works |
+| Effects: from callbacks, constructors, generators and defaults; arms that end the `handle`; resuming any number of times, without doing again what came before the perform | works |
+| Tasks, `await`, channels, `select`, nurseries, actors, `async` / `thread` / `Promise` | works, as tasks that take turns: one runs until it waits for something |
+| Generators, lazy, also where their body waits or performs | works |
+| Reactive `bind`, `@memoize` / `@retry` / `@timed` / `@trace`, schedules (`@every`, `@delayed`, `@cron`, `@watch`, `@on_signal`, `@on_start`, `@on_exit`, `@once`) | works |
+| Ints past 2^53 (BigInt, back to a number when they fit), whole floats, strings indexed by byte | works |
+| String / array / map / number / range / regex methods, format specs | works: the native set, and the same longest match for regexes |
+| Modules `math string re fmt random time fs io os path process cli json csv toml url base64 encode hash crypto uuid http collections db log test async Promise thread buf reflect` | works; files, processes, hashing and `http.serve` need Node |
+| Modules `gfx net ffi gc tracing msgpack`, and `fs.watch`, `io.get_key_nowait`, `process.spawn`, `process.on_signal`, `crypto.aes_encrypt` / `aes_decrypt` | refused |
+| Plugins, `@throttle`, `@debounce`, imports of installed packages, the provenance builtins, `argv` | refused |
+| Tail calls | ordinary calls, so very deep ones run out of stack |
 
 Conformance suite: **18 / 18 PASS** under Node, and the regression corpus matches the interpreter.
 
@@ -266,33 +268,32 @@ with a virtual filesystem, captured stdout/stderr, and a `loadXS()` /
 `xs.run()` / `xs.exec()` API. Releases publish both artefacts, and the
 static repo's daily sync workflow picks up the browser build.
 
-`xs --emit wasm` runs the full conformance suite end-to-end. Closure
-capture with write-through, indirect closure calls, string equality
-by content, UTF-8 codepoint `.len`, struct match by type name,
-tuple / slice / literal / OR / map / struct patterns, try/catch with
-`defer`, generators (`fn*` / `yield` / `g.next()`), `async` / `await`
-(synchronous resolution in a single-threaded module), `spawn` /
-`nursery` (sequenced inline), algebraic effects (`perform` / `handle`
-/ `resume`, lowered through generator dispatch), traits with default
-methods, higher-order array methods (`.map` / `.filter` / `.reduce`
-/ `.fold` / `.each` / `.some` / `.every` / `.find` / `.sort_with`
-/ `.flat_map` / `.group_by` / `.partition` / `.sum` / `.product`
-/ `.min_by` / `.max_by` / `.count`), string iteration (`.chars` /
-`.bytes` / `.lines` / `.graphemes`), 64-bit ints that grow past 64
-bits like on the other backends (every operator, exact float
-conversion and printing), Result / Option with `?`, stdlib `import`
-(math / json / fs / time), cross-file `use "..."` with `as` rename and
-selective destructure, reactive `bind` (one-shot, no recompute), the
-interpreter's string / array / map / number methods, operator methods,
-float `%` and `//`, and the full format-spec language. A
-`throw` stops the code after it, unwinds to the nearest `catch` (running
-defers), and when nothing catches it the module prints `uncaught: ...`
-and exits with status 1.
+`xs --emit wasm file.xs` writes one module that needs only WASI preview 1.
+What it can't do it says, with the line, and writes nothing.
 
-Conformance suite: **18 / 18 PASS** under `wasmtime`, matching
-interpreter / VM / JIT output byte-for-byte, and the regression corpus
-does too. The `make wasm` runtime build remains the production browser
-path; `--emit wasm` is the AOT path.
+| Feature | Status |
+|---------|--------|
+| Control flow, as statements or in the middle of an expression | works |
+| Functions, closures, named arguments everywhere, rest, spread, overloads | works |
+| Structs, classes (`super`, positional fields), enums, traits, operator methods, modules (also as values), `use` | works |
+| Match patterns, all of them, nested | works |
+| Errors, with the kinds and messages of the VM; `defer`, `with`, `finally` on every way out; runaway recursion is a StackOverflow | works |
+| Effects: from callbacks and generators; arms that end the `handle`; resuming any number of times | works |
+| Tasks, `await`, channels, `select`, nurseries, actors, `async` / `thread` / `Promise` | works, as tasks that take turns: one runs until it waits for something |
+| Generators, lazy, also where their body waits or performs | works |
+| Reactive `bind`, `@memoize` / `@retry` / `@timed` / `@trace`, `@every`, `@delayed`, `@watch`, `@on_start`, `@on_exit`, `@once` | works |
+| Ints of any size, floats printed to the last digit, chars, durations | works |
+| String / array / map / number / range / regex methods, format specs | works |
+| Modules `math string re fmt random time fs io os path cli json csv url base64 encode uuid collections db log test async Promise thread buf reflect gc` | works; the few functions they lack here (`fs.abs`, `Promise.any`, `gc.stats`) are refused by name, and files are those in the directories the engine opens for it |
+| Modules `gfx net http process hash crypto toml msgpack ffi tracing` | refused |
+| Plugins, `@cron`, `@on_signal`, imports of installed packages, the provenance builtins, `argv` | refused |
+| Tail calls | ordinary calls: 2048 deep, 700 where there are tasks, effects or generators |
+| Memory | not freed until the program ends |
+
+Conformance suite: **18 / 18 PASS**, matching interpreter / VM / JIT output
+byte-for-byte, and the regression corpus does too. For a browser the `make
+wasm-browser` runtime build remains the usual path; `--emit wasm` is the AOT
+one.
 
 ## Tooling
 
@@ -325,7 +326,8 @@ regression layers under wasmtime.
 |----------|--------|
 | Linux (x86-64) | builds and tests pass; ASan + UBSan also clean |
 | macOS (aarch64) | builds and tests pass |
-| Windows (MinGW, x86-64) | builds and tests pass, statically linked (`-static` in Makefile) |
+| Windows (MinGW, x86-64) | builds and tests pass, statically linked (`-static` in Makefile); this is the released binary |
+| Windows (Microsoft's compiler, x86-64) | `build.bat`; builds, and the test programs pass on all three backends |
 | WASM (wasi-sdk 25) | conformance + regression layers pass under wasmtime 25 on both the VM and `--interp`; the few regression files that need threads or a native-sized stack are skipped there |
 | iOS (arm64 device + x86_64 sim) | `make ios` produces `xs-ios.a` static archive (no JIT, App Store policy) |
 | Android (arm64-v8a, armeabi-v7a, x86_64) | `make android` via NDK r25+ produces `libxs.so` per ABI |
@@ -387,21 +389,19 @@ starts itself, on Windows and macOS only under CI.
 - Code nested more than 30000 levels deep (1000 in `xs.wasm`) is a
   parse error. Below that the parser, compiler and interpreter run on a
   large stack, so deep nesting doesn't overflow.
-- Effects on the JS target lower through generator delegation
-  (`yield*`); the handle body itself runs inside a `function*()` so
-  bare `yield` no longer escapes the wrapper. An effect a handle
-  doesn't take goes on to the handles around it, except from inside an
-  arm that resumes in the middle of its body. `perform` outside a
-  `handle` is a parse error.
-- `math` functions on `--emit js` and `--emit wasm` that the target
-  lacks come from XS's own correctly rounded versions, so a last digit
-  can differ from the native backends, which use the C library's.
-- Effects on the C target run single-shot via setjmp/longjmp, with the
-  handler arms compiled as an ordinary closure so the output builds
-  with gcc and clang alike. Multi-shot resume on `--emit c` still needs
-  full delimited continuations.
-- Effects on the WASM transpiler (`--emit wasm`) lower through generator
-  dispatch, single-shot like the C target.
+- On the JS target, the functions of a program that may wait (for a task,
+  a channel, time, or an effect's answer) are JS generators; the rest are
+  plain functions. A program where nothing waits has none.
+- `math` functions on `--emit wasm` that the target lacks come from XS's
+  own correctly rounded versions, and `--emit js` uses JavaScript's, so a
+  last digit can differ from the native backends, which use the C
+  library's.
+- Effects on the C target run the body of a `handle` on a stack of its
+  own (ucontext on glibc, fibers on Windows, a thread that takes turns
+  elsewhere). A stack can't be copied, so an arm that could resume twice
+  is refused.
+- C from `--emit c` frees nothing until it ends: fine for scripts and
+  tools, not for a program that makes garbage for days.
 - `XS_GC_CONCURRENT=1` moves GC sweep onto a worker thread; off by
   default.
 - JIT covers actor protos via the deopt trampoline (1.2.0+). x86-64
@@ -414,15 +414,8 @@ starts itself, on Windows and macOS only under CI.
 
 - `gfx` has no sound, no fonts beyond the built-in 5x7 one, and draws on
   the CPU. Programs that import it can't go through `--emit`.
-- What `--emit` doesn't do yet, on one or more of C, JavaScript and
-  WebAssembly: named arguments to methods, defaults on `init`, `...spread`
-  into a method call, `"prefix" ++ rest` patterns, `is` with a trait, a
-  type alias after `as`, and looping over a `Set`. Some of these are silent,
-  so run what comes out.
 - On the interpreter, an arm that does something with what `resume` gives
   back, and resumes only once, stops at the `resume`.
-- The Windows build has no `http` or `net` client or server yet; they raise
-  an error or return null.
 - VM effects: multi-shot resume captures the live stack at perform
   time. Mutable heap state (arrays, maps, closures) is shared by
   reference between resumes, not deep-cloned. Matches the "values
@@ -441,9 +434,3 @@ starts itself, on Windows and macOS only under CI.
 - HTTPS client throws `HttpError` on connect / TLS / parse failure
   rather than returning a sentinel. Wrap in `try/catch` if you want
   to recover.
-- Purity inference reaches every backend that owns a closure value
-  (interp, VM, JIT, `--emit c`, `--emit js`). The `--emit wasm`
-  closure cell carries `(tag, func_idx, env_ptr)` with no slot left
-  for a per-fn purity bit, so `__pure?` always returns `false` on
-  the WASM AOT path. The runtime build (`make wasm` / `xs.wasm`)
-  is unaffected.

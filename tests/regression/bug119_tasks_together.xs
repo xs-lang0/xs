@@ -1,4 +1,3 @@
--- skip-emit: all (the transpilers don't lower all of this yet, see STATUS.md)
 -- skip-backend: xs.wasm (no threads: a task runs to its end where it's spawned)
 -- tasks that have to run at the same time
 

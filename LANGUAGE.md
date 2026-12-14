@@ -89,11 +89,8 @@ println(greeting)                -- hello xs
 
 `bind` tracks which variables are read when the expression is first evaluated. When any of those variables are reassigned, the binding automatically recomputes. Cascading works: if binding A depends on binding B, and B's dependency changes, both B and A update in order.
 
-Reactivity is wired through the interpreter, the VM, and the JIT;
-all three replay the bound expression on dependency change.
-Transpiler targets (`--emit js`, `--emit c`, `--emit wasm`) lower
-`bind` as a regular `let` since static targets can't observe variable
-mutation through the same hook.
+It works the same on the interpreter, the VM and the JIT, and in what
+`--emit` writes.
 
 ### Contracts (where clauses)
 
@@ -1348,7 +1345,7 @@ Because a function is there from the start, a variable declared above it with th
 
 ### Tail Calls
 
-`return f(...)` reuses the current frame when nothing in the function is left to run after the call: it isn't inside a `try`, and the function has no `defer`. Recursion written that way runs in constant stack on the interpreter, the VM and the JIT, so `is_even(1000000)` above is fine. The `--emit c` / `js` / `wasm` output makes it an ordinary call, bounded by the target's stack.
+`return f(...)` reuses the current frame when nothing in the function is left to run after the call: it isn't inside a `try`, and the function has no `defer`. Recursion written that way runs in constant stack on the interpreter, the VM and the JIT, and in what `--emit c` writes, so `is_even(1000000)` above is fine. The `--emit js` / `wasm` output makes it an ordinary call, bounded by the target's stack.
 
 ### Function Overloading
 
@@ -1406,7 +1403,7 @@ for x in count_up(5) {
 
 Generators pause at each `yield` and resume when the next value is requested, so one can be endless: take what you need with `.next()` or `break` out of the loop. They work with `for..in` loops, spreads (`[...g]`), comprehensions and `.collect()`, which run them to the end. A `finally` or `defer` inside a generator runs when the generator does, not when it's made.
 
-On `--emit c`, on `--emit wasm` and under `xs.wasm --interp` (a tree-walker with no threads to pause one on) a generator's values are worked out in full when it's created, so an endless one doesn't finish there.
+Under `xs.wasm --interp` (a tree-walker with no threads to pause one on) a generator's values are worked out in full when it's created, so an endless one doesn't finish there.
 
 ---
 
@@ -2264,9 +2261,8 @@ println(all)                     -- [[xx, xy], [yx, yy]]
 `resume(v)` reads like a call, so `resume(1) + resume(2)` adds the two
 results; `resume v` without parentheses takes the whole expression after it.
 
-The interpreter, VM, JIT and `--emit js` resume any number of times. The C
-and WebAssembly transpilers can only resume a continuation once, so on
-`--emit c` and `--emit wasm` keep to arms that resume at most once.
+A continuation can be resumed any number of times, except in C: `--emit
+c` refuses an arm that could do it twice.
 
 An effect the arms don't take goes on to the handles around this one, and
 the body gets that handler's answer.
@@ -3848,9 +3844,9 @@ xs --emit c script.xs      # transpile to C
 xs --emit wasm script.xs   # transpile to a standalone WebAssembly module
 ```
 
-The JS transpiler maps XS constructs to idiomatic JavaScript: classes become JS classes, pattern matching becomes if/else chains, channels become array-backed queues, and builtins like `str()`, `len()`, `type()` map to their JS equivalents. The output runs in any browser or Node.js. The C output builds with gcc and clang (MinGW included), and the WebAssembly module runs under any WASI runtime.
+The JS transpiler writes one file with a small runtime in front: functions stay functions, pattern matching becomes if/else chains, and the functions of a program that wait for tasks, channels or effects become generators. The output runs in any browser or Node.js; files, processes and servers need Node. The C output builds with gcc, clang and Microsoft's compiler, and the WebAssembly module runs under any WASI runtime.
 
-All three pass the conformance suite with the interpreter's output. The differences that remain: tail calls are ordinary calls there (see Tail Calls), JavaScript has one number type, so an integral float prints like an int under `--emit js` (`7.0` as `7`), and `gfx` draws through the xs runtime, so a program that imports it is refused with an error saying so; `xs build` packages one with the runtime instead.
+All three pass the conformance suite with the interpreter's output. The differences that remain: tail calls are ordinary calls there (see Tail Calls), tasks under `--emit js` take turns, each running until it waits for something, and `gfx` draws through the xs runtime, so a program that imports it is refused with an error saying so; `xs build` packages one with the runtime instead.
 
 ---
 

@@ -1,4 +1,4 @@
--- skip-emit: all (the transpilers don't lower all of this yet, see STATUS.md)
+-- skip-emit: c (see STATUS.md)
 -- things that only went wrong in combination
 
 effect Log { fn line(level, text) }

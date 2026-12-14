@@ -1,3 +1,4 @@
+-- skip-emit: wasm (@cron and @on_signal)
 -- bug045: the new trigger / discovery / api / modifier decorators
 -- parse cleanly and attach to the function declaration. The runtime
 -- doesn't fire any of them yet (later chunks land each handler), but

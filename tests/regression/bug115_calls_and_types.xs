@@ -1,4 +1,4 @@
--- skip-emit: all (the transpilers don't lower all of this yet, see STATUS.md)
+-- skip-emit: c (not there yet, see STATUS.md)
 -- type aliases, break with a name, map keys, spread into methods, traits,
 -- with, loops over collections
 

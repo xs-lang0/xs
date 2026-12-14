@@ -695,7 +695,9 @@ println([await t for t in tasks]) -- [0, 1, 4, 9]
 ```
 
 Threads take turns running XS code, so spawning speeds up *waiting* (network,
-files, sleeping), not arithmetic. `spawn` is all most programs need. The `async`,
+files, sleeping), not arithmetic. A turn lasts until something waits, so a loop
+that only watches a variable for another thread's change needs a
+`time.sleep` in it. `spawn` is all most programs need. The `async`,
 `thread` and `Promise` modules are there for other styles, and `await` takes
 what they give you; only `async.spawn` isn't a thread, and runs its function
 to the end first.
@@ -955,8 +957,8 @@ println(opts.port, opts.fast, opts.file, opts.args) -- 90 false a.txt [a.txt]
 
 An option whose text doesn't fit the default's type stays text, and one you
 didn't declare is kept too, so check what matters. `os.args` is what came
-after the file name, `os.env("HOME")` reads a variable, `exit(1)` sets the
-exit code, and `input("name? ")` reads a line, or `null` at the end of input.
+after the file name, `os.env("HOME")` reads a variable, `exit(1)` ends
+the program with that code, and `input("name? ")` reads a line, or `null` at the end of input.
 Run another program with `process.run`:
 
 ```xs
@@ -987,7 +989,8 @@ println(top[0])                  -- (a, 3)
 println([1, 2, 3, 4].group_by((x) => if x % 2 == 0 { "even" } else { "odd" })) -- {odd: [1, 3], even: [2, 4]}
 ```
 
-Web requests and servers (`http.serve` doesn't return):
+Web requests and servers. `http.serve` doesn't return, so `spawn` it to do
+something else as well; a handler that throws answers 500.
 
 ```xs check
 import http
@@ -1071,9 +1074,9 @@ sound like.
 used for debugging plugins. `--vm` names the default.
 
 `xs --emit js|c|wasm FILE` turns a program into source or a module that
-doesn't need xs. Those differ in places: in C and WebAssembly a generator runs
-to its end when it's made and an effect can resume only once, and `gfx`
-programs can't be transpiled.
+doesn't need xs. It checks the program first, and stops with one line when it
+needs something the target hasn't got: `gfx` and plugins anywhere, an effect
+that resumes twice in C, sockets in C and WebAssembly.
 
 In a browser there are no threads or raw sockets, so `spawn` runs its block
 to the end before carrying on.
@@ -1122,17 +1125,21 @@ Always there, no import.
 
 | On | |
 |---|---|
-| Strings | `len` `upper` `lower` `title` `capitalize` `swap_case` `trim` `trim_start` `trim_end` `trim_left` `trim_right` `split` `split_at` `lines` `chars` `bytes` `contains` `starts_with` `ends_with` `find` `rfind` `index_of` `count` `replace` `replace_all` `replace_first` `replace_one` `slice` `substring` `char_at` `repeat` `reverse` `center` `pad_left` `pad_right` `remove_prefix` `remove_suffix` `truncate` `join` (on the separator) `parse_int` `parse_float` `is_empty` `is_digit` `is_alpha` `is_alnum` `is_numeric` `is_upper` `is_lower` `is_space` `is_whitespace` `is_ascii` |
-| Arrays, changing them | `push` `pop` `insert` `remove` `extend` `sort` `reverse` |
-| Arrays, one answer | `len` `size` `first` `head` `last` `get` `sum` `product` `min` `max` `count` `contains` `index_of` `find` `find_index` `any` `all` `is_empty` `join` `reduce` `fold` (start value first) |
-| Arrays, a new one | `map` `filter` `flat_map` `sorted` `sort_by` `reversed` `slice` `take` `take_while` `drop` `drop_while` `skip` `tail` `init` `concat` `flatten` `flat` `unique` `dedup` `zip` `enumerate` `chunks` `windows` `partition` `group_by` `scan` `step` `stride` `intersperse` `copy` `clone` |
+| Strings | `len` `upper` `lower` `title` `capitalize` `swap_case` `trim` `trim_start` `trim_end` `trim_left` `trim_right` `ltrim` `rtrim` `split` `split_at` `lines` `chars` `to_chars` `graphemes` `char_len` `bytes` `to_bytes` `byte_len` `bytes_len` `contains` `starts_with` `startswith` `ends_with` `endswith` `find` `rfind` `index_of` `last_index_of` `count` `replace` `replace_all` `replace_first` `replace_one` `slice` `substring` `substr` `char_at` `repeat` `reverse` `center` `pad_left` `pad_start` `lpad` `pad_right` `pad_end` `rpad` `remove_prefix` `remove_suffix` `truncate` `join` (on the separator) `to_upper` `to_lower` `parse_int` `to_int` `as_int` `parse_float` `to_float` `as_float` `is_empty` `is_digit` `is_alpha` `is_alnum` `is_numeric` `is_upper` `is_lower` `is_space` `is_whitespace` `is_ascii` |
+| Arrays, changing them | `push` `push_back` `push_front` `prepend` `pop` `pop_back` `pop_front` `insert` `remove` `extend` `sort` `reverse` |
+| Arrays, one answer | `len` `size` `first` `head` `last` `get` `sum` `sum_by` `avg` `product` `min` `min_by` `max` `max_by` `count` `count_by` `frequencies` `contains` `index_of` `find` `find_index` `any` `all` `is_empty` `join` `reduce` `fold` (start value first) |
+| Arrays, a new one | `map` `filter` `flat_map` `sorted` `sort_by` `reversed` `slice` `take` `take_while` `drop` `drop_while` `skip` `tail` `init` `concat` `flatten` `flat` `unique` `dedup` `zip` `zip_with` `pairwise` `enumerate` `chunk` `chunks` `windows` `cycle` `rotate` `partition` `group_by` `scan` `step` `stride` `intersperse` `copy` `clone`; `to_map` from pairs, `from_chars` to a string |
 | Arrays, just looping | `each` `for_each` |
-| Maps | `get` `get_or` `set` `has` `has_key` `contains_key` `delete` `remove` `keys` `values` `entries` `items` `len` `merge` `map` `filter` `is_empty` `clear` |
-| Numbers | `abs` `floor` `ceil` `round` `clamp` `is_even` `is_odd` `to_str` |
+| Maps | `get` `get_or` `set` `has` `has_key` `contains_key` `delete` `remove` `keys` `values` `entries` `items` `to_pairs` `len` `merge` `map` `filter` `is_empty` `clear` |
+| Numbers | `abs` `floor` `ceil` `round` `clamp` `is_even` `is_odd` `to_str` `as_str` `to_char` `to_bin` `to_oct` |
 | Ranges | `start` `end` `len` `contains` |
 | `Ok` `Err` `Some` | `is_ok` `is_err` `is_some` `is_none` `unwrap` `unwrap_or` `unwrap_or_else` `unwrap_err` `expect` `map` `map_err` `and_then` `or_else` `ok` `err` |
 | Regexes | `test` `match` `replace` `source` |
-| Channels | `send` `recv` `recv_pair` `len` `is_empty` `is_full` `is_closed` `close` |
+| Channels | `send` `recv` `try_recv` `recv_pair` `len` `cap` `is_empty` `is_full` `is_closed` `close` |
+| `collections.Set` | `add` `remove` `has` `union` `intersection` `difference` `len` `is_empty` `to_array` `clear` |
+| `Stack` `Deque` `PriorityQueue` | `push` `pop` `peek` `len`; a deque has both ends: `push_back` `push_front` `pop_back` `pop_front` `front` `back` |
+| `Counter` | `get` `most_common` `total` `keys` `values` |
+| Generators | `next` `to_list` |
 | Anything | `to_string` `is_a` |
 
 ## Modules
@@ -1215,9 +1222,6 @@ the list.
 With `--interp`, an arm stops at its first `resume` unless it resumes more than
 once, so `resume(x) + 1` gives what `resume(x)` does. The default is right.
 
-On Windows, `http` and `net` aren't there yet; a program using them runs on
-Linux and macOS.
-
-The sources that `--emit` writes are behind `xs` itself. Named arguments to
-methods and constructors, spreads into methods and `"prefix" ++ rest` patterns
-are among what they get wrong, so test what they produce.
+What `--emit` writes does what `xs` does, or `--emit` stops with a line saying
+what it can't take. Very deep recursion runs out of stack sooner there, and
+programs from `--emit c` and `--emit wasm` free no memory until they end.

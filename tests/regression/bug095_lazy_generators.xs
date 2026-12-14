@@ -1,4 +1,3 @@
--- skip-emit: c, wasm
 -- (--emit c and wasm still fill a generator's values up front, so the
 -- endless ones here can't run there; see STATUS.md)
 -- skip-backend: xs.wasm-interp (no threads under wasi, so the tree-walker fills generators up front)

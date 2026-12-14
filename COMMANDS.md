@@ -378,9 +378,12 @@ xs --emit c script.xs         # transpile to C
 xs --emit wasm script.xs      # transpile to WebAssembly
 ```
 
-A program that imports `gfx` can't be transpiled, since its windows
-and drawing live in the xs runtime; `--emit` says so and stops. `xs
-build` keeps the runtime and packages it fine.
+The last three check the program first, like running it does, and stop
+at the same errors. A program that needs something the target doesn't
+have is refused with one line saying what and where, and nothing is
+written: `gfx` and plugins, for example, live in the xs runtime. `xs
+build` keeps the runtime and packages those fine. STATUS.md lists what
+each target takes.
 
 ### `xs transpile --target <js|c|wasm32|wasi> <file.xs>`
 
@@ -396,7 +399,7 @@ xs transpile --target wasi server.xs
 **Targets:**
 
 - `js`: ES2020+ JavaScript
-- `c`: C11 source with `xs_val` runtime (supports `inline c { ... }` blocks)
+- `c`: C11 source, self-contained, for gcc, clang and Microsoft's compiler
 - `wasm32`: WebAssembly binary (`.wasm`)
 - `wasi`: WASI-compatible WebAssembly
 

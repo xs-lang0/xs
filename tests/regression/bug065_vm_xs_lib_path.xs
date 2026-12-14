@@ -1,4 +1,4 @@
--- skip-emit: c, js, wasm (the transpilers don't resolve bare package names)
+-- skip-emit: js, wasm (the transpilers don't resolve bare package names)
 -- bug065: `use "pkg"` under the VM only searched ./.xs_lib and ./xs_lib,
 -- while the interpreter also looks in ~/.xs/lib and $XS_LIB_PATH and
 -- accepts src/lib.xs / src/main.xs entry files. A package reachable only

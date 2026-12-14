@@ -1,4 +1,4 @@
--- skip-emit: all (the transpilers don't lower all of this yet, see STATUS.md)
+-- skip-emit: c (modules they have no version of, see STATUS.md)
 -- functions handed to modules, and what modules hand back
 
 import Promise

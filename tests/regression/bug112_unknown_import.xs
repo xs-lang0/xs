@@ -1,4 +1,4 @@
--- skip-emit: c, js, wasm (what's importable there is settled when compiling)
+-- skip-emit: js, wasm (what's importable there is settled when compiling)
 -- bug112: importing a module that doesn't exist bound null on the VM and
 -- said nothing, and so did a name the module doesn't have; the program
 -- failed later, somewhere else. The interpreter skipped the import and

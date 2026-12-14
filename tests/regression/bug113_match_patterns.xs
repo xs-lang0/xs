@@ -1,4 +1,3 @@
--- skip-emit: all (the transpilers don't lower all of this yet, see STATUS.md)
 -- patterns inside patterns, and patterns on values of another type
 
 fn kind(v) {

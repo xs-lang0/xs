@@ -1,4 +1,3 @@
--- skip-emit: c, js, wasm (fs streams, stat and byte arrays are not in the transpiled runtimes yet)
 -- bug063: fs streams couldn't carry binary data. The handle's entries
 -- were documented as r.read(n), but natives on a map don't receive the
 -- map, so that form always returned null; only r.read(r, n) worked.

@@ -4,6 +4,8 @@ cd "$(dirname "$0")/.."
 pass=0
 fail=0
 
+command -v gcc > /dev/null 2>&1 || { echo "transpiler tests: skipped, no gcc here"; exit 0; }
+
 test_c_transpile() {
     local desc="$1"
     local input="$2"

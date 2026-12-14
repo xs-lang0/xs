@@ -1,4 +1,4 @@
--- skip-emit: c, wasm
+-- skip-emit: c
 -- (--emit c and wasm resume a continuation once; see STATUS.md)
 -- bug096: resuming a continuation more than once on the VM restored
 -- the same copies of the suspended frames each time without giving

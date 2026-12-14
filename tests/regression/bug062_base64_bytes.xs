@@ -1,4 +1,3 @@
--- skip-emit: wasm (base64 is not in the wasm emitter's stdlib yet)
 -- bug062: base64.encode only took strings, so the byte array that
 -- fs.read_bytes returns came back as null. Encoding a binary file
 -- (images, wasm) was impossible. Strings also stopped at the first

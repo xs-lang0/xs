@@ -1,4 +1,4 @@
--- skip-emit: c, js, wasm (the transpilers don't eliminate tail calls)
+-- skip-emit: js, wasm (the transpilers don't eliminate tail calls)
 -- bug078: `return f(...)` reuses the frame on the VM and the JIT, as it
 -- does in the interpreter, so tail recursion doesn't run out of frames.
 -- The VM had a TAIL_CALL instruction that nothing ever emitted, and the

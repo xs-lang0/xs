@@ -1,4 +1,3 @@
--- skip-emit: all (the transpilers don't lower all of this yet, see STATUS.md)
 -- errors and effects that leave a function handed to a built-in: the
 -- built-in is still running underneath, and has to be unwound with it
 

@@ -158,9 +158,9 @@ for line in out.split("\n"):
     if missing:
         problems.append("the row for %s leaves out: %s" % (name, ", ".join(missing)))
 
-js = read("src", "transpiler", "js.c")
-block = js[js.index("g_js_native_methods[] = {"):]
-need("methods", re.findall(r'"([a-z_]+)"', block[:block.index("};")]))
+js = read("src", "transpiler", "js_runtime.c")
+block = js[js.index("js_rt_methods[] ="):]
+need("methods", re.findall(r"[a-z_]+", block[block.index('"'):block.index(";")]))
 
 rc, out, err = run(["--help"])
 cmds = re.findall(r"^  ([a-z]+)[ <\[]", out.split("Commands:")[1].split("Flags")[0], re.M)

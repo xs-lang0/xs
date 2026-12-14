@@ -1,4 +1,3 @@
--- skip-emit: all (the transpilers don't lower all of this yet, see STATUS.md)
 -- named arguments and defaults on methods, constructors and modules
 
 struct P { x }
