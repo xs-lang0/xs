@@ -24,6 +24,12 @@ typedef struct {
     int         no_arrow_lambda; /* when set, (expr) => is NOT a lambda */
     DiagContext *diag;     /* unified diagnostic engine (may be NULL) */
     int         depth;           /* nesting of the construct being parsed */
+    /* `type X = ...` in this file: where each body starts. A use of X is
+       parsed from there, so nothing after the parser sees aliases. */
+    struct TypeAlias { const char *name; int body; int busy; } *aliases;
+    int         n_aliases;
+    const char *labels[32];      /* of the loops around this point */
+    int         n_labels;
 } Parser;
 
 void  parser_init(Parser *p, TokenArray *ta, const char *filename);

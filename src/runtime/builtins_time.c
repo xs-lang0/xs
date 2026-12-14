@@ -170,16 +170,37 @@ static Value *native_time_to_iso(Interp *ig, Value **a, int n) {
     strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", tm2);
     return xs_str(buf);
 }
+/* seconds since 1970 for a UTC date and time (timegm, which isn't
+   everywhere) */
+static int64_t utc_seconds(const struct tm *t) {
+    int64_t y = t->tm_year + 1900, m = t->tm_mon + 1;
+    if (m <= 2) { y--; m += 12; }
+    int64_t era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+    int64_t doy = (153 * (m - 3) + 2) / 5 + t->tm_mday - 1;
+    int64_t days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    return days * 86400 + t->tm_hour * 3600 + t->tm_min * 60 + t->tm_sec;
+}
+
 static Value *native_time_from_iso(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     struct tm tm2; memset(&tm2, 0, sizeof(tm2));
-    if (strptime(a[0]->s, "%Y-%m-%dT%H:%M:%S", &tm2)
-        || strptime(a[0]->s, "%Y-%m-%d", &tm2)) {
-        time_t t = mktime(&tm2);
-        return xs_int((int64_t)t);
+    const char *rest = strptime(a[0]->s, "%Y-%m-%dT%H:%M:%S", &tm2);
+    if (!rest) {
+        memset(&tm2, 0, sizeof(tm2));
+        rest = strptime(a[0]->s, "%Y-%m-%d", &tm2);
     }
-    return value_incref(XS_NULL_VAL);
+    if (!rest) return value_incref(XS_NULL_VAL);
+    if (*rest == '.') do rest++; while (*rest >= '0' && *rest <= '9');
+    if (*rest == 'Z' || *rest == 'z') return xs_int(utc_seconds(&tm2));
+    int oh, om = 0;
+    if ((*rest == '+' || *rest == '-') &&
+        (sscanf(rest + 1, "%2d:%2d", &oh, &om) == 2 || sscanf(rest + 1, "%2d%2d", &oh, &om) >= 1)) {
+        int off = (oh * 60 + om) * 60;
+        return xs_int(utc_seconds(&tm2) - (*rest == '+' ? off : -off));
+    }
+    tm2.tm_isdst = -1;   /* no zone: local time */
+    return xs_int((int64_t)mktime(&tm2));
 }
 
 Value *make_time_module(void) {

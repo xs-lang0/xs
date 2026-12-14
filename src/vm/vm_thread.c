@@ -87,6 +87,18 @@ static void mark_vm_siblings_cancelled_locked(int nursery_id, int self_id) {
     }
 }
 
+static Value *run_body(VM *vm, Value *fn) {
+    if (VAL_TAG(fn) == XS_CLOSURE) return vm_invoke_public(vm, fn, NULL, 0);
+    /* a native, or a function under a decorator */
+    Value *call_value(struct Interp *i, Value *callee, Value **args, int argc, const char *label);
+    extern _Thread_local VM *g_vm_for_invoke;
+    VM *saved = g_vm_for_invoke;
+    g_vm_for_invoke = vm;
+    Value *r = call_value(NULL, fn, NULL, 0, "spawn");
+    g_vm_for_invoke = saved;
+    return r;
+}
+
 static void *vm_thread_entry(void *arg_) {
     VMThreadArg *arg = (VMThreadArg *)arg_;
     VMThreadTask *t  = arg->task;
@@ -109,7 +121,7 @@ static void *vm_thread_entry(void *arg_) {
        vm_drain_tasks reports the ones nobody awaited. */
     extern __thread int g_xs_in_try;
     g_xs_in_try++;
-    Value *r = vm_invoke_public(worker, t->closure, NULL, 0);
+    Value *r = run_body(worker, t->closure);
     g_xs_in_try--;
 
     /* If the body raised an uncaught throw, vm_dispatch parked it on
@@ -154,9 +166,7 @@ static void *vm_thread_entry(void *arg_) {
 }
 
 Value *vm_spawn_real(VM *parent, Value *closure) {
-    if (!closure || (VAL_TAG(closure) != XS_CLOSURE && VAL_TAG(closure) != XS_NATIVE)) {
-        return value_incref(XS_NULL_VAL);
-    }
+    if (!value_is_callable(closure)) return value_incref(XS_NULL_VAL);
     vm_tasks_mu_init_once();
 
     VMThreadTask *t = xs_calloc(1, sizeof(VMThreadTask));
@@ -183,7 +193,7 @@ Value *vm_spawn_real(VM *parent, Value *closure) {
            thread, an error in the body is the awaiter's, not reported here. */
         extern __thread int g_xs_in_try;
         g_xs_in_try++;
-        Value *r = vm_invoke_public(parent, t->closure, NULL, 0);
+        Value *r = run_body(parent, t->closure);
         g_xs_in_try--;
         extern __thread Value *g_xs_pending_throw;
         Value *err = g_xs_pending_throw;
@@ -210,6 +220,18 @@ Value *vm_spawn_real(VM *parent, Value *closure) {
     map_set(fut->map, "__is_future", marker);
     value_decref(marker);
     return fut;
+}
+
+int vm_task_done(int id) {
+    vm_tasks_mu_init_once();
+    xs_mutex_lock(&g_vm_tasks_mu);
+    VMThreadTask *t = vm_tasks_find(id);
+    xs_mutex_unlock(&g_vm_tasks_mu);
+    if (!t) return 1;
+    xs_mutex_lock(&t->mu);
+    int done = t->done;
+    xs_mutex_unlock(&t->mu);
+    return done;
 }
 
 /* Block on the task's condvar (releasing GIL) until it finishes. */

@@ -84,7 +84,7 @@ static Value *native_ffi_call(Interp *ig, Value **a, int n) {
         }
         return fn_v->native(ig, NULL, 0);
     }
-    if (fn_v && VAL_TAG(fn_v) == XS_FUNC) {
+    if (value_is_callable(fn_v)) {
         if (n >= 2 && VAL_TAG(a[1]) == XS_ARRAY) {
             return call_value(ig, fn_v, a[1]->arr->items, a[1]->arr->len, "ffi.call");
         }

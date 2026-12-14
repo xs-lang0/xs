@@ -63,42 +63,58 @@ static Value *native_reflect_fields(Interp *ig, Value **a, int n) {
     char **keys = map_keys(m, &klen);
     Value *arr = xs_array_new();
     for (int i = 0; i < klen; i++) {
-        XSMap *pair = map_new();
+        /* the VM keeps an instance's type among its fields */
+        if (strncmp(keys[i], "__", 2) == 0) { free(keys[i]); continue; }
+        Value *pv = xs_map_new();
+        XSMap *pair = pv->map;
         map_take(pair, "name", xs_str(keys[i]));
         Value *v = map_get(m, keys[i]);
         if (v) map_set(pair, "value", v);
         else   map_set(pair, "value", XS_NULL_VAL);
-        Value *pm = xs_module(pair);
-        array_push(arr->arr, pm);
-        value_decref(pm);
+        array_push(arr->arr, pv);
+        value_decref(pv);
         free(keys[i]);
     }
     free(keys);
     return arr;
 }
 
-static Value *native_reflect_methods(Interp *ig, Value **a, int n) {
-    (void)ig;
-    if (n < 1) return xs_array_new();
-    XSMap *m = NULL;
-    if (VAL_TAG(a[0]) == XS_INST && a[0]->inst->methods)
-        m = a[0]->inst->methods;
-    else if (VAL_TAG(a[0]) == XS_INST && a[0]->inst->class_)
-        m = a[0]->inst->class_->methods;
-    else if (VAL_TAG(a[0]) == XS_CLASS_VAL && a[0]->cls->methods)
-        m = a[0]->cls->methods;
-    if (!m) return xs_array_new();
+static int by_name(const void *a, const void *b) {
+    return strcmp((*(Value *const *)a)->s, (*(Value *const *)b)->s);
+}
 
-    int klen;
-    char **keys = map_keys(m, &klen);
-    Value *arr = xs_array_new();
+static void add_names(Value *arr, XSMap *methods) {
+    int klen = 0;
+    char **keys = methods ? map_keys(methods, &klen) : NULL;
     for (int i = 0; i < klen; i++) {
         Value *s = xs_str(keys[i]);
-        array_push(arr->arr, s);
+        if (value_is_callable(map_get(methods, keys[i])) && !value_in(arr, s))
+            array_push(arr->arr, s);
         value_decref(s);
         free(keys[i]);
     }
     free(keys);
+}
+
+static Value *native_reflect_methods(Interp *ig, Value **a, int n) {
+    (void)ig;
+    Value *arr = xs_array_new();
+    if (n < 1) return arr;
+    XSClass *c = VAL_TAG(a[0]) == XS_INST ? a[0]->inst->class_
+               : VAL_TAG(a[0]) == XS_CLASS_VAL ? a[0]->cls : NULL;
+    if (VAL_TAG(a[0]) == XS_INST && a[0]->inst->methods) {
+        add_names(arr, a[0]->inst->methods);
+    } else if (c) {
+        add_names(arr, c->methods);
+    } else if (VAL_TAG(a[0]) == XS_MAP) {
+        /* the VM's instances and classes: an instance shares its class's
+           method map */
+        XSMap *m = a[0]->map;
+        Value *own = map_get_lit(m, "__methods");
+        if (own && VAL_TAG(own) == XS_MAP) add_names(arr, own->map);
+        else if (map_get_lit(m, "__type") && m->proto) add_names(arr, m->proto->map);
+    }
+    qsort(arr->arr->items, (size_t)arr->arr->len, sizeof(Value *), by_name);
     return arr;
 }
 
@@ -107,6 +123,15 @@ static Value *native_reflect_is_instance(Interp *ig, Value **a, int n) {
     if (n < 2) return value_incref(XS_FALSE_VAL);
     if (VAL_TAG(a[1]) != XS_STR) return value_incref(XS_FALSE_VAL);
     const char *type_name = a[1]->s;
+#ifdef XSC_ENABLE_VM
+    if (VAL_TAG(a[0]) == XS_MAP && map_get_lit(a[0]->map, "__type")) {
+        int vm_inst_is(Value *inst, const char *type);
+        return value_incref(vm_inst_is(a[0], type_name) ? XS_TRUE_VAL : XS_FALSE_VAL);
+    }
+#endif
+    if (VAL_TAG(a[0]) == XS_INST) {
+        return interp_is_a(a[0], type_name) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL);
+    }
     const char *actual = NULL;
     switch (VAL_TAG(a[0])) {
         case XS_NULL:   actual = "null"; break;

@@ -570,6 +570,15 @@ static int is_numeric_kind(TyKind k) {
  * On failure, appends to errors and continues.
  * Returns 1 on success, 0 on failure.
  */
+static int is_map_name(const char *n) {
+    return strcmp(n, "map") == 0 || strcmp(n, "Map") == 0;
+}
+
+static int is_any_type(XsType *t) {
+    return t->kind == TY_DYN || t->kind == TY_UNKNOWN ||
+           (t->kind == TY_NAMED && t->named.name && strcmp(t->named.name, "any") == 0);
+}
+
 static int unify(RType t1, RType t2, Substitution *subst, ErrorList *errors,
                  const char *ctx, Span span) {
     t1 = subst_apply(subst, t1);
@@ -633,6 +642,7 @@ static int unify(RType t1, RType t2, Substitution *subst, ErrorList *errors,
     XsType *a = t1.type;
     XsType *b = t2.type;
     if (!a || !b) return 1; /* null safety */
+    if (is_any_type(a) || is_any_type(b)) return 1;
 
     /* Same primitive kind */
     if (a->kind == b->kind && is_primitive_kind(a->kind))
@@ -704,8 +714,10 @@ static int unify(RType t1, RType t2, Substitution *subst, ErrorList *errors,
         return ok;
     }
     case TY_NAMED: {
+        /* a literal is a Map, the annotation says map */
         if (!a->named.name || !b->named.name ||
-            strcmp(a->named.name, b->named.name) != 0) {
+            (strcmp(a->named.name, b->named.name) != 0 &&
+             !(is_map_name(a->named.name) && is_map_name(b->named.name)))) {
             char *sa = ty_to_str(a);
             char *sb = ty_to_str(b);
             errlist_add(errors, "Cannot unify %s with %s", sa, sb);

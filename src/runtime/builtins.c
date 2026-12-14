@@ -1383,11 +1383,8 @@ static Value *builtin_assert_eq(Interp *i, Value **args, int argc) {
 static Value *builtin_assert(Interp *i, Value **args, int argc) {
     if (argc<1||!value_truthy(args[0])) {
         const char *msg = (argc>1&&VAL_TAG(args[1])==XS_STR)?args[1]->s:"assertion failed";
-        fprintf(stderr,"xs: assertion error: %s\n",msg);
-        if (i) {
-            i->cf.signal = CF_PANIC;
-            i->cf.value  = xs_str(msg);
-        }
+        (void)i;
+        xs_runtime_error(span_zero(), "AssertionError", NULL, "%s", msg);
     }
     return value_incref(XS_NULL_VAL);
 }
@@ -2075,11 +2072,41 @@ static Value *builtin_wrap_timed(Interp *i, Value **args, int argc) {
 
 /* Dispatch a call on a wrapper map. Returns NULL if the receiver
    isn't a wrapper (caller falls through to ordinary dispatch). */
+Value *call_value_catching(Interp *i, Value *callee, Value **args, int argc,
+                           const char *label, Value **err) {
+    *err = NULL;
+    /* as inside a try: errors are parked for us instead of reported */
+    g_xs_in_try++;
+    if (i) i->try_depth++;
+    Value *r = call_value(i, callee, args, argc, label);
+    if (i) i->try_depth--;
+    g_xs_in_try--;
+    if (i && (i->cf.signal == CF_THROW || i->cf.signal == CF_ERROR ||
+              i->cf.signal == CF_PANIC)) {
+        *err = i->cf.value ? value_incref(i->cf.value) : xs_str("error");
+        CF_CLEAR(i);
+    }
+    if (g_xs_pending_throw && g_xs_pending_throw != g_xs_handle_exit) {
+        if (*err) value_decref(g_xs_pending_throw);
+        else *err = g_xs_pending_throw;
+        g_xs_pending_throw = NULL;
+    }
+    return r ? r : value_incref(XS_NULL_VAL);
+}
+
 Value *wrap_call_dispatch(Interp *interp, Value *wrap, Value **args, int argc) {
     if (!wrap || VAL_TAG(wrap) != XS_MAP || !wrap->map) return NULL;
     Value *kv = map_get(wrap->map, "_wrap_kind");
     if (!kv || VAL_TAG(kv) != XS_STR || !kv->s) return NULL;
     const char *kind = kv->s;
+    if (strncmp(kind, "promise_", 8) == 0) {
+        extern void promise_settle_by_id(int id, int reject, Value *v);
+        Value *id = map_get(wrap->map, "_promise");
+        if (id && VAL_TAG(id) == XS_INT)
+            promise_settle_by_id((int)VAL_INT(id), strcmp(kind, "promise_reject") == 0,
+                                 argc > 0 ? args[0] : XS_NULL_VAL);
+        return value_incref(XS_NULL_VAL);
+    }
     Value *fn = map_get(wrap->map, "_wrap_fn");
     if (!fn) return value_incref(XS_NULL_VAL);
     Value *name_v = map_get(wrap->map, "_wrap_name");
@@ -2139,6 +2166,8 @@ Value *wrap_call_dispatch(Interp *interp, Value *wrap, Value **args, int argc) {
             r = call_value(interp, fn, args, argc, name);
             g_xs_in_try--;
             if (interp) interp->try_depth = saved_try_depth;
+            if (g_xs_pending_throw && g_xs_pending_throw == g_xs_handle_exit)
+                return r ? r : value_incref(XS_NULL_VAL);
             int threw = (g_xs_pending_throw != NULL) ||
                         (interp && interp->cf.signal == CF_THROW);
             if (!threw) { last_threw = 0; break; }

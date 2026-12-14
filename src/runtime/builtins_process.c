@@ -289,7 +289,7 @@ static void xs_signal_handler(int sig) {
 
 static Value *native_process_on_signal(Interp *ig, Value **a, int n) {
 #if !defined(__MINGW32__) && !defined(__wasi__)
-    if (n < 2 || (VAL_TAG(a[1]) != XS_FUNC && VAL_TAG(a[1]) != XS_NATIVE))
+    if (n < 2 || !value_is_callable(a[1]))
         return value_incref(XS_FALSE_VAL);
     int sig = -1;
     if (VAL_TAG(a[0]) == XS_INT) sig = (int)VAL_INT(a[0]);

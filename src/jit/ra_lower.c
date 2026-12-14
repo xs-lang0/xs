@@ -935,8 +935,17 @@ IRFunc *ralow_lower(XSProto *proto) {
                 ir_emit(f, IR_STORE_LOCAL, -1, d, -1, bx, pc);
                 break;
             }
-            case OP_CLOSE_UPVALUES:
             case OP_TRY_BEGIN:
+                /* `f(try { ... } catch e { ... })`: the VM's handler would
+                   look for f under the caught value, where compiled code
+                   keeps it in a register */
+                if (vs.len > 0) {
+                    free(vs.v); free(stack_in_count); free(phi_vregs); free(in_frame);
+                    free(starts); free(in_stub);
+                    return bail(f, RALOW_BAIL_UNSUPPORTED_OP, (int)op);
+                }
+                /* fall through */
+            case OP_CLOSE_UPVALUES:
             case OP_TRY_END:
             case OP_CATCH:
             case OP_TRACE_CALL:

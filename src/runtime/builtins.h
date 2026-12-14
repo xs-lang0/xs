@@ -27,6 +27,10 @@ int xs_package_path(const char *name, char *out, size_t cap);
 void xs_import_error(const char *name);
 void xs_import_item_error(const char *item);
 
+/* call_value for natives that deal with the callback's errors themselves:
+   what it threw comes back in *err (owned), else *err is NULL. */
+Value *call_value_catching(struct Interp *i, Value *callee, Value **args, int argc,
+                           const char *label, Value **err);
 Value *call_value(struct Interp *i, Value *callee, Value **args, int argc,
                   const char *call_site);
 

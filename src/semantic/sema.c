@@ -383,6 +383,16 @@ static void walk(SemaCtx *ctx, Node *n) {
             else if (first_pat && VAL_TAG(first_pat) == NODE_PAT_STRUCT)
                 vpath = first_pat->pat_struct.path;
             if (vpath) {
+                /* the built-in ones have no declaration to look up */
+                static const char *const results[] = { "Ok", "Err" }, *const options[] = { "Some", "None" };
+                const char *const *known =
+                    !strcmp(vpath, "Ok") || !strcmp(vpath, "Err") ? results :
+                    !strcmp(vpath, "Some") || !strcmp(vpath, "None") ? options : NULL;
+                if (known) {
+                    variants = (const char **)xs_malloc(sizeof(char *) * 2);
+                    memcpy(variants, known, sizeof(char *) * 2);
+                    n_variants = 2;
+                }
                 const char *sep = strstr(vpath, "::");
                 if (sep) {
                     size_t elen = sep - vpath;

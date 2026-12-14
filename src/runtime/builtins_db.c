@@ -90,6 +90,39 @@ static void db_resolve_col(Value *db_val, const char *tname,
     }
 }
 
+/* The row a SELECT gives back. `*` (cols NULL) has every column under its
+   position, c0, c1, ..., and under its name when the table declared one;
+   a list has just the columns it names. NULL: one of them doesn't exist. */
+static Value *db_pick(Value *db_val, const char *tname, Value *row, const char *cols) {
+    Value *out = xs_map_new();
+    if (!cols) {
+        Value *sch = map_get_lit(db_val->map, "_schemas");
+        Value *names = sch ? map_get(sch->map, tname) : NULL;
+        for (int i = 0; i < row->map->len; i++) {
+            int at = row->map->order[i];
+            map_set(out->map, row->map->keys[at], row->map->vals[at]);
+        }
+        for (int i = 0; names && VAL_TAG(names) == XS_ARRAY && i < names->arr->len; i++) {
+            char key[32];
+            snprintf(key, sizeof key, "c%d", i);
+            Value *v = map_get(row->map, key);
+            map_set(out->map, names->arr->items[i]->s, v ? v : XS_NULL_VAL);
+        }
+        return out;
+    }
+    for (;;) {
+        char name[128], key[128];
+        cols = db_read_ident(cols, name, sizeof name);
+        db_resolve_col(db_val, tname, name, key, sizeof key);
+        Value *v = map_get(row->map, key);
+        if (!name[0] || (!v && strcmp(name, key) == 0)) { value_decref(out); return NULL; }
+        map_set(out->map, name, v ? v : XS_NULL_VAL);
+        cols = db_skip_ws(cols);
+        if (*cols != ',') return out;
+        cols++;
+    }
+}
+
 static Value *db_execute(Value *db_val, const char *sql, int return_rows) {
     if (!db_val || (VAL_TAG(db_val) != XS_MAP && VAL_TAG(db_val) != XS_MODULE) || !db_val->map)
         return xs_str("error: invalid db handle");
@@ -209,7 +242,9 @@ static Value *db_execute(Value *db_val, const char *sql, int return_rows) {
             rest = db_skip_ws(rest);
             if (*rest == ',') rest++;
         }
-        Value *row_v = xs_module(row);
+        Value *row_v = xs_map_new();
+        map_free(row_v->map);
+        row_v->map = row;
         array_push(tbl->arr, row_v);
         value_decref(row_v);
         return xs_str("ok");
@@ -218,13 +253,14 @@ static Value *db_execute(Value *db_val, const char *sql, int return_rows) {
     /* SELECT * FROM name [WHERE key = value] */
     if ((rest = db_match_kw(p, "SELECT")) != NULL) {
         rest = db_skip_ws(rest);
-        /* skip column list: we only support * */
+        /* * or a list of columns, looked up once the table is known */
+        const char *cols = NULL;
         if (*rest == '*') rest++;
         else {
-            /* skip until FROM */
-            const char *from = xs_strcasestr_fn(rest, "FROM");
+            cols = rest;
+            const char *from = xs_strcasestr_fn(rest, " FROM");
             if (!from) return xs_str("error: expected FROM");
-            rest = from;
+            rest = from + 1;
         }
         rest = db_match_kw(rest, "FROM");
         if (!rest) return xs_str("error: expected FROM");
@@ -272,7 +308,13 @@ static Value *db_execute(Value *db_val, const char *sql, int return_rows) {
                 free(fs);
                 if (!match) continue;
             }
-            array_push(results->arr, row);
+            Value *picked = db_pick(db_val, tname, row, cols);
+            if (!picked) {
+                value_decref(results);
+                return xs_str("error: no such column");
+            }
+            array_push(results->arr, picked);
+            value_decref(picked);
         }
         return results;
     }

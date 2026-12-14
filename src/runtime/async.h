@@ -16,6 +16,7 @@ typedef struct PromiseCallback {
     Value *on_resolve;
     Value *on_reject;
     struct XSPromise *child;
+    int    is_finally;   /* on_resolve runs either way, its result ignored */
 } PromiseCallback;
 
 /* the promise object */
@@ -100,6 +101,15 @@ XSPromise *async_timeout(AsyncRuntime *rt, XSPromise *p, int ms);
 Value     *promise_to_value(XSPromise *p);
 XSPromise *value_to_promise(Value *v);
 int        value_is_promise(Value *v);
+
+/* `await v` for a Promise or an async.spawn task. Returns 0 when v is
+   neither; otherwise *out is the result, or *err what it failed with. */
+int        async_settle(Value *v, Value **out, Value **err);
+
+/* let due timers and callbacks run, without waiting for any */
+void       async_poll(void);
+/* builtins_async.c */
+Value     *async_await_value(struct Interp *ig, Value *v, Value **err);
 
 /* XS module factory */
 Value     *make_promise_module(void);

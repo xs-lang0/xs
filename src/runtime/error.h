@@ -35,6 +35,9 @@ extern __thread int g_xs_in_try;
    cf.signal/cf.value path). Owned; cleared when consumed. Thread-local
    so workers don't trample each other. */
 extern __thread Value *g_xs_pending_throw;
+/* pending instead of an error when an effect handler ended its `handle`
+   from inside a callback: nothing but that handle may stop it */
+extern Value *g_xs_handle_exit;
 
 /* Set to 1 when g_xs_pending_throw was installed by xs_runtime_error
    itself. The VM's uncaught-throw path uses this to avoid double-

@@ -52,7 +52,7 @@ void trigger_registry_clear(void) {
 /* Forward declaration used by the on_start fire-on-register path. */
 extern Value *call_value(Interp *i, Value *callee, Value **args, int argc,
                          const char *call_site);
-extern Interp *g_current_interp;
+extern __thread Interp *g_current_interp;
 
 static void install_signal_handler_for(const char *name);
 

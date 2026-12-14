@@ -593,79 +593,43 @@ static int parse_count(ParseCtx *p) {
 }
 
 /* repeat atom min..max times by building NFA fragment */
-static RENode *make_repeat(ParseCtx *p, RENode *atom, int mn, int mx,
-                           int greedy) {
-    if (mn == 0 && mx == 0) {
-        /* {0} or {0,0}: match empty */
-        (void)atom;
-        return NULL;
+static RENode *make_repeat(ParseCtx *p, RENode *atom, int from, int groups,
+                           int mn, int mx, int greedy) {
+    int after = p->pos, n = mx < 0 ? mn + 1 : mx;
+    if (n == 0) {
+        /* {0}: matches nothing, taking no room */
+        RENode *none = alloc_node(p);
+        none->type = RE_SPLIT;
+        return none;
     }
-    if (mn == 1 && mx == 1) {
-        return atom;
-    }
-
-    /* build min required copies: atom atom atom ... */
     RENode *first = NULL, *last = NULL;
-    for (int i = 0; i < mn; i++) {
-        /* For simplicity we re-use the same atom node for repetition.
-           This works because NFA simulation doesn't modify nodes. */
-        RENode *copy = alloc_node(p);
-        memcpy(copy, atom, sizeof(*copy));
-        copy->out1 = NULL;
-        copy->out2 = NULL;
-
-        if (!first) { first = last = copy; }
-        else { patch_fragment(last, copy); last = copy; }
-    }
-
-    if (mx < 0) {
-        /* unbounded: add a split loop at the end */
-        RENode *sp = alloc_node(p);
-        sp->type = RE_SPLIT;
-        RENode *body_copy = alloc_node(p);
-        memcpy(body_copy, atom, sizeof(*body_copy));
-        body_copy->out1 = NULL;
-        body_copy->out2 = NULL;
-
-        if (greedy) {
-            sp->out1 = body_copy; /* try match first */
-            sp->out2 = NULL;      /* skip (dangling) */
-        } else {
-            sp->out1 = NULL;      /* skip (dangling) */
-            sp->out2 = body_copy; /* try match */
+    for (int i = 0; i < n; i++) {
+        /* each copy is read from the pattern again: an atom can be a
+           whole group, which copying one node wouldn't repeat */
+        if (i > 0) {
+            p->pos = from;
+            p->ngroups = groups;
+            atom = parse_atom(p);
+            if (!atom) break;
         }
-        patch_fragment(body_copy, sp); /* loop back */
-
-        if (!first) return sp;
-        patch_fragment(last, sp);
-        return first;
-    }
-
-    /* bounded: add (mx - mn) optional copies */
-    for (int i = mn; i < mx; i++) {
-        RENode *sp = alloc_node(p);
-        sp->type = RE_SPLIT;
-        RENode *body_copy = alloc_node(p);
-        memcpy(body_copy, atom, sizeof(*body_copy));
-        body_copy->out1 = NULL;
-        body_copy->out2 = NULL;
-
-        if (greedy) {
-            sp->out1 = body_copy;
-            sp->out2 = NULL;
-        } else {
-            sp->out1 = NULL;
-            sp->out2 = body_copy;
+        RENode *q = atom;
+        if (i >= mn) {
+            q = alloc_node(p);
+            q->type = RE_SPLIT;
+            if (greedy) q->out1 = atom;
+            else        q->out2 = atom;
+            if (mx < 0) patch_fragment(atom, q);
         }
-
-        if (!first) { first = last = sp; last = body_copy; }
-        else { patch_fragment(last, sp); last = body_copy; }
+        if (first) patch_fragment(last, q);
+        else first = q;
+        last = q;
     }
-
+    p->pos = after;
     return first;
 }
 
 static RENode *parse_quant(ParseCtx *p) {
+    int from = p->pos, groups = p->ngroups;
     RENode *atom = parse_atom(p);
     if (!atom) return NULL;
 
@@ -737,7 +701,7 @@ static RENode *parse_quant(ParseCtx *p) {
         if (peek(p) == '}') next_ch(p);
         if (peek(p) == '?') { next_ch(p); greedy = 0; }
 
-        return make_repeat(p, atom, mn, mx, greedy);
+        return make_repeat(p, atom, from, groups, mn, mx, greedy);
     }
 
     return atom;

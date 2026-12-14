@@ -12,7 +12,7 @@ void xs_error_set_source(const char *source) {
     g_current_source = source;
 }
 
-extern Interp *g_current_interp;
+extern __thread Interp *g_current_interp;
 
 Value *xs_error_new(const char *kind, const char *message, Value *cause) {
     Value *m = xs_map_new();

@@ -143,6 +143,27 @@ static inline XSMap *frame_globals(VM *vm, CallFrame *frame) {
 }
 
 static int vm_dispatch(VM *vm, int stop_frame);
+static int vm_unwind_to_handle(VM *vm);
+/* TryEntry.handle_local_base of the one that runs a finally */
+#define TRY_FINALLY (-2)
+static void vm_drop_frame(VM *vm);
+static Value *vm_invoke_given(VM *vm, Value *fn, Value **args, int argc, uint64_t given);
+static Value *vm_invoke_public_given(VM *vm, Value *fn, Value **args, int argc, uint64_t given);
+static int vm_call_kw(VM *vm, int nargs, int nkw);
+static Value *vm_call_wrapped(VM *vm, Value *wrap, Value *self, Value **args, int argc);
+static void vm_not_callable(VM *vm, int argc);
+static Value *vm_construct(VM *vm, Value *cls, Value **args, int argc, uint64_t given);
+static int proto_min_args(XSProto *p);
+static Value *vm_method_kw(Interp *ig, Value **a, int n);
+static Value *vm_close_native(Interp *ig, Value **a, int n);
+static Value *vm_eff_arg(Interp *ig, Value **a, int n);
+static Value *iter_bad_len(VM *vm, Value *v);
+int vm_inst_is(Value *inst, const char *type);
+static void map_set_by_value(XSMap *m, Value *k, Value *v);
+static Value *iter_map_len(Value *m);
+static Value *iter_map_item(Value *m, int64_t i, int want_pairs);
+static void vm_trait_apply(Value *cls, Value *trait);
+static __attribute__((noinline)) int vm_await_settled(VM *vm, Value **task);
 static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc);
 
 /* --jit: a call the VM makes to a fn that has compiled code runs that
@@ -403,8 +424,7 @@ static Value *vm_assert(Interp *interp, Value **args, int argc) {
     (void)interp;
     if (argc < 1 || !value_truthy(args[0])) {
         const char *msg = (argc >= 2 && VAL_TAG(args[1]) == XS_STR) ? args[1]->s : "assertion failed";
-        fprintf(stderr, "xs: %s\n", msg);
-        exit(1);
+        xs_runtime_error(vm_current_span(g_vm_for_invoke), "AssertionError", NULL, "%s", msg);
     }
     return xs_null();
 }
@@ -438,10 +458,10 @@ static Value *vm_assert_eq(Interp *interp, Value **args, int argc) {
         char *a = value_repr(args[0]);
         char *b = value_repr(args[1]);
         const char *msg = (argc >= 3 && VAL_TAG(args[2]) == XS_STR) ? args[2]->s : "";
-        fprintf(stderr, "xs: assertion failed: assert_eq(%s, %s)%s%s\n",
-                a, b, msg[0] ? ": " : "", msg);
+        xs_runtime_error(vm_current_span(g_vm_for_invoke), "AssertionError", NULL,
+                         "assertion failed: assert_eq(%s, %s)%s%s",
+                         a, b, msg[0] ? ": " : "", msg);
         free(a); free(b);
-        exit(1);
     }
     return xs_null();
 }
@@ -1415,6 +1435,9 @@ static void vm_register_stdlib(VM *vm) {
     {
         extern Value *builtin_xs_call_with_array_export(Interp *, Value **, int);
         REG("__xs_call_with_array", builtin_xs_call_with_array_export);
+        REG("__xs_method_kw", vm_method_kw);
+        REG("__xs_close", vm_close_native);
+        REG("__xs_eff_arg", vm_eff_arg);
     }
     {
         extern Value *builtin_wrap_memoize_export(Interp *, Value **, int);
@@ -1606,8 +1629,10 @@ void vm_free(VM *vm) {
     eff_cont_release_snapshot(&vm->eff_cont);
     frames_free_extras(vm->eff_cont.frames, vm->eff_cont.frames_cap);
     free(vm->eff_cont.frames);
-    for (int i = 0; i < vm->eff_stack_count; i++) {
-        eff_cont_release_snapshot(&vm->eff_stack[i]);
+    free(vm->exits);
+    vm->exits = NULL;
+    for (int i = 0; i < vm->eff_stack_cap; i++) {   /* past count: kept for reuse */
+        if (i < vm->eff_stack_count) eff_cont_release_snapshot(&vm->eff_stack[i]);
         frames_free_extras(vm->eff_stack[i].frames, vm->eff_stack[i].frames_cap);
         free(vm->eff_stack[i].frames);
     }
@@ -1670,8 +1695,10 @@ void vm_free_child(VM *vm) {
     eff_cont_release_snapshot(&vm->eff_cont);
     frames_free_extras(vm->eff_cont.frames, vm->eff_cont.frames_cap);
     free(vm->eff_cont.frames);
-    for (int i = 0; i < vm->eff_stack_count; i++) {
-        eff_cont_release_snapshot(&vm->eff_stack[i]);
+    free(vm->exits);
+    vm->exits = NULL;
+    for (int i = 0; i < vm->eff_stack_cap; i++) {   /* past count: kept for reuse */
+        if (i < vm->eff_stack_count) eff_cont_release_snapshot(&vm->eff_stack[i]);
         frames_free_extras(vm->eff_stack[i].frames, vm->eff_stack[i].frames_cap);
         free(vm->eff_stack[i].frames);
     }
@@ -1699,6 +1726,10 @@ void vm_free_child(VM *vm) {
    the spawn frame as a nested call (PUSH result + return) instead of
    the top-level "decref the trailing main return" path. */
 Value *vm_invoke_public(VM *vm, Value *fn, Value **args, int argc) {
+    return vm_invoke_public_given(vm, fn, args, argc, 0);
+}
+
+static Value *vm_invoke_public_given(VM *vm, Value *fn, Value **args, int argc, uint64_t given) {
     VM *saved_invoke = g_vm_for_invoke;
     VM *saved_plugin = g_plugin_vm;
     g_vm_for_invoke = vm;
@@ -1721,7 +1752,7 @@ Value *vm_invoke_public(VM *vm, Value *fn, Value **args, int argc) {
     sentinel->base = vm->sp;
     sentinel->args_given = ~0ULL;
 
-    Value *r = vm_invoke(vm, fn, args, argc);
+    Value *r = vm_invoke_given(vm, fn, args, argc, given);
 
     vm->frame_count--;     /* drop the sentinel */
     vm->main_called = saved_main_called;
@@ -1936,6 +1967,7 @@ static int gen_resume(Value *gen, Value **out) {
        (compiled code holds a pointer into them) */
     VM *saved_invoke = g_vm_for_invoke;
     g_vm_for_invoke = g;
+    g->unwind_stop = 1;
     (void)vm_dispatch(g, 1);
     g_vm_for_invoke = saved_invoke;
     gs = gen_slot_of(gen);  /* the table may have grown meanwhile */
@@ -1997,24 +2029,11 @@ static int call_frame_push(VM *vm, Value *closure_val, int argc) {
            remain above the caller's base. Drop them. */
         for (int i = 0; i < argc; i++) value_decref(POP());
 
-        while (vm->frame_count > 0) {
-            CallFrame *cf = &vm->frames[vm->frame_count - 1];
-            if (cf->try_depth > 0) {
-                TryEntry *te = &cf->try_stack[--cf->try_depth];
-                while (vm->sp > te->stack_top) value_decref(POP());
-                PUSH(err);
-                cf->ip = te->catch_ip;
-                vm->step_unwound = 1;
-                return 0;  /* resume at catch */
-            }
-            upvalue_close_all(&vm->open_upvalues, cf->base);
-            while (vm->sp > cf->base) value_decref(POP());
-            value_decref(cf->closure_val);
-            vm->frame_count--;
-        }
-        value_decref(err);
-        fprintf(stderr, "uncaught: stack overflow (depth %d)\n", 8192);
-        return 1;
+        /* raised at the top of the caller's loop, like any other error */
+        if (g_xs_pending_throw) value_decref(g_xs_pending_throw);
+        g_xs_pending_throw = err;
+        g_xs_throw_from_runtime = 0;
+        return 0;
     }
     if (vm->frame_count >= vm->frames_cap) {
         vm_grow_frames(vm);
@@ -2074,11 +2093,41 @@ static int call_frame_push(VM *vm, Value *closure_val, int argc) {
     return 0;
 }
 
+/* await on a Promise or an async.spawn task: push what it came to, or
+   leave what it failed with as the pending throw */
+static int vm_await_settled(VM *vm, Value **task) {
+    extern int async_settle(Value *v, Value **out, Value **err);
+    Value *out = NULL, *err = NULL;
+    if (VAL_TAG(*task) != XS_MAP || !async_settle(*task, &out, &err)) return 0;
+    value_decref(*task);
+    if (err) g_xs_pending_throw = err;
+    else PUSH(out);
+    return 1;
+}
+
 static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc) {
+    return vm_invoke_given(vm, fn, args, argc, 0);
+}
+
+/* given: bit i is set when argument i was passed, for a call by name
+   that skipped some (the rest take their defaults); 0 when all were */
+static Value *vm_invoke_given(VM *vm, Value *fn, Value **args, int argc, uint64_t given) {
     if (VAL_TAG(fn) == XS_NATIVE) {
         return fn->native(NULL, args, argc);
     }
     if (VAL_TAG(fn) != XS_CLOSURE) return value_incref(XS_NULL_VAL);
+    /* an earlier callback threw: the native's loop has to run out first */
+    if (g_xs_pending_throw) return value_incref(XS_NULL_VAL);
+#if defined(__wasm__)
+    /* each level is a vm_dispatch on the engine's call stack, which ends
+       long before the frame limit does */
+    static int nested = 0;
+    if (nested >= 100) {
+        xs_runtime_error(vm_current_span(vm), "StackOverflow", NULL,
+                         "stack overflow: callbacks nested too deep");
+        return value_incref(XS_NULL_VAL);
+    }
+#endif
 
     for (int i = 0; i < argc; i++) PUSH(value_incref(args[i]));
 
@@ -2090,6 +2139,7 @@ static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc) {
         return value_incref(XS_NULL_VAL);
     }
     value_decref(fn);
+    if (given && vm->frame_count > saved_fc) FRAME->args_given = given | (1ULL << 63);
 
     /* Run the callee to completion regardless of the JIT's single-step
        mode. Otherwise a JIT-driven step that triggers a callback (e.g.
@@ -2097,7 +2147,16 @@ static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc) {
        unwinding back to native code. */
     int saved_step = vm->single_step;
     vm->single_step = 0;
+    int saved_stop = vm->unwind_stop;
+    vm->unwind_stop = saved_fc;
+#if defined(__wasm__)
+    nested++;
+#endif
     int rc = vm_dispatch(vm, saved_fc);
+#if defined(__wasm__)
+    nested--;
+#endif
+    vm->unwind_stop = saved_stop;
     vm->single_step = saved_step;
     if (rc != 0) return value_incref(XS_NULL_VAL);
     return POP();
@@ -2360,6 +2419,821 @@ static Value *vm_new_instance(Value *cls) {
     return inst;
 }
 
+/* a loop over a map goes by its keys, in the order they were added; over
+   a Set or a Stack, by the values in it */
+static __attribute__((noinline)) Value *iter_map_len(Value *m) {
+    Value *items = collection_items(m);
+    if (!items) items = m;
+    return xs_int(VAL_TAG(items) == XS_ARRAY ? items->arr->len : items->map->len);
+}
+
+/* a loop over something with nothing to go through */
+static __attribute__((noinline)) Value *iter_bad_len(VM *vm, Value *v) {
+    char *s = value_str(v);
+    xs_runtime_error(vm_current_span(vm), "TypeError", NULL,
+                     "for-in expected an iterable, got %s", s);
+    free(s);
+    return xs_int(0);
+}
+
+static __attribute__((noinline)) Value *iter_map_item(Value *m, int64_t i, int want_pairs) {
+    Value *items = collection_items(m);
+    if (items) m = items;
+    if (VAL_TAG(m) == XS_ARRAY)
+        return value_incref(i >= 0 && i < m->arr->len ? m->arr->items[i] : XS_NULL_VAL);
+    if (i < 0 || i >= m->map->len) return value_incref(XS_NULL_VAL);
+    int j = m->map->order[i];
+    if (j < 0 || j >= m->map->cap || !m->map->keys[j]) return value_incref(XS_NULL_VAL);
+    Value *k = xs_str(m->map->keys[j]);
+    if (!want_pairs) return k;
+    Value *t = xs_tuple_new();
+    array_push(t->arr, k);
+    array_push(t->arr, m->map->vals[j] ? m->map->vals[j] : XS_NULL_VAL);
+    value_decref(k);
+    return t;
+}
+
+/* impl Trait for Cls: mark the class as having it, for `is`, and give it
+   the trait's default methods it doesn't define itself */
+static __attribute__((noinline)) void vm_trait_apply(Value *cls, Value *trait) {
+    if ((VAL_TAG(cls) != XS_MAP && VAL_TAG(cls) != XS_MODULE) ||
+        (VAL_TAG(trait) != XS_MAP && VAL_TAG(trait) != XS_MODULE)) return;
+    Value *methods  = map_get_lit(cls->map, "__methods");
+    Value *defaults = map_get_lit(trait->map, "__defaults");
+    Value *name     = map_get_lit(trait->map, "__name");
+    if (!methods || VAL_TAG(methods) != XS_MAP) return;
+    if (name && VAL_TAG(name) == XS_STR) {
+        char mark[160];
+        snprintf(mark, sizeof mark, "__is_%s", name->s);
+        map_set(methods->map, mark, XS_TRUE_VAL);
+    }
+    if (!defaults || VAL_TAG(defaults) != XS_MAP) return;
+    XSMap *dm = defaults->map;
+    for (int j = 0; j < dm->cap; j++)
+        if (dm->keys[j] && !map_get(methods->map, dm->keys[j]))
+            map_set(methods->map, dm->keys[j], dm->vals[j]);
+}
+
+/* {1: x}: keys are strings, as m[1] = x makes them */
+static __attribute__((noinline)) void map_set_by_value(XSMap *m, Value *k, Value *v) {
+    char *ks = value_str(k);
+    map_set(m, ks, v);
+    free(ks);
+}
+
+/* how many leading arguments a function can't do without */
+static int proto_min_args(XSProto *p) {
+    int min = p->arity < 0 ? -(p->arity + 1) : p->arity;
+    for (int i = 0; i < p->chunk.len; i++) {
+        Instruction in = p->chunk.code[i];
+        if (INSTR_OPCODE(in) == OP_ARG_GIVEN && (int)INSTR_A(in) < min) min = (int)INSTR_A(in);
+    }
+    return min;
+}
+
+/* Cls(args) outside OP_CALL: the instance, with init already run */
+static Value *vm_construct(VM *vm, Value *cls, Value **args, int argc, uint64_t given) {
+    Value *inst = vm_new_instance(cls);
+    Value *name = map_get_lit(cls->map, "__name");
+    if (name) map_set(inst->map, "__type", name);
+    Value *bases = map_get_lit(cls->map, "__bases");
+    if (bases) map_set(inst->map, "__bases", bases);
+    Value *init = map_get_lit(inst->map, "init");
+    if (!init || !value_is_callable(init)) {
+        Value *fields = map_get_lit(cls->map, "__fields");
+        for (int oi = 0, fi = 0; fields && oi < fields->map->len && fi < argc; oi++) {
+            int j = fields->map->order[oi];
+            if (j < 0 || j >= fields->map->cap || !fields->map->keys[j]) continue;
+            map_set(inst->map, fields->map->keys[j], args[fi++]);
+        }
+        return inst;
+    }
+    if (VAL_TAG(init) == XS_CLOSURE && init->cl->proto->arity > 0 &&
+        (argc >= init->cl->proto->arity ||
+         (!given && argc + 1 < proto_min_args(init->cl->proto)))) {
+        int want = init->cl->proto->arity - 1;
+        xs_runtime_error(vm_current_span(vm), "type mismatch", NULL,
+            "init for '%s' expected %d arg%s, got %d",
+            name && VAL_TAG(name) == XS_STR ? name->s : "<class>",
+            want, want == 1 ? "" : "s", argc);
+        value_decref(inst);
+        return value_incref(XS_NULL_VAL);
+    }
+    Value **full = xs_malloc((size_t)(argc + 1) * sizeof(Value *));
+    full[0] = value_incref(inst);
+    for (int i = 0; i < argc; i++) full[i + 1] = value_incref(args[i]);
+    Value *r = vm_invoke_public_given(vm, init, full, argc + 1, given ? (given << 1) | 1 : 0);
+    if (r) value_decref(r);
+    for (int i = 0; i <= argc; i++) value_decref(full[i]);
+    free(full);
+    return inst;
+}
+
+/* a decorated function found by name on a module or an instance */
+static Value *vm_call_wrapped(VM *vm, Value *wrap, Value *self, Value **args, int argc) {
+    extern Value *wrap_call_dispatch(Interp *, Value *, Value **, int);
+    (void)vm;
+    Value *inner = map_get_lit(wrap->map, "_wrap_fn");
+    int with_self = inner && VAL_TAG(inner) == XS_CLOSURE && inner->cl->proto->takes_self;
+    Value **full = xs_malloc((size_t)(argc + 1) * sizeof(Value *));
+    int n = 0;
+    if (with_self) full[n++] = self;
+    for (int i = 0; i < argc; i++) full[n++] = args[i];
+    for (int i = 0; i < n; i++) value_incref(full[i]);
+    value_incref(wrap);
+    Value *r = wrap_call_dispatch(NULL, wrap, full, n);
+    value_decref(wrap);
+    for (int i = 0; i < n; i++) value_decref(full[i]);
+    free(full);
+    return r ? r : value_incref(XS_NULL_VAL);
+}
+
+/* Line the arguments of a call up with p's parameters: pos[0..npos) in
+   order, then the name/value pairs in kw. Returns new references, null
+   for the ones left out; *given gets a bit for each that was passed.
+   skip: parameters before the ones pos starts at (self). */
+static Value **bind_kw(XSProto *p, int skip, Value **pos, int npos,
+                       Value **kw, int nkw, int *n_out, uint64_t *given) {
+    int fixed = (p->is_variadic ? p->n_params - 1 : p->n_params) - skip;
+    if (fixed < 0) fixed = 0;
+    int extra = p->is_variadic && npos > fixed ? npos - fixed : 0;
+    Value **out = xs_calloc((size_t)(fixed + extra) + 1, sizeof(Value *));
+    uint64_t g = 0;
+    for (int i = 0; i < npos && i < fixed + extra; i++) {
+        out[i] = value_incref(pos[i]);
+        if (i < 62) g |= 1ULL << i;
+    }
+    for (int k = 0; k < nkw; k++) {
+        Value *name = kw[k * 2];
+        if (!name || VAL_TAG(name) != XS_STR) continue;
+        for (int i = 0; i < fixed; i++) {
+            if (!p->param_names[i + skip] || strcmp(p->param_names[i + skip], name->s) != 0) continue;
+            if (out[i]) value_decref(out[i]);
+            out[i] = value_incref(kw[k * 2 + 1]);
+            if (i < 62) g |= 1ULL << i;
+            break;
+        }
+    }
+    for (int i = 0; i < fixed + extra; i++)
+        if (!out[i]) out[i] = value_incref(XS_NULL_VAL);
+    *n_out = fixed + extra;
+    *given = g;
+    return out;
+}
+
+/* Cls(a, b: 2) */
+static Value *vm_construct_kw(VM *vm, Value *cls, Value **pos, int npos, Value **kw, int nkw) {
+    Value *methods = map_get_lit(cls->map, "__methods");
+    Value *init = methods && VAL_TAG(methods) == XS_MAP ? map_get_lit(methods->map, "init") : NULL;
+    if (init && VAL_TAG(init) == XS_CLOSURE && init->cl->proto->param_names) {
+        int n; uint64_t given;
+        Value **args = bind_kw(init->cl->proto, 1, pos, npos, kw, nkw, &n, &given);
+        /* bit 62 keeps the mask from looking like "all given" */
+        Value *inst = vm_construct(vm, cls, args, n, given | (1ULL << 61));
+        for (int i = 0; i < n; i++) value_decref(args[i]);
+        free(args);
+        return inst;
+    }
+    Value *inst = vm_construct(vm, cls, pos, npos, 0);
+    for (int k = 0; !init && k < nkw && VAL_TAG(inst) == XS_MAP; k++)
+        if (VAL_TAG(kw[k * 2]) == XS_STR) map_set(inst->map, kw[k * 2]->s, kw[k * 2 + 1]);
+    return inst;
+}
+
+/* a call of something that isn't a function: raise it, and leave a value
+   where the result would be */
+static __attribute__((noinline)) void vm_not_callable(VM *vm, int argc) {
+    for (int i = 0; i < argc; i++) value_decref(POP());
+    Value *callee = POP();
+    char *repr = value_repr(callee);
+    xs_runtime_error(vm_current_span(vm), "not a function: cannot call this", NULL,
+                     "value of type '%s' is not callable (got %s)", value_type_str(callee), repr);
+    free(repr);
+    value_decref(callee);
+    PUSH(value_incref(XS_NULL_VAL));
+}
+
+/* f(a, b: 2). Stack: callee, the positional arguments, then a name and a
+   value for each named one. */
+static __attribute__((noinline)) int vm_call_kw(VM *vm, int nargs, int nkw) {
+    Value **kw  = vm->sp - 2 * nkw;
+    Value **pos = kw - nargs;
+    Value *callee = value_incref(pos[-1]);
+    Value *inner = callee;
+    if (VAL_TAG(callee) == XS_MAP && map_get_lit(callee->map, "_wrap_kind"))
+        inner = map_get_lit(callee->map, "_wrap_fn");
+    int n = 0, rc = 0;
+    uint64_t given = 0;
+    Value **args = NULL, *result = NULL;
+    if (inner && VAL_TAG(inner) == XS_CLOSURE && inner->cl->proto->param_names)
+        args = bind_kw(inner->cl->proto, 0, pos, nargs, kw, nkw, &n, &given);
+    else if (VAL_TAG(callee) == XS_MAP && map_get_lit(callee->map, "__fields"))
+        result = vm_construct_kw(vm, callee, pos, nargs, kw, nkw);
+    if (!args && !result) {
+        /* no parameter names to go by (a native): the positional ones */
+        args = xs_malloc((size_t)(nargs + 1) * sizeof(Value *));
+        for (n = 0; n < nargs; n++) args[n] = value_incref(pos[n]);
+    }
+    for (int i = 0; i < 2 * nkw + nargs + 1; i++) value_decref(POP());
+    if (result) {
+        PUSH(result);
+    } else if (VAL_TAG(callee) == XS_CLOSURE) {
+        for (int i = 0; i < n; i++) PUSH(value_incref(args[i]));
+        int depth = vm->frame_count;
+        rc = call_frame_push(vm, callee, n);
+        if (!rc && given && vm->frame_count > depth) FRAME->args_given = given | (1ULL << 63);
+    } else if (value_is_callable(callee)) {
+        Value *call_value(struct Interp *i, Value *callee, Value **args, int argc, const char *label);
+        Value *r = call_value(NULL, callee, args, n, "call");
+        PUSH(r ? r : value_incref(XS_NULL_VAL));
+    } else {
+        PUSH(value_incref(callee));
+        vm_not_callable(vm, 0);
+    }
+    for (int i = 0; args && i < n; i++) value_decref(args[i]);
+    free(args);
+    value_decref(callee);
+    return rc;
+}
+
+/* Whether an instance is of a type: its own, one it inherits from, or a
+   trait either implements (OP_TRAIT_APPLY marks the method map). */
+int vm_inst_is(Value *inst, const char *type) {
+    char mark[160];
+    snprintf(mark, sizeof mark, "__is_%s", type);
+    Value *tn = map_get_lit(inst->map, "__type");
+    if (!tn || VAL_TAG(tn) != XS_STR) return 0;
+    if (strcmp(tn->s, type) == 0 || map_get(inst->map, mark)) return 1;
+    Value *queue[64];
+    int head = 0, tail = 0;
+    Value *bases = map_get_lit(inst->map, "__bases");
+    for (;;) {
+        for (int b = 0; bases && VAL_TAG(bases) == XS_ARRAY && b < bases->arr->len && tail < 64; b++)
+            queue[tail++] = bases->arr->items[b];
+        if (head == tail) return 0;
+        Value *base = queue[head++];
+        bases = NULL;
+        if (!base || VAL_TAG(base) != XS_MAP) continue;
+        Value *name = map_get_lit(base->map, "__name");
+        if (name && VAL_TAG(name) == XS_STR && strcmp(name->s, type) == 0) return 1;
+        Value *methods = map_get_lit(base->map, "__methods");
+        if (methods && VAL_TAG(methods) == XS_MAP && map_get(methods->map, mark)) return 1;
+        bases = map_get_lit(base->map, "__bases");
+    }
+}
+
+/* the method obj.name finds on a map, module or instance, or NULL */
+static Value *vm_find_method(Value *obj, const char *name) {
+    if ((VAL_TAG(obj) != XS_MAP && VAL_TAG(obj) != XS_MODULE) || !obj->map) return NULL;
+    Value *fn = map_get(obj->map, name), *t;
+    if (!fn && (t = map_get_lit(obj->map, "__methods")) && VAL_TAG(t) == XS_MAP)
+        fn = map_get(t->map, name);
+    if (!fn && (t = map_get_lit(obj->map, "__impl__")) && VAL_TAG(t) == XS_MAP)
+        fn = map_get(t->map, name);
+    return fn && (value_is_callable(fn) ||
+                  (VAL_TAG(fn) == XS_MAP && map_get_lit(fn->map, "__fields"))) ? fn : NULL;
+}
+
+/* obj.name(args...) for a method built into the VM: those live in
+   OP_METHOD_CALL, so run one */
+static Value *vm_builtin_method(VM *vm, Value *obj, const char *name, Value **args, int argc) {
+    if (argc > 200) argc = 200;
+    XSProto *p = proto_new(name, argc + 1);
+    p->nlocals = argc + 1;
+    Value *ns = xs_str(name);
+    int nk = chunk_add_const(&p->chunk, ns);
+    value_decref(ns);
+    for (int i = 0; i <= argc; i++) chunk_write(&p->chunk, MAKE_A(OP_LOAD_LOCAL, 0, (uint16_t)i));
+    chunk_write(&p->chunk, MAKE_A(OP_METHOD_CALL, (uint8_t)argc, (uint16_t)nk));
+    chunk_write(&p->chunk, MAKE_A(OP_RETURN, 0, 0));
+    Span at = vm_current_span(vm);
+    if (at.file) p->source_file = xs_strdup(at.file);
+    for (int i = 0; i < p->chunk.len; i++) chunk_set_loc(&p->chunk, i, at.line, at.col);
+    p->jit_tried = 1;
+    XSClosure *cl = xs_calloc(1, sizeof *cl);
+    cl->proto    = p;
+    cl->refcount = 1;
+    cl->globals  = vm->globals;
+    Value *fn = xs_calloc(1, sizeof *fn);
+    fn->tag = XS_CLOSURE;
+    fn->refcount = 1;
+    fn->cl  = cl;
+    Value **full = xs_malloc((size_t)(argc + 1) * sizeof(Value *));
+    full[0] = obj;
+    for (int i = 0; i < argc; i++) full[i + 1] = args[i];
+    Value *r = vm_invoke_public(vm, fn, full, argc + 1);
+    free(full);
+    value_decref(fn);
+    return r;
+}
+
+/* the end of a `with` */
+static Value *vm_close_native(Interp *ig, Value **a, int n) {
+    if (n < 1 || !vm_find_method(a[0], "close")) return value_incref(XS_NULL_VAL);
+    Value *name = xs_str("close"), *none = xs_array_new();
+    Value *args[4] = { a[0], name, none, none };
+    Value *r = vm_method_kw(ig, args, 4);
+    value_decref(name);
+    value_decref(none);
+    return r;
+}
+
+/* obj.name(a, b: 2), compiled to __xs_method_kw(obj, "name", [a], ["b", 2]) */
+static Value *vm_method_kw(Interp *ig, Value **a, int n) {
+    (void)ig;
+    VM *vm = g_vm_for_invoke;
+    if (n < 4 || !vm) return value_incref(XS_NULL_VAL);
+    Value *obj = a[0];
+    const char *name = a[1]->s;
+    Value **pos = a[2]->arr->items, **kw = a[3]->arr->items;
+    int npos = a[2]->arr->len, nkw = a[3]->arr->len / 2;
+    Value *fn = vm_find_method(obj, name);
+    if (!fn) return vm_builtin_method(vm, obj, name, pos, npos);
+    XSMap *m = obj->map;
+    if (VAL_TAG(fn) == XS_MAP && map_get_lit(fn->map, "__fields"))
+        return vm_construct_kw(vm, fn, pos, npos, kw, nkw);
+
+    /* whether obj is self: as OP_METHOD_CALL decides it */
+    int plain = VAL_TAG(obj) == XS_MODULE ||
+        (!m->proto && !map_get_lit(m, "__type") && !map_get_lit(m, "__self"));
+    Value *inner = VAL_TAG(fn) == XS_MAP ? map_get_lit(fn->map, "_wrap_fn") : fn;
+    XSProto *p = inner && VAL_TAG(inner) == XS_CLOSURE ? inner->cl->proto : NULL;
+    int with_self = !plain && (!p || p->takes_self);
+    Value *self = map_get_lit(m, "__self");
+    if (!self) self = obj;
+
+    int na; uint64_t given = 0;
+    Value **args;
+    if (p && p->param_names) {
+        args = bind_kw(p, with_self, pos, npos, kw, nkw, &na, &given);
+        given |= 1ULL << 61;
+    } else {
+        args = xs_malloc((size_t)(npos + 1) * sizeof(Value *));
+        for (na = 0; na < npos; na++) args[na] = value_incref(pos[na]);
+    }
+    if (with_self) {
+        args = xs_realloc(args, (size_t)(na + 1) * sizeof(Value *));
+        memmove(args + 1, args, (size_t)na * sizeof(Value *));
+        args[0] = value_incref(self);
+        na++;
+        if (given) given = (given << 1) | 1;
+    }
+    value_incref(fn);
+    Value *r;
+    if (VAL_TAG(fn) == XS_CLOSURE) {
+        r = vm_invoke_public_given(vm, fn, args, na, given);
+    } else {
+        Value *call_value(struct Interp *i, Value *callee, Value **args, int argc, const char *label);
+        r = call_value(NULL, fn, args, na, name);
+    }
+    value_decref(fn);
+    for (int i = 0; i < na; i++) value_decref(args[i]);
+    free(args);
+    return r ? r : value_incref(XS_NULL_VAL);
+}
+
+static void vm_drop_frame(VM *vm) {
+    CallFrame *cf = &vm->frames[vm->frame_count - 1];
+    upvalue_close_all(&vm->open_upvalues, cf->base);
+    while (vm->sp > cf->base) {
+        Value *v = POP();
+        if (v) value_decref(v);
+    }
+    value_decref(cf->closure_val);
+    vm->frame_count--;
+}
+
+/* The arguments of a perform, as the one value an arm starts with: itself
+   when there's one, else all of them for __xs_eff_arg to pick from. */
+static __attribute__((noinline)) Value *eff_pack_args(VM *vm, int n) {
+    if (n == 0) return value_incref(XS_NULL_VAL);
+    if (n == 1) return POP();
+    Value *all = xs_array_new();
+    for (int i = 0; i < n; i++) array_push(all->arr, vm->sp[i - n]);
+    for (int i = 0; i < n; i++) value_decref(POP());
+    Value *m = xs_map_new();
+    map_take(m->map, "__eff_args", all);
+    return m;
+}
+
+static Value *vm_eff_arg(Interp *ig, Value **a, int n) {
+    (void)ig;
+    int64_t i = n > 1 ? VAL_INT(a[1]) : 0;
+    Value *all = VAL_TAG(a[0]) == XS_MAP ? map_get_lit(a[0]->map, "__eff_args") : NULL;
+    if (!all) return value_incref(i == 0 ? a[0] : XS_NULL_VAL);
+    return value_incref(i < all->arr->len ? all->arr->items[i] : XS_NULL_VAL);
+}
+
+/* The innermost handle in cf with an arm for `name`: its place on the try
+   stack, or -1. The arms are right where its entry points: CATCH, then for
+   each one DUP, its name, EQ and a jump to the next (NODE_HANDLE). */
+static int frame_handler(CallFrame *cf, const char *name) {
+    if (!cf->closure_val) return -1;
+    XSChunk *ch = &cf->closure_val->cl->proto->chunk;
+    for (int t = cf->try_depth - 1; t >= 0; t--) {
+        TryEntry *te = &cf->try_stack[t];
+        if (te->handle_local_base < 0) continue;
+        Instruction *ip = te->catch_ip + 1, *end = ch->code + ch->len;
+        while (ip + 3 < end && INSTR_OPCODE(ip[0]) == OP_DUP &&
+               INSTR_OPCODE(ip[1]) == OP_PUSH_CONST && INSTR_OPCODE(ip[2]) == OP_EQ) {
+            Value *k = ch->consts[INSTR_Bx(ip[1])];
+            if (VAL_TAG(k) == XS_STR && strcmp(k->s, name) == 0) return t;
+            ip += 4 + INSTR_sBx(ip[3]);
+        }
+    }
+    return -1;
+}
+
+/* put the suspended body of a handle back on the stack, as it was when it
+   performed */
+static void eff_restore_body(VM *vm, EffectCont *cur) {
+    if (vm->frames_cap < cur->frame_count) {
+        vm->frames = realloc(vm->frames, (size_t)cur->frame_count * sizeof(CallFrame));
+        memset(vm->frames + vm->frames_cap, 0,
+               (size_t)(cur->frame_count - vm->frames_cap) * sizeof(CallFrame));
+        vm->frames_cap = cur->frame_count;
+    }
+    frames_copy(vm->frames, cur->frames, cur->frame_count);
+    vm->frame_count = cur->frame_count;
+    eff_frames_ref(vm->frames, cur->handler_frame + 1, cur->frame_count, +1);
+    g_xs_in_try += cur->tries;
+    int lo = cur->stack_top_off, hi = cur->sp_off;
+    if (lo < 0) lo = 0;
+    if (hi < lo) hi = lo;
+    eff_stack_restore(vm, lo, cur->stack_snapshot,
+                      cur->stack_snapshot ? cur->snapshot_len : 0, hi);
+}
+
+/* An arm that resumed is waiting for what its resume gives: if it belongs
+   to the handle at (frame, try_at, top), go back to it with value. */
+static int eff_back_to_arm(VM *vm, int frame, int try_at, int top, Value *value) {
+    for (int k = vm->eff_stack_count - 1; k >= 0; k--) {
+        EffectCont *ec = &vm->eff_stack[k];
+        if (!ec->valid || !ec->in_resume || ec->handler_frame != frame ||
+            ec->handler_try != try_at || ec->stack_top_off != top) continue;
+        if (vm->frames_cap < ec->arm_frame_count) {
+            vm->frames = realloc(vm->frames, (size_t)ec->arm_frame_count * sizeof(CallFrame));
+            memset(vm->frames + vm->frames_cap, 0,
+                   (size_t)(ec->arm_frame_count - vm->frames_cap) * sizeof(CallFrame));
+            vm->frames_cap = ec->arm_frame_count;
+        }
+        frames_copy(vm->frames, ec->arm_frames, ec->arm_frame_count);
+        vm->frame_count = ec->arm_frame_count;
+        eff_stack_restore(vm, ec->arm_local_base < 0 ? 0 : ec->arm_local_base,
+                          ec->arm_stack_snapshot,
+                          ec->arm_stack_snapshot ? ec->arm_snapshot_len : 0, ec->arm_sp_off);
+        /* its next resume takes a new snapshot of the arm */
+        ec->in_resume = 0;
+        PUSH(value);
+        return 1;
+    }
+    return 0;
+}
+
+static void eff_pop_cont(VM *vm) {
+    EffectCont *cur = &vm->eff_stack[vm->eff_stack_count - 1];
+    eff_cont_release_snapshot(cur);
+    cur->valid = 0;
+    vm->eff_stack_count--;
+}
+
+/* An error was caught outside these handles, so their arms are over */
+static void eff_forget_past(VM *vm, int frame, int try_at) {
+    while (vm->eff_stack_count > 0) {
+        EffectCont *ec = &vm->eff_stack[vm->eff_stack_count - 1];
+        if (ec->handler_frame < frame ||
+            (ec->handler_frame == frame && ec->handler_try <= try_at)) break;
+        eff_pop_cont(vm);
+    }
+}
+
+/* The end of an arm; its value is on top of the stack. */
+static __attribute__((noinline, cold)) void vm_effect_done(VM *vm) {
+    Value *value = POP();
+    if (vm->eff_stack_count == 0) { PUSH(value); return; }
+    EffectCont *cur = &vm->eff_stack[vm->eff_stack_count - 1];
+    struct HandleExit x = { value, FRAME->ip, cur->handler_frame, cur->handler_try,
+                            cur->stack_top_off };
+    if (cur->resumed) {
+        /* the body ran to its end already */
+        eff_pop_cont(vm);
+        if (eff_back_to_arm(vm, x.frame, x.try_at, x.top, value)) return;
+        /* what the body had half worked out when it performed (the 1 of
+           `1 + perform A.n()`) is still there, where whatever the handle
+           is part of expects its own operands */
+        while (vm->sp > vm->stack + x.top) {
+            Value *left = POP();
+            if (left) value_decref(left);
+        }
+        PUSH(value);
+        return;
+    }
+    /* Never resumed: put the body back where it performed and leave it the
+       way an error would, through its defers and finallys and whatever
+       natives are waiting on the C stack, with only this handle to stop
+       it. */
+    eff_restore_body(vm, cur);
+    eff_pop_cont(vm);
+    if (vm->n_exits == vm->cap_exits) {
+        vm->cap_exits = vm->cap_exits ? vm->cap_exits * 2 : 4;
+        vm->exits = xs_realloc(vm->exits, (size_t)vm->cap_exits * sizeof *vm->exits);
+    }
+    vm->exits[vm->n_exits++] = x;
+    g_xs_pending_throw = value_incref(g_xs_handle_exit);
+}
+
+/* perform Eff.op(...): hand over to the nearest arm for it. Nonzero ends
+   the dispatch, with the error where a spawned task keeps its own. */
+static __attribute__((noinline, cold)) int vm_effect_call(VM *vm, int argc_eff, Value *name_v) {
+    const char *eff_name = name_v->s;
+    Value *eff_val = eff_pack_args(vm, argc_eff);
+
+    /* A perform in the body of another handle's suspended one gets a
+     * continuation of its own, so the outer's snapshot stays untouched
+     * while the inner handler runs. */
+    if (vm->eff_stack_count >= vm->eff_stack_cap) {
+        int new_cap = vm->eff_stack_cap ? vm->eff_stack_cap * 2 : 8;
+        vm->eff_stack = realloc(vm->eff_stack,
+            (size_t)new_cap * sizeof(EffectCont));
+        memset(vm->eff_stack + vm->eff_stack_cap, 0,
+               (size_t)(new_cap - vm->eff_stack_cap) * sizeof(EffectCont));
+        vm->eff_stack_cap = new_cap;
+    }
+
+    /* find handler (scan try stack) */
+    int eff_handled = 0;
+    for (int fi = vm->frame_count - 1; fi >= 0; fi--) {
+        CallFrame *cf = &vm->frames[fi];
+        int ht = cf->try_depth > 0 ? frame_handler(cf, eff_name) : -1;
+        if (ht >= 0) {
+            TryEntry *te = &cf->try_stack[ht];
+            /* Capture frames + suspended-body stack slice now
+             * that we know which handler matched. We snapshot
+             * BEFORE the try entry is consumed, so resume can
+             * re-enter the handler context (a second perform
+             * inside the same handle still finds the same
+             * try entry to dispatch on). The slice is
+             * [te->stack_top, vm->sp): everything above the
+             * handler frame's TRY_BEGIN sp belongs to the
+             * suspended body and inner calls. The handler's
+             * own frame stays untouched so closure mutations
+             * the arm body performs persist past resume. */
+            EffectCont *cur = &vm->eff_stack[vm->eff_stack_count++];
+            cur->frame_count = vm->frame_count;
+            /* the frames above the handler's move into the
+               snapshot (the live stack drops them below) */
+            cur->handler_frame = fi;
+            cur->owns_frames = 1;
+            if (cur->frames_cap < vm->frame_count) {
+                cur->frames = realloc(cur->frames,
+                    (size_t)vm->frame_count * sizeof(CallFrame));
+                memset(cur->frames + cur->frames_cap, 0,
+                       (size_t)(vm->frame_count - cur->frames_cap) * sizeof(CallFrame));
+                cur->frames_cap = vm->frame_count;
+            }
+            frames_copy(cur->frames, vm->frames, vm->frame_count);
+            /* The arm runs outside the handle, so without its
+               entry and whatever was opened inside it. */
+            cur->handler_try = ht;
+            cur->tries = cf->try_depth - ht;
+            for (int k = fi + 1; k < vm->frame_count; k++)
+                cur->tries += vm->frames[k].try_depth;
+            g_xs_in_try -= cur->tries;
+            cf->try_depth = ht;
+            cur->sp_off = (int)(vm->sp - vm->stack);
+            cur->stack_top_off = (int)(te->stack_top - vm->stack);
+            cur->arm_local_base = te->handle_local_base;
+            cur->valid = 1;
+            cur->in_resume = cur->resumed = 0;
+            {
+                int lo = cur->stack_top_off;
+                int hi = cur->sp_off;
+                if (lo < 0) lo = 0;
+                if (hi < lo) hi = lo;
+                int n = hi - lo;
+                if (cur->snapshot_cap < n) {
+                    cur->stack_snapshot = realloc(cur->stack_snapshot,
+                        (size_t)n * sizeof(Value *));
+                    cur->snapshot_cap = n;
+                }
+                for (int si = 0; si < n; si++) {
+                    Value *sv = vm->stack[lo + si];
+                    cur->stack_snapshot[si] =
+                        sv ? value_incref(sv) : NULL;
+                }
+                cur->snapshot_len = n;
+            }
+            /* mirror into legacy single slot. */
+            vm->eff_cont = *cur;
+            vm->eff_cont.frames = NULL;
+            vm->eff_cont.frames_cap = 0;
+            vm->eff_cont.arm_frames = NULL;
+            vm->eff_cont.arm_frames_cap = 0;
+            vm->eff_cont.arm_frame_count = 0;
+            vm->eff_cont.arm_stack_snapshot = NULL;
+            vm->eff_cont.arm_snapshot_len = 0;
+            vm->eff_cont.arm_snapshot_cap = 0;
+            vm->eff_cont.stack_snapshot = NULL;
+            vm->eff_cont.snapshot_cap = 0;
+            vm->eff_cont.snapshot_len = 0;
+            vm->eff_cont.valid = 0;
+
+            /* DON'T truncate sp to te->stack_top: the memory
+             * between there and sp_off is the suspended nested
+             * frames' live local slots. Resume will rewind
+             * cleanly via sp_off + the snapshot. */
+            PUSH(eff_val);
+            PUSH(value_incref(name_v));
+            vm->frame_count = fi + 1;
+            cf->ip = te->catch_ip;
+            vm->step_unwound = 1;
+            eff_handled = 1;
+            break;
+        }
+    }
+    if (!eff_handled) {
+        if (vm->is_thread_worker) {
+            /* Spawn worker has no access to the parent's
+               handler stack. Surface the unhandled effect as a
+               throw so `await` can rethrow it on the awaiter
+               (where a handler may exist). */
+            Value *err = xs_map_new();
+            Value *kind = xs_str("UnhandledEffect");
+            map_set(err->map, "kind", kind); value_decref(kind);
+            Value *msg = xs_str("effect performed in spawn worker without an in-thread handler");
+            map_set(err->map, "message", msg); value_decref(msg);
+            map_set(err->map, "effect", eff_val);
+            vm->uncaught_thread_exc = err;
+            return 1;
+        }
+        value_decref(eff_val);
+        xs_runtime_error(vm_current_span(vm), "UnhandledEffect",
+                         "perform it inside a `handle` with an arm for it",
+                         "unhandled effect: %s", eff_name);
+        PUSH(value_incref(XS_NULL_VAL));
+    }
+    return 0;
+}
+
+static __attribute__((noinline, cold)) void vm_effect_resume(VM *vm) {
+    Value *resume_val = POP();
+    EffectCont *cur = NULL;
+    if (vm->eff_stack_count > 0) {
+        cur = &vm->eff_stack[vm->eff_stack_count - 1];
+        if (!cur->valid) cur = NULL;
+    }
+    if (cur) {
+        /* First resume in this arm body: snapshot the arm's
+         * current frames + stack so a later HANDLE_BODY_END
+         * can return body's value here. The body snapshot
+         * (cur->frames / stack_snapshot) is left intact so a
+         * second resume after the body returns can replay it
+         * fresh -- multi-shot resume is just multiple replays
+         * of the same captured continuation. */
+        if (!cur->in_resume) {
+            cur->arm_frame_count = vm->frame_count;
+            if (cur->arm_frames_cap < vm->frame_count) {
+                cur->arm_frames = realloc(cur->arm_frames,
+                    (size_t)vm->frame_count * sizeof(CallFrame));
+                memset(cur->arm_frames + cur->arm_frames_cap, 0,
+                       (size_t)(vm->frame_count - cur->arm_frames_cap) * sizeof(CallFrame));
+                cur->arm_frames_cap = vm->frame_count;
+            }
+            frames_copy(cur->arm_frames, vm->frames, vm->frame_count);
+            cur->arm_sp_off = (int)(vm->sp - vm->stack);
+            /* Capture the in-handle slice [arm_local_base,
+             * arm_sp_off) -- arm-state and body-inside-handle
+             * locals + the eval stack. Locals at lower
+             * indices are outer-frame state and stay shared
+             * across resume so inner arms can mutate them
+             * persistently (see vm.h/EffectCont). */
+            int lo = cur->arm_local_base;
+            if (lo < 0) lo = 0;
+            int hi = cur->arm_sp_off;
+            if (hi < lo) hi = lo;
+            int n = hi - lo;
+            if (cur->arm_snapshot_cap < n) {
+                cur->arm_snapshot_cap = n;
+                cur->arm_stack_snapshot = realloc(cur->arm_stack_snapshot,
+                    (size_t)n * sizeof(Value *));
+            }
+            for (int si = 0; si < n; si++) {
+                Value *v = vm->stack[lo + si];
+                cur->arm_stack_snapshot[si] = v ? value_incref(v) : NULL;
+            }
+            cur->arm_snapshot_len = n;
+            cur->in_resume = 1;
+        }
+        cur->resumed = 1;
+
+        eff_restore_body(vm, cur);
+        PUSH(resume_val);
+    } else {
+        PUSH(resume_val);
+    }
+}
+
+/* The body of a handle ran to its end. If a resume in one of its arms got
+   it there, the arm carries on with the body's value. */
+static __attribute__((noinline, cold)) void vm_handle_body_end(VM *vm) {
+    if (vm->eff_stack_count == 0) return;
+    Value *v = POP();
+    *vm->sp = NULL;
+    if (!eff_back_to_arm(vm, vm->frame_count - 1, FRAME->try_depth,
+                         (int)(vm->sp - vm->stack), v)) PUSH(v);
+}
+
+/* left is t, t the name of a type or one of the shapes patterns ask for */
+static __attribute__((noinline)) int vm_is(Value *left, const char *t) {
+    int match = 0;
+    int known = value_is_type(left, t);
+    if (known >= 0) match = known;
+    /* shape predicates used by the match-pattern compiler.
+       Slice patterns ([a, b]) only match arrays; tuple
+       patterns ((a, b)) only match tuples. Without this
+       strictness `match (1,2) { [a,b] => ... }` would
+       spuriously fire on a tuple subject. */
+    else if (strcmp(t, "<array-like>") == 0)
+        match = (VAL_TAG(left) == XS_ARRAY);
+    else if (strcmp(t, "<tuple-like>") == 0)
+        match = (VAL_TAG(left) == XS_TUPLE);
+    else if (strcmp(t, "<map-like>") == 0)
+        match = (VAL_TAG(left) == XS_MAP || VAL_TAG(left) == XS_MODULE ||
+                 VAL_TAG(left) == XS_STRUCT_VAL || VAL_TAG(left) == XS_INST);
+    else if (VAL_TAG(left) == XS_STRUCT_VAL && left->st) match = (strcmp(left->st->type_name, t) == 0);
+    else if (VAL_TAG(left) == XS_ENUM_VAL && left->en) match = (strcmp(left->en->type_name, t) == 0);
+    else if (VAL_TAG(left) == XS_INST && left->inst && left->inst->class_) {
+        XSClass *c = left->inst->class_;
+        XSClass *stack[64]; int sp = 0;
+        stack[sp++] = c;
+        while (sp > 0) {
+            XSClass *cur = stack[--sp];
+            if (cur && cur->name && strcmp(cur->name, t) == 0) {
+                match = 1; break;
+            }
+            if (cur)
+                for (int b = 0; b < cur->nbases && sp < 64; b++)
+                    if (cur->bases[b]) stack[sp++] = cur->bases[b];
+        }
+    }
+    /* vm-side classes live as XS_MAP{__type, __bases}: each
+       entry in __bases is a class-def map with __name and
+       its own __bases. Walk transitively so `puppy is Animal`
+       sees Dog -> Animal. Cap at 64 to dodge cycles in the
+       rare case the runtime mis-builds the chain. */
+    else if (VAL_TAG(left) == XS_MAP && left->map)
+        match = vm_inst_is(left, t);
+    return match;
+}
+
+/* vm_unwind_pending for that */
+static int vm_unwind_to_handle(VM *vm) {
+    if (vm->n_exits == 0) { g_xs_pending_throw = NULL; return 0; }
+    struct HandleExit x = vm->exits[vm->n_exits - 1];
+    for (;;) {
+        if (vm->frame_count <= vm->unwind_stop) return 1;   /* further down */
+        CallFrame *cf = &vm->frames[vm->frame_count - 1];
+        int here = vm->frame_count - 1 == x.frame, finally = 0;
+        while (cf->try_depth > (here ? x.try_at : 0) && !finally) {
+            TryEntry *te = &cf->try_stack[--cf->try_depth];
+            if (g_xs_in_try > 0) g_xs_in_try--;
+            if (te->handle_local_base != TRY_FINALLY) continue;
+            while (vm->sp > te->stack_top) value_decref(POP());
+            PUSH(g_xs_pending_throw);    /* it throws this again when done */
+            cf->ip = te->catch_ip;
+            finally = 1;
+        }
+        if (finally) break;
+        if (here) {
+            vm->n_exits--;
+            if (eff_back_to_arm(vm, x.frame, x.try_at, x.top, x.value)) break;
+            while (vm->sp > vm->stack + x.top) {
+                Value *v = POP();
+                if (v) value_decref(v);
+            }
+            PUSH(x.value);
+            cf->ip = x.ip;
+            break;
+        }
+        if (cf->defer_depth > 0) {
+            vm->pending_throw_frame = vm->frame_count - 1;
+            if (vm->pending_throw_exc) value_decref(vm->pending_throw_exc);
+            vm->pending_throw_exc = g_xs_pending_throw;
+            cf->defer_return_ip = cf->ip;
+            vm_enter_defer(vm, cf);
+            break;
+        }
+        vm_drop_frame(vm);
+    }
+    g_xs_pending_throw = NULL;
+    if (vm->single_step) {
+        vm->step_unwound = 1;
+        vm->step_yielded = 1;
+        return 2;
+    }
+    return 0;
+}
+
 /* A throw queued by xs_runtime_error (from an arithmetic op, a builtin,
    a resource limit) is drained before the next opcode is fetched, with
    the same unwind OP_THROW does. Kept out of vm_dispatch: it is rare,
@@ -2371,23 +3245,28 @@ static Value *vm_new_instance(Value *cls) {
 __attribute__((noinline, cold))
 static int vm_unwind_pending(VM *vm) {
     Value *exc = g_xs_pending_throw;
+    if (exc == g_xs_handle_exit) return vm_unwind_to_handle(vm);
     g_xs_pending_throw = NULL;
-    int from_runtime = g_xs_throw_from_runtime;
     int handled = 0;
-    while (vm->frame_count > 0) {
+    /* Frames at unwind_stop and below belong to a vm_dispatch further up
+       the C stack, waiting on the native that called us back. An error
+       on its way to one of them is left pending: that dispatch takes it
+       from there, once the C code in between has returned. */
+    while (vm->frame_count > vm->unwind_stop) {
         CallFrame *cf = &vm->frames[vm->frame_count - 1];
         if (cf->try_depth > 0) {
             TryEntry *te = &cf->try_stack[--cf->try_depth];
             if (g_xs_in_try > 0) g_xs_in_try--;
+            if (te->handle_local_base >= 0) continue;   /* a handle, not a catch */
             while (vm->sp > te->stack_top) value_decref(POP());
             PUSH(exc);
             cf->ip = te->catch_ip;
+            eff_forget_past(vm, vm->frame_count - 1, cf->try_depth);
             g_xs_throw_from_runtime = 0;
             handled = 1;
             break;
         }
-        /* same as OP_THROW: a frame's defers run before the error
-           leaves it */
+        /* a frame's defers run before the error leaves it */
         if (cf->defer_depth > 0) {
             vm->pending_throw_frame = vm->frame_count - 1;
             if (vm->pending_throw_exc) value_decref(vm->pending_throw_exc);
@@ -2397,19 +3276,11 @@ static int vm_unwind_pending(VM *vm) {
             handled = 1;
             break;
         }
-        /* Re-entry sentinel pushed by vm_invoke_public has no
-           closure_val; stop unwinding here so the throw bubbles back to
-           the embedder (e.g. wrap_call_dispatch's retry loop) instead of
-           tearing down the outer VM frames it was suspended on top of. */
-        if (cf->closure_val == NULL) {
-            g_xs_pending_throw = exc;
-            g_xs_throw_from_runtime = from_runtime;
-            return 1;
-        }
-        upvalue_close_all(&vm->open_upvalues, cf->base);
-        while (vm->sp > cf->base) value_decref(POP());
-        value_decref(cf->closure_val);
-        vm->frame_count--;
+        vm_drop_frame(vm);
+    }
+    if (!handled && vm->unwind_stop > 0) {
+        g_xs_pending_throw = exc;
+        return 1;
     }
     if (!handled) {
         if (vm->is_thread_worker) {
@@ -3352,6 +4223,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             for (int i = 0; i < n; i++) {
                 Value *k = tmp[i*2], *v = tmp[i*2+1];
                 if (VAL_TAG(k) == XS_STR) map_set(m->map, k->s, v);
+                else map_set_by_value(m->map, k, v);
                 value_decref(k); value_decref(v);
             }
             if (tmp != tmp_s) free(tmp);
@@ -3534,7 +4406,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     int init_arity = -1;
                     if (init_fn && VAL_TAG(init_fn) == XS_CLOSURE && init_fn->cl->proto)
                         init_arity = init_fn->cl->proto->arity;
-                    if (init_arity > 0 && argc != init_arity - 1) {
+                    if (init_arity > 0 && argc != init_arity - 1 &&
+                        (argc >= init_arity || argc + 1 < proto_min_args(init_fn->cl->proto))) {
                         Span s = {0};
                         const char *cname = "<class>";
                         Value *cname_v = map_get_lit(inst->map, "__type");
@@ -3586,93 +4459,14 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     PUSH(value_incref(XS_NULL_VAL));
                 }
             } else {
-                fprintf(stderr, "call on non-callable (tag=%d)\n", VAL_TAG(callee));
-                return 1;
+                vm_not_callable(vm, argc);
             }
             break;
         }
 
         case OP_CALL_KW: {
-            int nargs = (int)INSTR_A(instr);
-            int nkw   = (int)INSTR_C(instr);
-            /* stack: callee, pos_1..pos_n, key_1, val_1, ..., key_k, val_k */
-            Value **kwslot = vm->sp - 2 * nkw;
-            Value **posslot = kwslot - nargs;
-            Value *callee = posslot[-1];
-            XSProto *target = NULL;
-            if (VAL_TAG(callee) == XS_CLOSURE) target = callee->cl->proto;
-            if (target && target->param_names && target->n_params > 0) {
-                int total = target->n_params;
-                uint64_t kw_given = 0;
-                Value **merged = xs_malloc((size_t)total * sizeof(Value *));
-                for (int i = 0; i < total; i++) merged[i] = NULL;
-                int copy = nargs < total ? nargs : total;
-                for (int i = 0; i < copy; i++)
-                    merged[i] = value_incref(posslot[i]);
-                for (int i = 0; i < copy && i < 63; i++) kw_given |= 1ULL << i;
-                for (int i = 0; i < nkw; i++) {
-                    Value *k = kwslot[i * 2];
-                    Value *v = kwslot[i * 2 + 1];
-                    if (!k || VAL_TAG(k) != XS_STR) continue;
-                    for (int p = 0; p < total; p++) {
-                        if (target->param_names[p] &&
-                            strcmp(target->param_names[p], k->s) == 0) {
-                            if (merged[p]) value_decref(merged[p]);
-                            merged[p] = value_incref(v);
-                            if (p < 63) kw_given |= 1ULL << p;
-                            break;
-                        }
-                    }
-                }
-                for (int i = 0; i < total; i++)
-                    if (!merged[i]) merged[i] = value_incref(XS_NULL_VAL);
-                /* tear down the old stack items (positional + kwargs) */
-                for (int i = 0; i < nkw * 2; i++) value_decref(POP());
-                for (int i = 0; i < nargs; i++) value_decref(POP());
-                /* push merged positional args */
-                for (int i = 0; i < total; i++) PUSH(merged[i]);
-                free(merged);
-                /* do the call */
-                Value *saved = callee;
-                value_incref(saved);
-                for (int i = -total - 1; i < -1; i++) vm->sp[i] = vm->sp[i + 1];
-                vm->sp--;
-                value_decref(saved);
-                if (call_frame_push(vm, saved, total)) {
-                    value_decref(saved);
-                    return 1;
-                }
-                value_decref(saved);
-                frame = FRAME; VM_REFRESH_PROTO_LOCALS();
-                if (!target->is_variadic) frame->args_given = kw_given | (1ULL << 63);
-            } else {
-                /* callee has no known param names (native, non-closure, or
-                   unknown): drop kwargs and call with positional only. */
-                for (int i = 0; i < nkw * 2; i++) value_decref(POP());
-                /* positional args are now at top; reuse OP_CALL logic */
-                if (VAL_TAG(callee) == XS_NATIVE) {
-                    Value **args = vm->sp - nargs;
-                    Value *result = callee->native(NULL, args, nargs);
-                    for (int i = 0; i < nargs; i++) value_decref(POP());
-                    value_decref(POP());
-                    PUSH(result ? result : value_incref(XS_NULL_VAL));
-                } else if (VAL_TAG(callee) == XS_CLOSURE) {
-                    Value *saved = callee;
-                    value_incref(saved);
-                    for (int i = -nargs - 1; i < -1; i++) vm->sp[i] = vm->sp[i + 1];
-                    vm->sp--;
-                    value_decref(saved);
-                    if (call_frame_push(vm, saved, nargs)) {
-                        value_decref(saved);
-                        return 1;
-                    }
-                    value_decref(saved);
-                    frame = FRAME; VM_REFRESH_PROTO_LOCALS();
-                } else {
-                    fprintf(stderr, "call_kw on non-callable (tag=%d)\n", VAL_TAG(callee));
-                    return 1;
-                }
-            }
+            if (vm_call_kw(vm, (int)INSTR_A(instr), (int)INSTR_C(instr))) return 1;
+            frame = FRAME; VM_REFRESH_PROTO_LOCALS();
             break;
         }
 
@@ -3727,51 +4521,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     while (vm->sp > frame->base) value_decref(POP());
                     value_decref(frame->closure_val);
                     vm->frame_count--;
-                    int handled = 0;
-                    while (vm->frame_count > 0) {
-                        CallFrame *cf = &vm->frames[vm->frame_count - 1];
-                        if (cf->try_depth > 0) {
-                            TryEntry *te = &cf->try_stack[--cf->try_depth];
-                            if (g_xs_in_try > 0) g_xs_in_try--;
-                            while (vm->sp > te->stack_top) value_decref(POP());
-                            PUSH(exc);
-                            frame = cf; VM_REFRESH_PROTO_LOCALS();
-                            frame->ip = te->catch_ip;
-                            vm->step_unwound = 1;
-                            handled = 1;
-                            break;
-                        }
-                        if (cf->defer_depth > 0) {
-                            vm->pending_throw_frame = vm->frame_count - 1;
-                            vm->pending_throw_exc = exc;
-                            cf->defer_return_ip = cf->ip;
-                            vm_enter_defer(vm, cf);
-                            frame = cf; VM_REFRESH_PROTO_LOCALS();
-                            handled = 1;
-                            break;
-                        }
-                        if (cf->closure_val == NULL) {
-                            g_xs_pending_throw = exc;
-                            return 1;
-                        }
-                        upvalue_close_all(&vm->open_upvalues, cf->base);
-                        while (vm->sp > cf->base) value_decref(POP());
-                        value_decref(cf->closure_val);
-                        vm->frame_count--;
-                    }
-                    if (!handled) {
-                        extern int g_xs_runtime_error_count;
-                        extern __thread int g_xs_throw_from_runtime;
-                        if (!g_xs_throw_from_runtime) {
-                            char *s = value_str(exc);
-                            fprintf(stderr, "uncaught: %s\n", s);
-                            free(s);
-                            g_xs_runtime_error_count++;
-                        }
-                        value_decref(exc);
-                        g_xs_throw_from_runtime = 0;
-                        return 1;
-                    }
+                    g_xs_pending_throw = exc;
                 } else {
                     frame->ip = frame->defer_return_ip;
                     frame->defer_return_ip = NULL;
@@ -3874,7 +4624,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                    its sBx when the channel is closed-and-drained. */
                 r = xs_int(INT64_MAX);
             }
-            else if (VAL_TAG(iter)==XS_MAP||VAL_TAG(iter)==XS_MODULE) r = xs_int(iter->map->len);
+            else if (VAL_TAG(iter)==XS_MAP||VAL_TAG(iter)==XS_MODULE) r = iter_map_len(iter);
             else if (VAL_TAG(iter)==XS_RANGE && iter->range) {
                 int64_t span = iter->range->end - iter->range->start;
                 if (iter->range->inclusive) span += (span >= 0) ? 1 : -1;
@@ -3883,7 +4633,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 if (step > 0) len = (span > 0) ? (span + step - 1) / step : 0;
                 else           len = (span < 0) ? (-span + (-step) - 1) / (-step) : 0;
                 r = xs_int(len);
-            } else r = xs_int(0);
+            } else r = iter_bad_len(vm, iter);
             value_decref(iter); PUSH(r); break;
         }
         case OP_ITER_GET: {
@@ -3927,27 +4677,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     break;
                 }
             } else if ((VAL_TAG(iter)==XS_MAP||VAL_TAG(iter)==XS_MODULE) && iter->map) {
-                /* walk m->order so iteration order matches what the
-                   user inserted -- bucket order made `for k in m` and
-                   m.keys() return scrambled keys on the VM. */
-                r = value_incref(XS_NULL_VAL);
-                if (i >= 0 && i < iter->map->len) {
-                    int j = iter->map->order[i];
-                    if (j >= 0 && j < iter->map->cap && iter->map->keys[j]) {
-                        if (want_pairs) {
-                            value_decref(r);
-                            r = xs_tuple_new();
-                            Value *ks = xs_str(iter->map->keys[j]);
-                            Value *val = iter->map->vals[j];
-                            array_push(r->arr, ks);
-                            array_push(r->arr, val ? val : XS_NULL_VAL);
-                            value_decref(ks);
-                        } else {
-                            value_decref(r);
-                            r = xs_str(iter->map->keys[j]);
-                        }
-                    }
-                }
+                r = iter_map_item(iter, i, want_pairs);
             } else if (VAL_TAG(iter)==XS_RANGE && iter->range) {
                 int64_t step = iter->range->step ? iter->range->step : 1;
                 r = xs_int(iter->range->start + i * step);
@@ -4768,9 +5498,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                         mc_result = m;
                     } else mc_result = value_incref(mc_obj);
                 } else if (strcmp(mc_name,"is_a")==0&&mc_argc>=1&&VAL_TAG(mc_args[0])==XS_STR) {
-                    Value *type_name = map_get_lit(mc_obj->map, "__type");
-                    int match = type_name && VAL_TAG(type_name) == XS_STR && strcmp(type_name->s, mc_args[0]->s)==0;
-                    mc_result = xs_bool(match);
+                    mc_result = xs_bool(vm_inst_is(mc_obj, mc_args[0]->s));
                 } else if (strcmp(mc_name,"subscribe")==0||strcmp(mc_name,"reset")==0||
                            strcmp(mc_name,"peek")==0||strcmp(mc_name,"step")==0||
                            strcmp(mc_name,"elapsed_ms")==0) {
@@ -4920,45 +5648,24 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                     }
                     /* If the looked-up name is a class/struct constructor
                        (XS_MAP with __fields), treat `mod.Name(args)` as
-                       `(mod.Name)(args)` and construct an instance the
-                       same way OP_CALL would. Mirrors the struct branch
-                       of OP_CALL, scoped to the no-`init` case which is
-                       how plain structs declared with `struct` work. */
+                       `(mod.Name)(args)`. The same for a function under
+                       a decorator like @memoize, which is a map too. */
+                    if (fn && VAL_TAG(fn) == XS_MAP && fn->map &&
+                        map_get_lit(fn->map, "_wrap_kind")) {
+                        mc_result = vm_call_wrapped(vm, fn, mc_obj, mc_args, mc_argc);
+                        frame = FRAME; VM_REFRESH_PROTO_LOCALS();
+                        for (int j = 0; j < mc_argc; j++) value_decref(POP());
+                        value_decref(POP());
+                        PUSH(mc_result);
+                        break;
+                    }
                     if (fn && VAL_TAG(fn) == XS_MAP && fn->map &&
                         map_get_lit(fn->map, "__fields")) {
-                        Value *cls = fn;
-                        Value *fields = map_get_lit(cls->map, "__fields");
-                        Value *methods = map_get_lit(cls->map, "__methods");
-                        Value *init_fn = (methods && VAL_TAG(methods) == XS_MAP)
-                                         ? map_get_lit(methods->map, "init") : NULL;
-                        Value *inst = vm_new_instance(cls);
-                        if (fields && VAL_TAG(fields) == XS_MAP) {
-                            if (!init_fn && mc_argc > 0) {
-                                int fi = 0;
-                                for (int oi = 0; oi < fields->map->len && fi < mc_argc; oi++) {
-                                    int j = fields->map->order ? fields->map->order[oi] : oi;
-                                    if (j < fields->map->cap && fields->map->keys[j])
-                                        map_set(inst->map, fields->map->keys[j],
-                                                mc_args[fi++]);
-                                }
-                            }
-                        }
-                        Value *cls_name = map_get_lit(cls->map, "__name");
-                        if (cls_name) map_set(inst->map, "__type", cls_name);
+                        Value *inst = vm_construct(vm, fn, mc_args, mc_argc, 0);
+                        frame = FRAME; VM_REFRESH_PROTO_LOCALS();
                         for (int j = 0; j < mc_argc; j++) value_decref(POP());
                         value_decref(POP());
                         PUSH(inst);
-                        if (init_fn && VAL_TAG(init_fn) == XS_CLOSURE) {
-                            /* re-call with init: push inst, push args, call */
-                            PUSH(value_incref(inst));
-                            for (int j = 0; j < mc_argc; j++)
-                                PUSH(value_incref(mc_args[j]));
-                            Value *r = vm_invoke(vm, init_fn,
-                                                 vm->sp - mc_argc - 1, mc_argc + 1);
-                            if (r) value_decref(r);
-                            for (int j = 0; j < mc_argc + 1; j++) value_decref(POP());
-                            frame = FRAME; VM_REFRESH_PROTO_LOCALS();
-                        }
                         break;
                     }
                     /* No method found on this map / module / instance.
@@ -6697,7 +7404,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 TryEntry *te = &frame->try_stack[frame->try_depth++];
                 te->catch_ip  = frame->ip + INSTR_sBx(instr);
                 te->stack_top = vm->sp;
-                te->handle_local_base = -1;
+                te->handle_local_base = INSTR_A(instr) ? TRY_FINALLY : -1;
                 g_xs_in_try++;
             }
             break;
@@ -6710,65 +7417,9 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             break;
         }
         case OP_THROW: {
-            Value *exc = POP();
-            extern __thread int g_xs_throw_from_runtime;
+            /* the top of the loop unwinds it, like any other error */
+            g_xs_pending_throw = POP();
             g_xs_throw_from_runtime = 0;
-            int handled = 0;
-            while (vm->frame_count > 0) {
-                CallFrame *cf = &vm->frames[vm->frame_count - 1];
-                if (cf->try_depth > 0) {
-                    TryEntry *te = &cf->try_stack[--cf->try_depth];
-                    if (g_xs_in_try > 0) g_xs_in_try--;
-                    while (vm->sp > te->stack_top) value_decref(POP());
-                    PUSH(exc);
-                    frame = cf; VM_REFRESH_PROTO_LOCALS();
-                    frame->ip = te->catch_ip;
-                    vm->step_unwound = 1;
-                    handled = 1;
-                    break;
-                }
-                /* No catch on this frame: drain pending defers first,
-                   parking the exception on the VM so OP_RETURN's defer
-                   completion path can pick it up and keep unwinding. */
-                if (cf->defer_depth > 0) {
-                    vm->pending_throw_frame = vm->frame_count - 1;
-                    if (vm->pending_throw_exc) value_decref(vm->pending_throw_exc);
-                    vm->pending_throw_exc = exc;
-                    cf->defer_return_ip = cf->ip;
-                    vm_enter_defer(vm, cf);
-                    frame = cf; VM_REFRESH_PROTO_LOCALS();
-                    handled = 1;
-                    break;
-                }
-                /* Re-entry sentinel pushed by vm_invoke_public has no
-                   closure_val; stop unwinding so the embedder (e.g.
-                   wrap_call_dispatch's retry loop) sees the throw. */
-                if (cf->closure_val == NULL) {
-                    g_xs_pending_throw = exc;
-                    return 1;
-                }
-                upvalue_close_all(&vm->open_upvalues, cf->base);
-                while (vm->sp > cf->base) value_decref(POP());
-                value_decref(cf->closure_val);
-                vm->frame_count--;
-            }
-            if (!handled) {
-                if (vm->is_thread_worker) {
-                    vm->uncaught_thread_exc = exc;
-                    return 1;
-                }
-                extern int g_xs_runtime_error_count;
-                extern __thread int g_xs_throw_from_runtime;
-                if (!g_xs_throw_from_runtime) {
-                    char *s = value_str(exc);
-                    fprintf(stderr, "uncaught: %s\n", s);
-                    free(s);
-                    g_xs_runtime_error_count++;
-                }
-                value_decref(exc);
-                g_xs_throw_from_runtime = 0;
-                return 1;
-            }
             break;
         }
         case OP_CATCH:
@@ -6874,334 +7525,30 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             }
             break;
         }
-        case OP_EFFECT_CALL: {
-            int argc_eff = (int)INSTR_A(instr);
-            const char *eff_name = PROTO->chunk.consts[INSTR_Bx(instr)]->s;
-            (void)eff_name;
-
-            Value *eff_args[16];
-            for (int i = argc_eff - 1; i >= 0; i--) eff_args[i] = POP();
-
-            /* Push a fresh continuation onto the LIFO stack so nested
-             * perform/handle pairs each get their own snapshot. The
-             * outer perform's snapshot stays untouched while the inner
-             * handler runs; resume in the outer handler still rewinds
-             * to its own saved body state. */
-            if (vm->eff_stack_count >= vm->eff_stack_cap) {
-                int new_cap = vm->eff_stack_cap ? vm->eff_stack_cap * 2 : 8;
-                vm->eff_stack = realloc(vm->eff_stack,
-                    (size_t)new_cap * sizeof(EffectCont));
-                memset(vm->eff_stack + vm->eff_stack_cap, 0,
-                       (size_t)(new_cap - vm->eff_stack_cap) * sizeof(EffectCont));
-                vm->eff_stack_cap = new_cap;
-            }
-            Value *eff_val = (argc_eff > 0) ? eff_args[0] : value_incref(XS_NULL_VAL);
-            for (int i = 1; i < argc_eff; i++) value_decref(eff_args[i]);
-
-            /* Reserve a slot on the LIFO continuation stack BEFORE we
-             * scan for a handler, so the matched-handler block can
-             * just bump the count and write into the reserved entry. */
-            if (vm->eff_stack_count >= vm->eff_stack_cap) {
-                int new_cap = vm->eff_stack_cap ? vm->eff_stack_cap * 2 : 8;
-                vm->eff_stack = realloc(vm->eff_stack,
-                    (size_t)new_cap * sizeof(EffectCont));
-                memset(vm->eff_stack + vm->eff_stack_cap, 0,
-                       (size_t)(new_cap - vm->eff_stack_cap) * sizeof(EffectCont));
-                vm->eff_stack_cap = new_cap;
-            }
-
-            /* find handler (scan try stack) */
-            int eff_handled = 0;
-            for (int fi = vm->frame_count - 1; fi >= 0; fi--) {
-                CallFrame *cf = &vm->frames[fi];
-                if (cf->try_depth > 0) {
-                    TryEntry *te = &cf->try_stack[cf->try_depth - 1];
-                    /* Capture frames + suspended-body stack slice now
-                     * that we know which handler matched. We snapshot
-                     * BEFORE the try entry is consumed, so resume can
-                     * re-enter the handler context (a second perform
-                     * inside the same handle still finds the same
-                     * try entry to dispatch on). The slice is
-                     * [te->stack_top, vm->sp): everything above the
-                     * handler frame's TRY_BEGIN sp belongs to the
-                     * suspended body and inner calls. The handler's
-                     * own frame stays untouched so closure mutations
-                     * the arm body performs persist past resume. */
-                    EffectCont *cur = &vm->eff_stack[vm->eff_stack_count++];
-                    cur->frame_count = vm->frame_count;
-                    /* the frames above the handler's move into the
-                       snapshot (the live stack drops them below) */
-                    cur->handler_frame = fi;
-                    cur->owns_frames = 1;
-                    if (cur->frames_cap < vm->frame_count) {
-                        cur->frames = realloc(cur->frames,
-                            (size_t)vm->frame_count * sizeof(CallFrame));
-                        memset(cur->frames + cur->frames_cap, 0,
-                               (size_t)(vm->frame_count - cur->frames_cap) * sizeof(CallFrame));
-                        cur->frames_cap = vm->frame_count;
-                    }
-                    frames_copy(cur->frames, vm->frames, vm->frame_count);
-                    /* Now consume the try entry from the live frames. */
-                    cf->try_depth--;
-                    cur->sp_off = (int)(vm->sp - vm->stack);
-                    cur->stack_top_off = (int)(te->stack_top - vm->stack);
-                    cur->arm_local_base = te->handle_local_base;
-                    cur->valid = 1;
-                    {
-                        int lo = cur->stack_top_off;
-                        int hi = cur->sp_off;
-                        if (lo < 0) lo = 0;
-                        if (hi < lo) hi = lo;
-                        int n = hi - lo;
-                        if (cur->snapshot_cap < n) {
-                            cur->stack_snapshot = realloc(cur->stack_snapshot,
-                                (size_t)n * sizeof(Value *));
-                            cur->snapshot_cap = n;
-                        }
-                        for (int si = 0; si < n; si++) {
-                            Value *sv = vm->stack[lo + si];
-                            cur->stack_snapshot[si] =
-                                sv ? value_incref(sv) : NULL;
-                        }
-                        cur->snapshot_len = n;
-                    }
-                    /* mirror into legacy single slot. */
-                    vm->eff_cont = *cur;
-                    vm->eff_cont.frames = NULL;
-                    vm->eff_cont.frames_cap = 0;
-                    vm->eff_cont.arm_frames = NULL;
-                    vm->eff_cont.arm_frames_cap = 0;
-                    vm->eff_cont.arm_frame_count = 0;
-                    vm->eff_cont.arm_stack_snapshot = NULL;
-                    vm->eff_cont.arm_snapshot_len = 0;
-                    vm->eff_cont.arm_snapshot_cap = 0;
-                    vm->eff_cont.stack_snapshot = NULL;
-                    vm->eff_cont.snapshot_cap = 0;
-                    vm->eff_cont.snapshot_len = 0;
-                    vm->eff_cont.valid = 0;
-
-                    /* DON'T truncate sp to te->stack_top: the memory
-                     * between there and sp_off is the suspended nested
-                     * frames' live local slots. Resume will rewind
-                     * cleanly via sp_off + the snapshot. */
-                    PUSH(eff_val);
-                    Value *eff_name_v = PROTO->chunk.consts[INSTR_Bx(instr)];
-                    PUSH(value_incref(eff_name_v));
-                    vm->frame_count = fi + 1;
-                    frame = cf; VM_REFRESH_PROTO_LOCALS();
-                    frame->ip = te->catch_ip;
-                    vm->step_unwound = 1;
-                    eff_handled = 1;
-                    break;
-                }
-            }
-            if (!eff_handled) {
-                if (vm->is_thread_worker) {
-                    /* Spawn worker has no access to the parent's
-                       handler stack. Surface the unhandled effect as a
-                       throw so `await` can rethrow it on the awaiter
-                       (where a handler may exist). */
-                    Value *err = xs_map_new();
-                    Value *kind = xs_str("UnhandledEffect");
-                    map_set(err->map, "kind", kind); value_decref(kind);
-                    Value *msg = xs_str("effect performed in spawn worker without an in-thread handler");
-                    map_set(err->map, "message", msg); value_decref(msg);
-                    map_set(err->map, "effect", eff_val);
-                    vm->uncaught_thread_exc = err;
-                    return 1;
-                }
-                fprintf(stderr, "unhandled effect\n");
-                value_decref(eff_val);
-                return 1;
-            }
+        case OP_EFFECT_CALL:
+            if (vm_effect_call(vm, (int)INSTR_A(instr), cur_consts[INSTR_Bx(instr)])) return 1;
+            frame = FRAME; VM_REFRESH_PROTO_LOCALS();
             break;
-        }
-        case OP_EFFECT_RESUME: {
-            Value *resume_val = POP();
-            EffectCont *cur = NULL;
-            if (vm->eff_stack_count > 0) {
-                cur = &vm->eff_stack[vm->eff_stack_count - 1];
-                if (!cur->valid) cur = NULL;
-            }
-            if (cur) {
-                /* First resume in this arm body: snapshot the arm's
-                 * current frames + stack so a later HANDLE_BODY_END
-                 * can return body's value here. The body snapshot
-                 * (cur->frames / stack_snapshot) is left intact so a
-                 * second resume after the body returns can replay it
-                 * fresh -- multi-shot resume is just multiple replays
-                 * of the same captured continuation. */
-                if (!cur->in_resume) {
-                    cur->arm_frame_count = vm->frame_count;
-                    if (cur->arm_frames_cap < vm->frame_count) {
-                        cur->arm_frames = realloc(cur->arm_frames,
-                            (size_t)vm->frame_count * sizeof(CallFrame));
-                        memset(cur->arm_frames + cur->arm_frames_cap, 0,
-                               (size_t)(vm->frame_count - cur->arm_frames_cap) * sizeof(CallFrame));
-                        cur->arm_frames_cap = vm->frame_count;
-                    }
-                    frames_copy(cur->arm_frames, vm->frames, vm->frame_count);
-                    cur->arm_sp_off = (int)(vm->sp - vm->stack);
-                    /* Capture the in-handle slice [arm_local_base,
-                     * arm_sp_off) -- arm-state and body-inside-handle
-                     * locals + the eval stack. Locals at lower
-                     * indices are outer-frame state and stay shared
-                     * across resume so inner arms can mutate them
-                     * persistently (see vm.h/EffectCont). */
-                    int lo = cur->arm_local_base;
-                    if (lo < 0) lo = 0;
-                    int hi = cur->arm_sp_off;
-                    if (hi < lo) hi = lo;
-                    int n = hi - lo;
-                    if (cur->arm_snapshot_cap < n) {
-                        cur->arm_snapshot_cap = n;
-                        cur->arm_stack_snapshot = realloc(cur->arm_stack_snapshot,
-                            (size_t)n * sizeof(Value *));
-                    }
-                    for (int si = 0; si < n; si++) {
-                        Value *v = vm->stack[lo + si];
-                        cur->arm_stack_snapshot[si] = v ? value_incref(v) : NULL;
-                    }
-                    cur->arm_snapshot_len = n;
-                    cur->in_resume = 1;
-                }
-
-                /* Restore body frames + stack slice. */
-                if (vm->frames_cap < cur->frame_count) {
-                    vm->frames = realloc(vm->frames,
-                        (size_t)cur->frame_count * sizeof(CallFrame));
-                    memset(vm->frames + vm->frames_cap, 0,
-                           (size_t)(cur->frame_count - vm->frames_cap) * sizeof(CallFrame));
-                    vm->frames_cap = cur->frame_count;
-                }
-                frames_copy(vm->frames, cur->frames, cur->frame_count);
-                vm->frame_count = cur->frame_count;
-                eff_frames_ref(vm->frames, cur->handler_frame + 1, cur->frame_count, +1);
-
-                int lo = cur->stack_top_off;
-                int hi = cur->sp_off;
-                if (lo < 0) lo = 0;
-                if (hi < lo) hi = lo;
-                eff_stack_restore(vm, lo, cur->stack_snapshot,
-                                  cur->stack_snapshot ? cur->snapshot_len : 0, hi);
-                frame = FRAME; VM_REFRESH_PROTO_LOCALS();
-
-                PUSH(resume_val);
-            } else {
-                PUSH(resume_val);
-            }
+        case OP_EFFECT_RESUME:
+            vm_effect_resume(vm);
+            frame = FRAME; VM_REFRESH_PROTO_LOCALS();
             break;
-        }
 
-        case OP_HANDLE_BODY_END: {
-            /* Body just finished. If a resume from the arm body got us
-             * here, swap the body's return value into the arm body's
-             * resume call site and continue the arm. Otherwise no-op
-             * (body completed naturally without ever performing). */
-            EffectCont *cur = NULL;
-            if (vm->eff_stack_count > 0) {
-                cur = &vm->eff_stack[vm->eff_stack_count - 1];
-                if (!cur->valid || !cur->in_resume) cur = NULL;
-            }
-            if (cur) {
-                /* Steal the body's return value off the stack. Clear
-                 * the popped slot so the arm-state restore below
-                 * doesn't decref body_val while we still hold the
-                 * single live reference. */
-                Value *body_val;
-                if (vm->sp > vm->stack) {
-                    body_val = POP();
-                    *vm->sp = NULL;
-                } else {
-                    body_val = value_incref(XS_NULL_VAL);
-                }
-                if (vm->frames_cap < cur->arm_frame_count) {
-                    vm->frames = realloc(vm->frames,
-                        (size_t)cur->arm_frame_count * sizeof(CallFrame));
-                    memset(vm->frames + vm->frames_cap, 0,
-                           (size_t)(cur->arm_frame_count - vm->frames_cap) * sizeof(CallFrame));
-                    vm->frames_cap = cur->arm_frame_count;
-                }
-                frames_copy(vm->frames, cur->arm_frames, cur->arm_frame_count);
-                vm->frame_count = cur->arm_frame_count;
-                int lo = cur->arm_local_base;
-                if (lo < 0) lo = 0;
-                eff_stack_restore(vm, lo, cur->arm_stack_snapshot,
-                                  cur->arm_stack_snapshot ? cur->arm_snapshot_len : 0,
-                                  cur->arm_sp_off);
-                frame = FRAME; VM_REFRESH_PROTO_LOCALS();
-                cur->in_resume = 0;
-                PUSH(body_val);
-            }
+        case OP_HANDLE_BODY_END:
+            vm_handle_body_end(vm);
+            frame = FRAME; VM_REFRESH_PROTO_LOCALS();
             break;
-        }
 
         case OP_EFFECT_DONE: {
-            /* Steal the arm body's trailing value off the stack first;
-             * it threads through to the outer arm's resume call site
-             * (or back out of the handle as the handle's value if no
-             * outer arm is mid-resume). */
-            Value *trailing = (vm->sp > vm->stack)
-                ? POP() : value_incref(XS_NULL_VAL);
-            /* Release the saved continuation (and its arm snapshot)
-             * so a future perform doesn't see stale state. */
-            if (vm->eff_stack_count > 0) {
-                EffectCont *cur = &vm->eff_stack[vm->eff_stack_count - 1];
-                eff_cont_release_snapshot(cur);
-                cur->valid = 0;
-                vm->eff_stack_count--;
-            }
-            /* Nested perform under multi-shot resume: an outer arm is
-             * still mid-resume on the LIFO stack. Restore its arm
-             * state so the outer arm picks up where its resume() left
-             * off (next iteration of its own loop, or its trailing
-             * arm-body value). Without this we'd jump out of the
-             * handle and abandon every outer arm still on the stack
-             * -- exactly why nested perform inside multi-shot resume
-             * only ever visited the first outer branch.
-             *
-             * Clear in_resume on the restored outer cont so its next
-             * resume() takes a fresh snapshot of its (now-advanced)
-             * arm state. Otherwise a later EFFECT_DONE would re-
-             * restore the stale snapshot and loop. */
-            int restored = 0;
-            for (int oj = vm->eff_stack_count - 1; oj >= 0; oj--) {
-                EffectCont *outer = &vm->eff_stack[oj];
-                if (!outer->valid || !outer->in_resume) continue;
-                if (vm->frames_cap < outer->arm_frame_count) {
-                    vm->frames = realloc(vm->frames,
-                        (size_t)outer->arm_frame_count * sizeof(CallFrame));
-                    memset(vm->frames + vm->frames_cap, 0,
-                           (size_t)(outer->arm_frame_count - vm->frames_cap) * sizeof(CallFrame));
-                    vm->frames_cap = outer->arm_frame_count;
-                }
-                frames_copy(vm->frames, outer->arm_frames, outer->arm_frame_count);
-                vm->frame_count = outer->arm_frame_count;
-                int lo_o = outer->arm_local_base;
-                if (lo_o < 0) lo_o = 0;
-                /* slots above the live top were released already; only
-                   the live ones give up their values */
-                eff_stack_restore(vm, lo_o, outer->arm_stack_snapshot,
-                                  outer->arm_stack_snapshot ? outer->arm_snapshot_len : 0,
-                                  outer->arm_sp_off);
-                frame = FRAME; VM_REFRESH_PROTO_LOCALS();
-                outer->in_resume = 0;
-                PUSH(trailing);
-                restored = 1;
-                break;
-            }
-            if (!restored) {
-                /* Outermost arm finished -- this is the handle's
-                 * value, sitting on top of the stack for the JUMP
-                 * over_handler that follows. */
-                PUSH(trailing);
-            }
+            vm_effect_done(vm);
+            frame = FRAME; VM_REFRESH_PROTO_LOCALS();
             break;
         }
 
         // --- async/generators
         case OP_AWAIT: {
             Value *task = POP();
+            if (vm_await_settled(vm, &task)) break;
             if (VAL_TAG(task) == XS_MAP) {
                 Value *kind = map_get_lit(task->map, "_kind");
                 Value *tid_val = map_get_lit(task->map, "_task_id");
@@ -7546,20 +7893,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                define. */
             Value *trait_val = POP();
             Value *class_val = POP();
-            if ((VAL_TAG(class_val) == XS_MAP || VAL_TAG(class_val) == XS_MODULE) &&
-                (VAL_TAG(trait_val) == XS_MAP || VAL_TAG(trait_val) == XS_MODULE)) {
-                Value *methods = map_get_lit(class_val->map, "__methods");
-                Value *defaults = map_get_lit(trait_val->map, "__defaults");
-                if (methods && VAL_TAG(methods) == XS_MAP &&
-                    defaults && VAL_TAG(defaults) == XS_MAP) {
-                    XSMap *dm = defaults->map;
-                    for (int j = 0; j < dm->cap; j++) {
-                        if (!dm->keys[j]) continue;
-                        if (map_get(methods->map, dm->keys[j])) continue;
-                        map_set(methods->map, dm->keys[j], dm->vals[j]);
-                    }
-                }
-            }
+            vm_trait_apply(class_val, trait_val);
             value_decref(trait_val);
             value_decref(class_val);
             break;
@@ -8008,78 +8342,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
         case OP_IS: {
             Value *right = POP(), *left = POP();
-            int match = 0;
-            if (VAL_TAG(right) == XS_STR) {
-                const char *t = right->s;
-                if      (strcmp(t, "int") == 0 || strcmp(t, "i64") == 0) match = (VAL_TAG(left) == XS_INT);
-                else if (strcmp(t, "float") == 0 || strcmp(t, "f64") == 0) match = (VAL_TAG(left) == XS_FLOAT);
-                else if (strcmp(t, "str") == 0 || strcmp(t, "string") == 0) match = (VAL_TAG(left) == XS_STR);
-                else if (strcmp(t, "bool") == 0) match = (VAL_TAG(left) == XS_BOOL);
-                else if (strcmp(t, "array") == 0) match = (VAL_TAG(left) == XS_ARRAY);
-                else if (strcmp(t, "map") == 0) match = (VAL_TAG(left) == XS_MAP);
-                else if (strcmp(t, "null") == 0) match = (VAL_TAG(left) == XS_NULL);
-                else if (strcmp(t, "fn") == 0 || strcmp(t, "function") == 0) match = (VAL_TAG(left) == XS_FUNC || VAL_TAG(left) == XS_NATIVE || VAL_TAG(left) == XS_CLOSURE);
-                else if (strcmp(t, "tuple") == 0) match = (VAL_TAG(left) == XS_TUPLE);
-                /* shape predicates used by the match-pattern compiler.
-                   Slice patterns ([a, b]) only match arrays; tuple
-                   patterns ((a, b)) only match tuples. Without this
-                   strictness `match (1,2) { [a,b] => ... }` would
-                   spuriously fire on a tuple subject. */
-                else if (strcmp(t, "<array-like>") == 0)
-                    match = (VAL_TAG(left) == XS_ARRAY);
-                else if (strcmp(t, "<tuple-like>") == 0)
-                    match = (VAL_TAG(left) == XS_TUPLE);
-                else if (strcmp(t, "<map-like>") == 0)
-                    match = (VAL_TAG(left) == XS_MAP || VAL_TAG(left) == XS_MODULE ||
-                             VAL_TAG(left) == XS_STRUCT_VAL || VAL_TAG(left) == XS_INST);
-                else if (VAL_TAG(left) == XS_STRUCT_VAL && left->st) match = (strcmp(left->st->type_name, t) == 0);
-                else if (VAL_TAG(left) == XS_ENUM_VAL && left->en) match = (strcmp(left->en->type_name, t) == 0);
-                else if (VAL_TAG(left) == XS_INST && left->inst && left->inst->class_) {
-                    XSClass *c = left->inst->class_;
-                    XSClass *stack[64]; int sp = 0;
-                    stack[sp++] = c;
-                    while (sp > 0) {
-                        XSClass *cur = stack[--sp];
-                        if (cur && cur->name && strcmp(cur->name, t) == 0) {
-                            match = 1; break;
-                        }
-                        if (cur)
-                            for (int b = 0; b < cur->nbases && sp < 64; b++)
-                                if (cur->bases[b]) stack[sp++] = cur->bases[b];
-                    }
-                }
-                /* vm-side classes live as XS_MAP{__type, __bases}: each
-                   entry in __bases is a class-def map with __name and
-                   its own __bases. Walk transitively so `puppy is Animal`
-                   sees Dog -> Animal. Cap at 64 to dodge cycles in the
-                   rare case the runtime mis-builds the chain. */
-                else if (VAL_TAG(left) == XS_MAP && left->map) {
-                    Value *tn = map_get_lit(left->map, "__type");
-                    if (tn && VAL_TAG(tn) == XS_STR && tn->s &&
-                        strcmp(tn->s, t) == 0) {
-                        match = 1;
-                    } else {
-                        Value *queue[64]; int qhead = 0, qtail = 0;
-                        Value *bases = map_get_lit(left->map, "__bases");
-                        if (bases && VAL_TAG(bases) == XS_ARRAY && bases->arr) {
-                            for (int b = 0; b < bases->arr->len && qtail < 64; b++)
-                                if (bases->arr->items[b]) queue[qtail++] = bases->arr->items[b];
-                        }
-                        while (qhead < qtail && !match) {
-                            Value *base = queue[qhead++];
-                            if (!base || VAL_TAG(base) != XS_MAP || !base->map) continue;
-                            Value *bn = map_get_lit(base->map, "__name");
-                            if (bn && VAL_TAG(bn) == XS_STR && bn->s &&
-                                strcmp(bn->s, t) == 0) { match = 1; break; }
-                            Value *bb = map_get_lit(base->map, "__bases");
-                            if (bb && VAL_TAG(bb) == XS_ARRAY && bb->arr) {
-                                for (int b = 0; b < bb->arr->len && qtail < 64; b++)
-                                    if (bb->arr->items[b]) queue[qtail++] = bb->arr->items[b];
-                            }
-                        }
-                    }
-                }
-            }
+            int match = VAL_TAG(right) == XS_STR && vm_is(left, right->s);
             value_decref(left); value_decref(right);
             PUSH(xs_bool(match));
             break;

@@ -119,6 +119,9 @@ typedef struct {
        holds a reference to each one's closure (and defers), and every
        resume gives the live copy references of its own */
     int         handler_frame;
+    int          handler_try;     /* its entry on that frame's try stack */
+    int          tries;           /* try entries the arm runs outside of */
+    int          resumed;         /* the arm has called resume */
     int         owns_frames;
 } EffectCont;
 
@@ -177,6 +180,18 @@ typedef struct VM {
        pick it up and continue unwinding. Lives on the VM rather than
        on CallFrame so the JIT's hardcoded FRAME_SIZE stays stable. */
     int         pending_throw_frame;
+    /* errors don't unwind past this many frames: they're another
+       vm_dispatch's, see vm_unwind_pending */
+    int          unwind_stop;
+    /* handles on their way out: an arm finished without resuming, and
+       the body is being left like an error would leave it. The last is
+       the one being unwound (a finally on the way can start another). */
+    struct HandleExit {
+        Value       *value;
+        Instruction *ip;
+        int          frame, try_at, top;
+    }           *exits;
+    int          n_exits, cap_exits;
     Value      *pending_throw_exc;
     /* When non-zero, an unhandled OP_THROW captures the exception value
        on this VM (uncaught_thread_exc) instead of printing it to stderr.

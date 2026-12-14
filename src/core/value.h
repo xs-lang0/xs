@@ -58,6 +58,8 @@ static inline void value_decref_inl(Value *v) {
 
 int     value_truthy(Value *v);
 int     value_is_callable(Value *v);
+int     value_is_type(Value *v, const char *name);
+Value  *collection_items(Value *v);   /* borrowed */
 char   *value_repr(Value *v);
 char   *value_str(Value *v);
 int     value_equal(Value *a, Value *b);

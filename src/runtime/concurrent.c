@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200112L
 #include "runtime/concurrent.h"
 #include "runtime/interp.h"
+#include "runtime/builtins.h"
 #include "runtime/error.h"
 #include "core/value.h"
 #include "core/env.h"
@@ -125,9 +126,11 @@ static ThreadTask *tasks_find(int id) {
     return NULL;
 }
 
+extern __thread Interp *g_current_interp;
+
 typedef struct {
     ThreadTask *task;
-    Interp     *interp;   /* shared with main; protected by GIL */
+    Interp     *interp;   /* the task's own, freed when it ends */
 } ThreadArg;
 
 static void *thread_entry(void *arg_) {
@@ -140,13 +143,7 @@ static void *thread_entry(void *arg_) {
     tls_current_task = t;
     tls_self_cancel_ptr = &t->cancelled;
     tls_nursery_id   = t->nursery_id;
-    /* Save and clear control-flow signals so the spawned task starts
-       clean and any throw it does is captured here, not propagated to
-       the parent. */
-    int  saved_signal = ig->cf.signal;
-    Value *saved_val  = ig->cf.value;
-    ig->cf.signal = 0;
-    ig->cf.value  = NULL;
+    g_current_interp = ig;
 
     /* an error in the body belongs to whoever awaits the task: raise
        it as a throw (as inside a try) rather than report it here */
@@ -166,10 +163,8 @@ static void *thread_entry(void *arg_) {
         ig->cf.value = NULL;
     }
 
-    /* Restore parent signals; the spawned task must not poison them. */
-    if (ig->cf.value) value_decref(ig->cf.value);
-    ig->cf.signal = saved_signal;
-    ig->cf.value  = saved_val;
+    g_current_interp = NULL;
+    interp_free_task(ig);
 
     xs_mutex_lock(&t->mu);
     t->result  = r ? r : value_incref(XS_NULL_VAL);
@@ -196,9 +191,7 @@ static void *thread_entry(void *arg_) {
 }
 
 Value *xs_spawn_thread(Interp *parent, Value *closure) {
-    if (!closure || (VAL_TAG(closure) != XS_FUNC && VAL_TAG(closure) != XS_NATIVE)) {
-        return value_incref(XS_NULL_VAL);
-    }
+    if (!value_is_callable(closure)) return value_incref(XS_NULL_VAL);
     tasks_mu_init_once();
 
     ThreadTask *t = xs_calloc(1, sizeof(ThreadTask));
@@ -217,14 +210,25 @@ Value *xs_spawn_thread(Interp *parent, Value *closure) {
 
     ThreadArg *arg = xs_malloc(sizeof(ThreadArg));
     arg->task   = t;
-    arg->interp = parent;
+    arg->interp = interp_new_task(parent);
 
     xs_thread_t th;
     if (xs_thread_create(&th, thread_entry, arg) != 0) {
+        /* no threads here (wasi): run it now, and keep how it went for
+           whoever awaits it */
+        Interp *ig = arg->interp;
         free(arg);
-        return value_incref(XS_NULL_VAL);
+        Value *err = NULL;
+        Value *r = call_value_catching(ig, closure, NULL, 0, "spawn", &err);
+        interp_free_task(ig);
+        t->result  = r;
+        t->error   = err;
+        t->errored = err != NULL;
+        t->done    = 1;
+        goto future;
     }
     xs_thread_detach(th);
+future:;
 
     /* Future-shaped result map for the caller to await on. */
     Value *fut = xs_map_new();
@@ -235,6 +239,18 @@ Value *xs_spawn_thread(Interp *parent, Value *closure) {
     map_set(fut->map, "_kind", kind);
     value_decref(kind);
     return fut;
+}
+
+int xs_task_done(int id) {
+    if (!g_tasks_mu_init) return 1;
+    xs_mutex_lock(&g_tasks_mu);
+    ThreadTask *t = tasks_find(id);
+    xs_mutex_unlock(&g_tasks_mu);
+    if (!t) return 1;
+    xs_mutex_lock(&t->mu);
+    int done = t->done;
+    xs_mutex_unlock(&t->mu);
+    return done;
 }
 
 Value *xs_await_task(int task_id) {
@@ -396,35 +412,25 @@ int xs_chan_send(Value *ch, Value *v) {
     XSArray   *bf = chan_buf(ch);
     if (!cs || !bf) return 1;
 
-    /* If bounded, wait for a free slot. Drop the GIL so a peer recv
-       can actually run and make space. */
-    if (cs->cap > 0) {
-        xs_gil_release();
+    /* The buffer and the refcounts in it are only touched with the GIL
+       held; a full channel lets go of it to wait, then looks again. */
+    for (;;) {
         xs_mutex_lock(&cs->mu);
-        while (!cs->closed && bf->len >= cs->cap) {
-            xs_cond_wait(&cs->cv, &cs->mu);
-        }
         if (cs->closed) {
             xs_mutex_unlock(&cs->mu);
-            xs_gil_acquire();
             return 0;
         }
-        array_push(bf, v);
-        xs_cond_broadcast(&cs->cv);
+        if (cs->cap <= 0 || bf->len < cs->cap) {
+            array_push(bf, v);
+            xs_cond_broadcast(&cs->cv);
+            xs_mutex_unlock(&cs->mu);
+            return 1;
+        }
+        xs_gil_release();
+        xs_cond_wait(&cs->cv, &cs->mu);
         xs_mutex_unlock(&cs->mu);
         xs_gil_acquire();
-        return 1;
     }
-
-    xs_mutex_lock(&cs->mu);
-    if (cs->closed) {
-        xs_mutex_unlock(&cs->mu);
-        return 0;
-    }
-    array_push(bf, v);
-    xs_cond_broadcast(&cs->cv);
-    xs_mutex_unlock(&cs->mu);
-    return 1;
 }
 
 Value *xs_chan_recv(Value *ch, Interp *interp) {
@@ -435,41 +441,28 @@ Value *xs_chan_recv(Value *ch, Interp *interp) {
 
     /* Drop the GIL while we sit on the channel condvar so other threads
        (and the sender we are waiting on) can actually run. */
-    xs_gil_release();
-    xs_mutex_lock(&cs->mu);
-    int cancelled = 0;
-    while (bf->len == 0 && !cs->closed) {
+    for (;;) {
+        xs_mutex_lock(&cs->mu);
+        if (bf->len > 0) {
+            Value *val = bf->items[0];   /* the buffer's reference */
+            for (int i = 0; i < bf->len - 1; i++) bf->items[i] = bf->items[i + 1];
+            bf->len--;
+            /* A bounded sender may be waiting for buffer space; wake them. */
+            xs_cond_broadcast(&cs->cv);
+            xs_mutex_unlock(&cs->mu);
+            return val;
+        }
+        if (cs->closed || (tls_current_task && tls_current_task->cancelled)) {
+            xs_mutex_unlock(&cs->mu);
+            return value_incref(XS_NULL_VAL);
+        }
+        xs_gil_release();
         /* Time-bounded wait so a sibling cancellation flipped on this
            task is observed even when no sender ever broadcasts. */
         xs_cond_timedwait_ms(&cs->cv, &cs->mu, 25);
-        if (tls_current_task && tls_current_task->cancelled) {
-            cancelled = 1;
-            break;
-        }
-    }
-    if (cancelled) {
         xs_mutex_unlock(&cs->mu);
         xs_gil_acquire();
-        return value_incref(XS_NULL_VAL);
     }
-    if (bf->len == 0) {
-        /* closed and drained: stop blocking, return null */
-        xs_mutex_unlock(&cs->mu);
-        xs_gil_acquire();
-        return value_incref(XS_NULL_VAL);
-    }
-    /* Take ownership of the existing slot's refcount instead of
-       incref-ing under the channel mutex (refcount mutation needs the
-       GIL). The sender already incref'd when it pushed; we just steal
-       that reference and shift the buffer. */
-    Value *val = bf->items[0];
-    for (int i = 0; i < bf->len - 1; i++) bf->items[i] = bf->items[i + 1];
-    bf->len--;
-    /* A bounded sender may be waiting for buffer space; wake them. */
-    xs_cond_broadcast(&cs->cv);
-    xs_mutex_unlock(&cs->mu);
-    xs_gil_acquire();
-    return val;
 }
 
 Value *xs_chan_try_recv(Value *ch) {
@@ -614,6 +607,7 @@ static void *gen_worker_entry(void *arg_) {
     free(ga);
 
     xs_gil_acquire();
+    g_current_interp = ip;
 
     /* Wait for the first .next() to issue a permit before any code in
        the body runs. This makes generator bodies behave like a paused

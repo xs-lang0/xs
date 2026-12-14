@@ -603,8 +603,7 @@ static Value *native_fs_realpath(Interp *ig, Value **a, int n) {
    ReadDirectoryChangesW. Other platforms return false. */
 static Value *native_fs_watch(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 2 || VAL_TAG(a[0]) != XS_STR ||
-        (VAL_TAG(a[1]) != XS_FUNC && VAL_TAG(a[1]) != XS_NATIVE))
+    if (n < 2 || VAL_TAG(a[0]) != XS_STR || !value_is_callable(a[1]))
         return value_incref(XS_FALSE_VAL);
 
 #if defined(__linux__) && !defined(__wasi__)

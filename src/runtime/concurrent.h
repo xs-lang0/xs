@@ -22,6 +22,7 @@ Value *xs_spawn_thread(struct Interp *parent, Value *closure);
    the GIL while waiting. The _ex variant additionally reports whether
    the task errored and (optionally) hands back the captured error
    value with ownership transferred to the caller. */
+int    xs_task_done(int task_id);
 Value *xs_await_task(int task_id);
 Value *xs_await_task_ex(int task_id, int *errored_out, Value **err_out);
 

@@ -10,6 +10,7 @@
  */
 
 #include "runtime/async.h"
+#include "runtime/builtins.h"
 #include "runtime/interp.h"
 #include "core/value.h"
 #include "core/xs.h"
@@ -194,18 +195,21 @@ typedef struct {
 
 static void run_callbacks(void *ctx_ptr);
 
+/* on_resolve and on_reject are the caller's; the promise keeps its own
+   reference until they have run */
 static void add_callback(XSPromise *p, Value *on_resolve, Value *on_reject,
-                         XSPromise *child) {
+                         XSPromise *child, int is_finally) {
     if (p->ncallbacks >= p->cb_cap) {
         p->cb_cap = p->cb_cap ? p->cb_cap * 2 : CALLBACK_INITIAL_CAP;
         p->callbacks = xs_realloc(p->callbacks,
                                   sizeof(PromiseCallback) * p->cb_cap);
     }
-    p->callbacks[p->ncallbacks].on_resolve = on_resolve;
-    p->callbacks[p->ncallbacks].on_reject = on_reject;
-    p->callbacks[p->ncallbacks].child = child;
+    PromiseCallback *cb = &p->callbacks[p->ncallbacks++];
+    cb->on_resolve = on_resolve ? value_incref(on_resolve) : NULL;
+    cb->on_reject  = on_reject  ? value_incref(on_reject)  : NULL;
+    cb->child      = child;
+    cb->is_finally = is_finally;
     if (child) child->refcount++;
-    p->ncallbacks++;
 }
 
 static void schedule_callbacks(AsyncRuntime *rt, XSPromise *p) {
@@ -218,56 +222,58 @@ static void schedule_callbacks(AsyncRuntime *rt, XSPromise *p) {
     async_enqueue_microtask(rt, run_callbacks, ctx);
 }
 
-static Value *call_handler(Value *handler, Value *arg) {
-    if (!handler || VAL_TAG(handler) == XS_NULL) return NULL;
-    if (!g_async_interp) return arg;
-
-    Value *args[1] = { arg ? arg : xs_null() };
-    return call_value(g_async_interp, handler, args, 1, "promise_handler");
+/* give child the outcome of a handler: what it returned, what a promise
+   it returned came to, or what it threw */
+static void settle_child(AsyncRuntime *rt, XSPromise *child, Value *result, Value *err) {
+    if (!child) return;
+    if (err) { promise_reject(rt, child, err); return; }
+    XSPromise *inner = value_to_promise(result);
+    if (!inner) promise_resolve(rt, child, result);
+    else if (inner->state == PROMISE_RESOLVED) promise_resolve(rt, child, inner->result);
+    else if (inner->state == PROMISE_REJECTED) promise_reject(rt, child, inner->error);
+    else { add_callback(inner, NULL, NULL, child, 0); }
 }
 
 static void run_callbacks(void *ctx_ptr) {
     ResolveCtx *ctx = ctx_ptr;
     XSPromise *p = ctx->promise;
     AsyncRuntime *rt = ctx->rt;
-    Value *val = ctx->value;
-    int is_reject = ctx->is_reject;
+    int is_reject = p->state == PROMISE_REJECTED;
+    Value *val = is_reject ? p->error : p->result;
+    if (!val) val = XS_NULL_VAL;
 
-    for (int i = 0; i < p->ncallbacks; i++) {
-        PromiseCallback *cb = &p->callbacks[i];
-        Value *handler = is_reject ? cb->on_reject : cb->on_resolve;
+    /* each callback runs once, whatever is added later */
+    PromiseCallback *cbs = p->callbacks;
+    int n = p->ncallbacks;
+    p->callbacks = NULL;
+    p->ncallbacks = p->cb_cap = 0;
+
+    for (int i = 0; i < n; i++) {
+        PromiseCallback *cb = &cbs[i];
+        Value *handler = is_reject && !cb->is_finally ? cb->on_reject : cb->on_resolve;
         XSPromise *child = cb->child;
 
         if (handler && VAL_TAG(handler) != XS_NULL) {
-            Value *result = call_handler(handler, val);
-
-            if (child) {
-                if (result && value_is_promise(result)) {
-                    /* chain: when inner promise resolves, resolve child */
-                    XSPromise *inner = value_to_promise(result);
-                    if (inner && inner->state == PROMISE_PENDING) {
-                        promise_then(rt, inner,
-                            xs_native(NULL), xs_native(NULL));
-                        /* simplified: resolve child immediately */
-                        promise_resolve(rt, child, result);
-                    } else if (inner && inner->state == PROMISE_RESOLVED) {
-                        promise_resolve(rt, child, inner->result);
-                    } else if (inner && inner->state == PROMISE_REJECTED) {
-                        promise_reject(rt, child, inner->error);
-                    }
-                } else {
-                    Value *r = result ? result : XS_NULL_VAL;
-                    promise_resolve(rt, child, r);
-                }
-            }
+            Value *err = NULL;
+            Value *args[1] = { val };
+            Value *result = call_value_catching(g_async_interp, handler, args,
+                                                cb->is_finally ? 0 : 1,
+                                                "promise_handler", &err);
+            if (err || !cb->is_finally) settle_child(rt, child, result, err);
+            else if (is_reject) promise_reject(rt, child, val);
+            else promise_resolve(rt, child, val);
+            value_decref(result);
+            if (err) value_decref(err);
         } else if (child) {
             /* no handler, propagate value/error */
-            if (is_reject)
-                promise_reject(rt, child, val);
-            else
-                promise_resolve(rt, child, val);
+            if (is_reject) promise_reject(rt, child, val);
+            else promise_resolve(rt, child, val);
         }
+        if (cb->on_resolve) value_decref(cb->on_resolve);
+        if (cb->on_reject)  value_decref(cb->on_reject);
+        if (child) promise_free(child);
     }
+    free(cbs);
 
     promise_free(p);
     free(ctx);
@@ -307,13 +313,8 @@ XSPromise *promise_then(AsyncRuntime *rt, XSPromise *p,
     child->chain_parent = p;
     p->handled = 1;
 
-    if (p->state == PROMISE_PENDING) {
-        add_callback(p, on_resolve, on_reject, child);
-    } else {
-        /* already settled, schedule callback immediately */
-        add_callback(p, on_resolve, on_reject, child);
-        schedule_callbacks(rt, p);
-    }
+    add_callback(p, on_resolve, on_reject, child, 0);
+    if (p->state != PROMISE_PENDING) schedule_callbacks(rt, p);
 
     return child;
 }
@@ -327,19 +328,8 @@ XSPromise *promise_finally(AsyncRuntime *rt, XSPromise *p, Value *callback) {
     child->chain_parent = p;
     p->handled = 1;
 
-    /* finally callback gets called regardless, then propagates original */
-    PromiseCallback cb;
-    cb.on_resolve = callback;
-    cb.on_reject = callback;
-    cb.child = child;
-    child->refcount++;
-
-    if (p->ncallbacks >= p->cb_cap) {
-        p->cb_cap = p->cb_cap ? p->cb_cap * 2 : CALLBACK_INITIAL_CAP;
-        p->callbacks = xs_realloc(p->callbacks,
-                                  sizeof(PromiseCallback) * p->cb_cap);
-    }
-    p->callbacks[p->ncallbacks++] = cb;
+    /* the callback runs either way, then the original outcome goes on */
+    add_callback(p, callback, NULL, child, 1);
 
     if (p->state != PROMISE_PENDING)
         schedule_callbacks(rt, p);
@@ -416,8 +406,12 @@ XSPromise *promise_all(AsyncRuntime *rt, XSPromise **promises, int count) {
         for (int i = 0; i < count; i++)
             array_push(arr->arr, ctx->results[i] ? ctx->results[i] : xs_null());
         promise_resolve(rt, combined, arr);
+        value_decref(arr);
     }
 
+    free(ctx->results);
+    free(ctx->settled);
+    free(ctx);
     return combined;
 }
 
@@ -486,6 +480,7 @@ XSPromise *promise_any(AsyncRuntime *rt, XSPromise **promises, int count) {
         for (int i = 0; i < count; i++)
             array_push(err_arr->arr, errors[i] ? errors[i] : xs_null());
         promise_reject(rt, combined, err_arr);
+        value_decref(err_arr);
     }
 
     free(errors);
@@ -515,10 +510,11 @@ XSPromise *promise_all_settled(AsyncRuntime *rt, XSPromise **promises, int count
             map_set(entry->map, "value", xs_null());
         }
 
-        array_push(results->arr, entry);
+        array_take(results->arr, entry);
     }
 
     promise_resolve(rt, combined, results);
+    value_decref(results);
     return combined;
 }
 
@@ -660,22 +656,108 @@ static AsyncRuntime *ensure_runtime(void) {
     return g_async_rt;
 }
 
+/* a value that isn't a Promise, as one: a task becomes what it comes to */
+static XSPromise *promise_of(Interp *interp, AsyncRuntime *rt, Value *v) {
+    Value *err;
+    Value *r = async_await_value(interp, v, &err);
+    XSPromise *p = promise_new(rt);
+    if (err) promise_reject(rt, p, err);
+    else     promise_resolve(rt, p, r);
+    value_decref(r);
+    if (err) value_decref(err);
+    return p;
+}
+
+/* Let timers and callbacks run until one of the promises has settled, or
+   all of them have. Stops early when nothing is left that could. */
+static void settle_wait(AsyncRuntime *rt, XSPromise **ps, int count, int all) {
+    for (;;) {
+        async_drain_microtasks(rt);
+        int pending = 0;
+        for (int i = 0; i < count; i++)
+            if (ps[i] && ps[i]->state == PROMISE_PENDING) pending++;
+        if (pending == 0 || (!all && pending < count)) return;
+        if (rt->microtask_head) continue;
+        int timers = 0;
+        if (rt->evloop)
+            for (int i = 0; i < rt->evloop->ntimers; i++)
+                if (rt->evloop->timers[i].active) timers++;
+        if (!timers) return;
+        evloop_run_once(rt->evloop, 10);
+    }
+}
+
+void async_poll(void) {
+    if (!g_async_rt) return;
+    async_drain_microtasks(g_async_rt);
+    if (g_async_rt->evloop) evloop_run_once(g_async_rt->evloop, 0);
+}
+
+int async_settle(Value *v, Value **out, Value **err) {
+    *out = *err = NULL;
+    if (VAL_TAG(v) != XS_MAP || !v->map) return 0;
+    if (value_is_promise(v)) {
+        XSPromise *p = value_to_promise(v);
+        if (!p) return 0;
+        settle_wait(g_async_rt, &p, 1, 1);
+        if (p->state == PROMISE_REJECTED)
+            *err = p->error ? value_incref(p->error) : value_incref(XS_NULL_VAL);
+        else
+            *out = p->result ? value_incref(p->result) : value_incref(XS_NULL_VAL);
+        return 1;
+    }
+    Value *status = map_get_lit(v->map, "_status");
+    if (!status || VAL_TAG(status) != XS_STR || map_get_lit(v->map, "_task_id")) return 0;
+    if (strcmp(status->s, "resolved") == 0 || strcmp(status->s, "done") == 0) {
+        Value *r = map_get_lit(v->map, "_result");
+        *out = value_incref(r ? r : XS_NULL_VAL);
+        return 1;
+    }
+    if (strcmp(status->s, "rejected") == 0 || strcmp(status->s, "error") == 0) {
+        Value *e = map_get_lit(v->map, "_error");
+        *err = value_incref(e ? e : XS_NULL_VAL);
+        return 1;
+    }
+    return 0;
+}
+
+/* what `resolve` and `reject` do when an executor calls them */
+void promise_settle_by_id(int id, int reject, Value *v) {
+    if (!g_async_rt) return;
+    for (int i = 0; i < g_async_rt->npromises; i++) {
+        XSPromise *p = g_async_rt->promises[i];
+        if (!p || p->id != id) continue;
+        if (reject) promise_reject(g_async_rt, p, v);
+        else if (p->state == PROMISE_PENDING) settle_child(g_async_rt, p, v, NULL);
+        return;
+    }
+}
+
+static Value *settle_fn(int id, const char *kind) {
+    Value *m = xs_map_new();
+    map_take(m->map, "_wrap_kind", xs_str(kind));
+    map_take(m->map, "_wrap_fn", value_incref(XS_NULL_VAL));
+    map_take(m->map, "_promise", xs_int(id));
+    return m;
+}
+
+/* Promise.new(fn(resolve, reject) { ... }) */
 static Value *native_promise_new(Interp *interp, Value **args, int argc) {
     g_async_interp = interp;
     AsyncRuntime *rt = ensure_runtime();
     XSPromise *p = promise_new(rt);
 
-    if (argc >= 1 && (VAL_TAG(args[0]) == XS_FUNC || VAL_TAG(args[0]) == XS_NATIVE)) {
-        /* executor pattern: fn(resolve, reject) */
-        Value *resolve_fn = xs_native(NULL);
-        Value *reject_fn = xs_native(NULL);
-        Value *exec_args[2] = { resolve_fn, reject_fn };
-        call_value(interp, args[0], exec_args, 2, "promise_executor");
-
-        /* for simplicity, resolve with the return value */
-        if (interp->cf.signal == 0 && interp->cf.value) {
-            promise_resolve(rt, p, interp->cf.value);
-        }
+    if (argc >= 1 && value_is_callable(args[0])) {
+        Value *exec_args[2] = { settle_fn(p->id, "promise_resolve"),
+                                settle_fn(p->id, "promise_reject") };
+        Value *err = NULL;
+        Value *r = call_value_catching(interp, args[0], exec_args, 2,
+                                       "promise_executor", &err);
+        value_decref(r);
+        value_decref(exec_args[0]);
+        value_decref(exec_args[1]);
+        if (err) { promise_reject(rt, p, err); value_decref(err); }
+        async_drain_microtasks(rt);
     }
 
     return promise_to_value(p);
@@ -696,7 +778,7 @@ static Value *native_promise_reject(Interp *interp, Value **args, int argc) {
 }
 
 static Value *native_promise_all(Interp *interp, Value **args, int argc) {
-    (void)interp;
+    g_async_interp = interp;
     AsyncRuntime *rt = ensure_runtime();
     if (argc < 1 || VAL_TAG(args[0]) != XS_ARRAY) return xs_null();
 
@@ -707,10 +789,11 @@ static Value *native_promise_all(Interp *interp, Value **args, int argc) {
         promises[i] = value_to_promise(args[0]->arr->items[i]);
         if (!promises[i]) {
             /* not a promise, wrap it */
-            promises[i] = promise_resolve_value(rt, args[0]->arr->items[i]);
+            promises[i] = promise_of(interp, rt, args[0]->arr->items[i]);
         }
     }
 
+    settle_wait(rt, promises, count, 1);
     XSPromise *result = promise_all(rt, promises, count);
     async_drain_microtasks(rt);
     free(promises);
@@ -718,7 +801,7 @@ static Value *native_promise_all(Interp *interp, Value **args, int argc) {
 }
 
 static Value *native_promise_race(Interp *interp, Value **args, int argc) {
-    (void)interp;
+    g_async_interp = interp;
     AsyncRuntime *rt = ensure_runtime();
     if (argc < 1 || VAL_TAG(args[0]) != XS_ARRAY) return xs_null();
 
@@ -728,9 +811,10 @@ static Value *native_promise_race(Interp *interp, Value **args, int argc) {
     for (int i = 0; i < count; i++) {
         promises[i] = value_to_promise(args[0]->arr->items[i]);
         if (!promises[i])
-            promises[i] = promise_resolve_value(rt, args[0]->arr->items[i]);
+            promises[i] = promise_of(interp, rt, args[0]->arr->items[i]);
     }
 
+    settle_wait(rt, promises, count, 0);
     XSPromise *result = promise_race(rt, promises, count);
     async_drain_microtasks(rt);
     free(promises);
@@ -738,7 +822,7 @@ static Value *native_promise_race(Interp *interp, Value **args, int argc) {
 }
 
 static Value *native_promise_any(Interp *interp, Value **args, int argc) {
-    (void)interp;
+    g_async_interp = interp;
     AsyncRuntime *rt = ensure_runtime();
     if (argc < 1 || VAL_TAG(args[0]) != XS_ARRAY) return xs_null();
 
@@ -748,9 +832,10 @@ static Value *native_promise_any(Interp *interp, Value **args, int argc) {
     for (int i = 0; i < count; i++) {
         promises[i] = value_to_promise(args[0]->arr->items[i]);
         if (!promises[i])
-            promises[i] = promise_resolve_value(rt, args[0]->arr->items[i]);
+            promises[i] = promise_of(interp, rt, args[0]->arr->items[i]);
     }
 
+    settle_wait(rt, promises, count, 1);
     XSPromise *result = promise_any(rt, promises, count);
     async_drain_microtasks(rt);
     free(promises);
@@ -758,7 +843,7 @@ static Value *native_promise_any(Interp *interp, Value **args, int argc) {
 }
 
 static Value *native_promise_all_settled(Interp *interp, Value **args, int argc) {
-    (void)interp;
+    g_async_interp = interp;
     AsyncRuntime *rt = ensure_runtime();
     if (argc < 1 || VAL_TAG(args[0]) != XS_ARRAY) return xs_null();
 
@@ -768,9 +853,10 @@ static Value *native_promise_all_settled(Interp *interp, Value **args, int argc)
     for (int i = 0; i < count; i++) {
         promises[i] = value_to_promise(args[0]->arr->items[i]);
         if (!promises[i])
-            promises[i] = promise_resolve_value(rt, args[0]->arr->items[i]);
+            promises[i] = promise_of(interp, rt, args[0]->arr->items[i]);
     }
 
+    settle_wait(rt, promises, count, 1);
     XSPromise *result = promise_all_settled(rt, promises, count);
     async_drain_microtasks(rt);
     free(promises);
@@ -795,6 +881,10 @@ static Value *native_async_timeout(Interp *interp, Value **args, int argc) {
     int ms = (VAL_TAG(args[1]) == XS_INT) ? (int)VAL_INT(args[1]) : 1000;
 
     XSPromise *result = async_timeout(rt, p, ms);
+    XSPromise *both[2] = { p, result };
+    settle_wait(rt, both, 2, 0);
+    if (p->state == PROMISE_RESOLVED) promise_resolve(rt, result, p->result);
+    else if (p->state == PROMISE_REJECTED) promise_reject(rt, result, p->error);
     return promise_to_value(result);
 }
 

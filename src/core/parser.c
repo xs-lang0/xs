@@ -157,6 +157,9 @@ void parser_init(Parser *p, TokenArray *ta, const char *filename) {
     p->no_arrow_lambda = 0;
     p->diag        = NULL;
     p->depth       = 0;
+    p->aliases     = NULL;
+    p->n_aliases   = 0;
+    p->n_labels    = 0;
     memset(&p->error, 0, sizeof(p->error));
 }
 
@@ -545,8 +548,10 @@ static Node *parse_postfix(Parser *p, Node *left);
 static Node *parse_primary(Parser *p);
 static void  skip_type(Parser *p);
 static TypeExpr *parse_type_expr(Parser *p);
+static const char *alias_target(Parser *p, const char *name);
 static ParamList parse_params(Parser *p);
 static Node *parse_handle(Parser *p);
+static Node *parse_pattern_alts(Parser *p);
 static Node *parse_effect_decl(Parser *p);
 static Node *parse_fn_decl(Parser *p, int is_pub, int is_async, int is_pure);
 static Node *parse_actor_decl(Parser *p);
@@ -620,6 +625,12 @@ static Node *parse_pattern(Parser *p) {
                                         : parse_pattern_at(p);
     p->depth--;
     return n;
+}
+
+static int is_loop_label(Parser *p, const char *name) {
+    for (int i = p->n_labels - 1; name && i >= 0; i--)
+        if (strcmp(p->labels[i], name) == 0) return 1;
+    return 0;
 }
 
 static TypeExpr *parse_type_expr(Parser *p) {
@@ -825,6 +836,15 @@ static Node *parse_string_literal(Parser *p, Token *tok) {
 static Node *parse_primary(Parser *p) {
     Token *tok = pp_peek(p, 0);
     Span span = tok->span;
+
+    /* as statements panic and assert have their own forms; called anywhere
+       else they're functions like any other */
+    if ((tok->kind == TK_PANIC || tok->kind == TK_ASSERT) && pp_peek(p, 1)->kind == TK_LPAREN) {
+        Node *n = node_new(NODE_IDENT, span);
+        n->ident.name = xs_strdup(tok->kind == TK_PANIC ? "panic" : "assert");
+        pp_advance(p);
+        return n;
+    }
 
     switch (tok->kind) {
     case TK_INT: {
@@ -1382,7 +1402,9 @@ static Node *parse_primary(Parser *p) {
                into string keys. lets you put `handle:` / `fn:` /
                `type:` on a config map without quoting. */
             is_map = 1;
-        } else if (!is_map && t1->kind == TK_STRING && t2->kind == TK_COLON) {
+        } else if (!is_map && t2->kind == TK_COLON &&
+                   (t1->kind == TK_STRING || t1->kind == TK_INT || t1->kind == TK_FLOAT ||
+                    t1->kind == TK_BOOL)) {
             is_map = 1;
         } else if (!is_map && (t1->kind == TK_DOTDOT || t1->kind == TK_DOTDOTDOT)) {
             is_map = 1; /* spread in map: {...base, ...} */
@@ -1952,10 +1974,12 @@ static Node *parse_prefix_at(Parser *p) {
         #define BREAK_ENDS(t) ((t)->kind == TK_SEMICOLON || (t)->kind == TK_RBRACE || \
                                (t)->kind == TK_EOF || (t)->kind == TK_COMMA || \
                                (t)->kind == TK_RPAREN || (t)->kind == TK_RBRACKET)
-        /* 'break label': if next is an ident followed by statement boundary */
+        /* `break name`: the loop around here with that label, if there is
+           one; otherwise name is a value like any other */
         if (next->kind == TK_IDENT && next->span.line == bline) {
             Token *after = pp_peek(p, 1);
-            if (BREAK_ENDS(after) || after->span.line > next->span.line) {
+            if (is_loop_label(p, next->sval) &&
+                (BREAK_ENDS(after) || after->span.line > next->span.line)) {
                 lbl = xs_strdup(next->sval ? next->sval : "");
                 pp_advance(p);
                 next = pp_peek(p, 0);
@@ -2223,7 +2247,7 @@ static Node *parse_expr_at(Parser *p, int min_prec) {
             Token *tn = pp_peek(p, 0);
             if (tn->kind == TK_IDENT || (tn->kind >= TK_IF && tn->kind <= TK_PANIC))
                 pp_advance(p);
-            n->cast.type_name = xs_strdup(tn->sval ? tn->sval : "?");
+            n->cast.type_name = xs_strdup(tn->sval ? alias_target(p, tn->sval) : "?");
             left = n; continue;
         }
 
@@ -2234,7 +2258,7 @@ static Node *parse_expr_at(Parser *p, int min_prec) {
             if (tn->kind == TK_IDENT || tn->kind == TK_NULL ||
                 tn->kind == TK_FN ||
                 (tn->kind >= TK_IF && tn->kind <= TK_PANIC)) {
-                type_name = tn->sval ? tn->sval : (tn->kind == TK_NULL ? "null" : "?");
+                type_name = tn->sval ? alias_target(p, tn->sval) : (tn->kind == TK_NULL ? "null" : "?");
                 pp_advance(p);
             }
             Node *n = node_new(NODE_BINOP, opspan);
@@ -2564,7 +2588,7 @@ static Node *parse_pattern_at(Parser *p) {
                 }
                 Node *sub = NULL;
                 if (pp_match(p, TK_COLON)) {
-                    sub = parse_pattern(p);
+                    sub = parse_pattern_alts(p);
                 } else {
                     /* shorthand: `name` matches key "name" and binds to local name */
                     Node *id = node_new(NODE_PAT_IDENT, kt->span);
@@ -2640,7 +2664,7 @@ static Node *parse_pattern_at(Parser *p) {
             if (pp_match(p, TK_LPAREN)) {
                 NodeList args = nodelist_new();
                 while (!pp_check2(p, TK_RPAREN, TK_EOF)) {
-                    Node *sub = parse_pattern(p);
+                    Node *sub = parse_pattern_alts(p);
                     if (sub) nodelist_push(&args, sub);
                     if (!pp_match(p, TK_COMMA)) break;
                 }
@@ -2692,7 +2716,7 @@ static Node *parse_pattern_at(Parser *p) {
             if (pp_match(p, TK_LPAREN)) {
                 NodeList args = nodelist_new();
                 while (!pp_check2(p, TK_RPAREN, TK_EOF)) {
-                    Node *sub = parse_pattern(p);
+                    Node *sub = parse_pattern_alts(p);
                     if (sub) nodelist_push(&args, sub);
                     if (!pp_match(p, TK_COMMA)) break;
                 }
@@ -2716,7 +2740,7 @@ static Node *parse_pattern_at(Parser *p) {
                     char *fn_name = xs_strdup(fn->sval ? fn->sval : "");
                     Node *sub = NULL;
                     Node *def = NULL;
-                    if (pp_match(p, TK_COLON)) sub = parse_pattern(p);
+                    if (pp_match(p, TK_COLON)) sub = parse_pattern_alts(p);
                     if (pp_match(p, TK_ASSIGN)) def = parse_expr(p, 0);
                     nodepairlist_push(&fields, fn_name, sub);
                     nodelist_push(&defaults, def);
@@ -2743,7 +2767,7 @@ static Node *parse_pattern_at(Parser *p) {
             pp_advance(p);
             NodeList args = nodelist_new();
             while (!pp_check2(p, TK_RPAREN, TK_EOF)) {
-                Node *sub = parse_pattern(p);
+                Node *sub = parse_pattern_alts(p);
                 if (sub) nodelist_push(&args, sub);
                 if (!pp_match(p, TK_COMMA)) break;
             }
@@ -2768,7 +2792,7 @@ static Node *parse_pattern_at(Parser *p) {
                 char *fn_name = xs_strdup(fn->sval ? fn->sval : "");
                 Node *sub = NULL;
                 Node *def = NULL;
-                if (pp_match(p, TK_COLON)) sub = parse_pattern(p);
+                if (pp_match(p, TK_COLON)) sub = parse_pattern_alts(p);
                 if (pp_match(p, TK_ASSIGN)) def = parse_expr(p, 0);
                 nodepairlist_push(&fields, fn_name, sub);
                 nodelist_push(&defaults, def);
@@ -2949,11 +2973,18 @@ static Node *parse_pattern_at(Parser *p) {
         pp_advance(p);
         NodeList elems = nodelist_new();
         while (!pp_check2(p, TK_RPAREN, TK_EOF)) {
-            Node *sub = parse_pattern(p);
+            Node *sub = parse_pattern_alts(p);
             if (sub) nodelist_push(&elems, sub);
             if (!pp_match(p, TK_COMMA)) break;
         }
         pp_expect(p, TK_RPAREN, "expected ')'");
+        /* (a | b): parentheses around a choice, not a tuple of one */
+        if (elems.len == 1 && VAL_TAG(elems.items[0]) == NODE_PAT_OR) {
+            Node *only = elems.items[0];
+            elems.len = 0;
+            nodelist_free(&elems);
+            return only;
+        }
         Node *n = node_new(NODE_PAT_TUPLE, span);
         n->pat_tuple.elems = elems;
         return n;
@@ -2972,10 +3003,12 @@ static Node *parse_pattern_at(Parser *p) {
                 if (pp_peek(p, 0)->kind == TK_IDENT) {
                     Token *rn = pp_advance(p);
                     rest = xs_strdup(rn->sval ? rn->sval : "");
+                } else {
+                    rest = xs_strdup("_");   /* `..` on its own: any more */
                 }
                 break;
             }
-            Node *sub = parse_pattern(p);
+            Node *sub = parse_pattern_alts(p);
             if (sub) nodelist_push(&elems, sub);
             if (!pp_match(p, TK_COMMA)) break;
         }
@@ -3000,7 +3033,7 @@ static Node *parse_pattern_at(Parser *p) {
             char *fn_name = xs_strdup(fn->sval ? fn->sval : "");
             Node *sub = NULL;
             Node *def = NULL;
-            if (pp_match(p, TK_COLON)) sub = parse_pattern(p);
+            if (pp_match(p, TK_COLON)) sub = parse_pattern_alts(p);
             if (pp_match(p, TK_ASSIGN)) def = parse_expr(p, 0);
             nodepairlist_push(&fields, fn_name, sub);
             nodelist_push(&defaults, def); /* NULL if no default */
@@ -3129,17 +3162,7 @@ static Node *parse_match(Parser *p) {
         skip_semis(p);
         if (pp_check2(p, TK_RBRACE, TK_EOF)) break;
 
-        Node *pat = parse_pattern(p);
-
-        /* Or-pattern: pat | pat */
-        while (pp_check(p, TK_PIPE)) {
-            pp_advance(p);
-            Node *right = parse_pattern(p);
-            Node *or_n = node_new(NODE_PAT_OR, pat->span);
-            or_n->pat_or.left  = pat;
-            or_n->pat_or.right = right;
-            pat = or_n;
-        }
+        Node *pat = parse_pattern_alts(p);
 
         Node *guard = NULL;
         if (pp_check(p, TK_IF)) {
@@ -3188,6 +3211,18 @@ Node *parser_parse_while(Parser *p) { return parse_while(p); }
 Node *parser_parse_match(Parser *p) { return parse_match(p); }
 Node *parser_parse_fn_decl(Parser *p, int is_pub, int is_async, int is_pure) {
     return parse_fn_decl(p, is_pub, is_async, is_pure);
+}
+
+/* pat | pat | ... */
+static Node *parse_pattern_alts(Parser *p) {
+    Node *pat = parse_pattern(p);
+    while (pat && pp_match(p, TK_PIPE)) {
+        Node *or_n = node_new(NODE_PAT_OR, pat->span);
+        or_n->pat_or.left  = pat;
+        or_n->pat_or.right = parse_pattern(p);
+        pat = or_n;
+    }
+    return pat;
 }
 
 static Node *parse_try(Parser *p) {
@@ -3286,11 +3321,10 @@ static void skip_type(Parser *p) {
     }
 }
 
-/* like skip_type but captures text */
-static char *capture_type_text(Parser *p) {
+/* like skip_type but captures text, up to token `end` when it's known */
+static char *capture_type_text(Parser *p, int end) {
     int start = p->pos;
-    skip_type(p);
-    int end = p->pos;
+    if (end < 0) { skip_type(p); end = p->pos; }
     if (end <= start) return xs_strdup("?");
     /* Build string from tokens between start..end */
     int buflen = 0;
@@ -3305,6 +3339,43 @@ static char *capture_type_text(Parser *p) {
     }
     if (buf[0] == '\0') { free(buf); return xs_strdup("?"); }
     return buf;
+}
+
+static struct TypeAlias *find_alias(Parser *p, const char *name) {
+    for (int i = 0; name && i < p->n_aliases; i++)
+        if (strcmp(p->aliases[i].name, name) == 0) return &p->aliases[i];
+    return NULL;
+}
+
+/* Note every `type Name = ...` before parsing, so an alias can be used
+   above the line that declares it. */
+static void collect_aliases(Parser *p) {
+    for (int i = 0; i + 2 < p->ntokens; i++) {
+        if (p->tokens[i].kind != TK_TYPE || p->tokens[i + 1].kind != TK_IDENT) continue;
+        int at = i + 2;
+        if (p->tokens[at].kind == TK_LT)
+            while (at < p->ntokens - 1 && p->tokens[at++].kind != TK_GT) ;
+        if (at >= p->ntokens - 1 || p->tokens[at].kind != TK_ASSIGN) continue;
+        const char *name = p->tokens[i + 1].sval;
+        if (!name || find_alias(p, name)) continue;
+        p->aliases = xs_realloc(p->aliases, sizeof *p->aliases * (size_t)(p->n_aliases + 1));
+        p->aliases[p->n_aliases++] = (struct TypeAlias){ name, at + 1, 0 };
+    }
+}
+
+/* The name after `is` or `as`: through an alias, the type it stands for */
+static const char *alias_target(Parser *p, const char *name) {
+    for (int hops = 0; hops < 16; hops++) {
+        struct TypeAlias *a = find_alias(p, name);
+        if (!a) break;
+        Token *t = &p->tokens[a->body];
+        if (t->kind == TK_IDENT && t->sval) name = t->sval;
+        else if (t->kind == TK_LBRACKET) return "array";
+        else if (t->kind == TK_LPAREN)   return "tuple";
+        else if (t->kind == TK_FN)       return "fn";
+        else break;
+    }
+    return name;
 }
 
 static TypeExpr *parse_type_expr_at(Parser *p) {
@@ -3380,6 +3451,24 @@ static TypeExpr *parse_type_expr_at(Parser *p) {
             }
             pp_match(p, TK_GT);
             te->args = args; te->nargs = n;
+        }
+        struct TypeAlias *a = find_alias(p, te->name);
+        if (a) {
+            Span sp = te->span;
+            typeexpr_free(te);
+            if (a->busy) {
+                /* a type made of itself: no checking past the first level */
+                te = xs_calloc(1, sizeof *te);
+                te->kind = TEXPR_INFER;
+            } else {
+                int back = p->pos;
+                a->busy = 1;
+                p->pos = a->body;
+                te = parse_type_expr(p);
+                p->pos = back;
+                a->busy = 0;
+            }
+            te->span = sp;
         }
     } else {
         te->kind = TEXPR_INFER; pp_advance(p); /* fallback */
@@ -3814,7 +3903,7 @@ static Node *parse_enum_decl(Parser *p) {
             /* tuple variant: parse each field type */
             while (!pp_check2(p, TK_RPAREN, TK_EOF)) {
                 Token *ft = pp_peek(p, 0);
-                char *type_text = capture_type_text(p);
+                char *type_text = capture_type_text(p, -1);
                 /* Store field type as an identifier node with the type name */
                 Node *field_node = node_new(NODE_IDENT, ft->span);
                 field_node->ident.name = type_text;
@@ -4260,7 +4349,8 @@ static Node *parse_stmt(Parser *p) {
         synchronize(p);
         return NULL;
     }
-    while (pp_check(p, TK_ASYNC)) { pp_advance(p); is_async=1; }
+    /* `async.sleep(1)` is the module, not a modifier */
+    while (pp_check(p, TK_ASYNC) && pp_peek(p, 1)->kind != TK_DOT) { pp_advance(p); is_async=1; }
     while (pp_check(p, TK_STATIC) || pp_check(p, TK_MUT)) pp_advance(p);
     /* skip #[...] attributes, detect #[test], #[deprecated("msg")], #[derive(...)] */
     int fn_is_test = 0;
@@ -4783,7 +4873,13 @@ static Node *parse_stmt(Parser *p) {
             }
         }
         pp_expect(p, TK_ASSIGN, "expected '='");
-        char *target = capture_type_text(p);
+        int from = p->pos;
+        typeexpr_free(parse_type_expr(p));
+        while (pp_match(p, TK_PIPE)) typeexpr_free(parse_type_expr(p));
+        int to = p->pos;
+        p->pos = from;
+        char *target = capture_type_text(p, to);
+        p->pos = to;
         pp_match(p, TK_SEMICOLON);
         Node *n = node_new(NODE_TYPE_ALIAS, name_tok->span);
         n->type_alias.name   = xs_strdup(name_tok->sval ? name_tok->sval : "");
@@ -5107,9 +5203,12 @@ static Node *parse_stmt(Parser *p) {
             pp_advance(p); /* consume ident */
             pp_advance(p); /* consume : */
             Node *loop_node = NULL;
+            int named = p->n_labels < 32;
+            if (named) p->labels[p->n_labels++] = label;
             if (pp_peek(p,0)->kind == TK_FOR)   loop_node = parse_for(p);
             else if (pp_peek(p,0)->kind == TK_WHILE) loop_node = parse_while(p);
             else                                  loop_node = parse_loop_expr(p);
+            if (named) p->n_labels--;
             if (loop_node) {
                 if (VAL_TAG(loop_node) == NODE_FOR)   loop_node->for_loop.label = label;
                 else if (VAL_TAG(loop_node) == NODE_WHILE) loop_node->while_loop.label = label;
@@ -5209,6 +5308,7 @@ static Node *parse_stmt(Parser *p) {
 Node *parser_parse(Parser *p) {
     Span span = pp_peek(p, 0)->span;
     NodeList stmts = nodelist_new();
+    collect_aliases(p);
 
     while (!pp_at_end(p)) {
         if (p->error_count >= p->max_errors) break;
@@ -5218,6 +5318,9 @@ Node *parser_parse(Parser *p) {
         Node *stmt = parse_stmt(p);
         if (stmt) nodelist_push(&stmts, stmt);
     }
+    free(p->aliases);
+    p->aliases = NULL;
+    p->n_aliases = 0;
 
     return program_new(stmts, span);
 }

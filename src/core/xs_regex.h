@@ -51,13 +51,14 @@ typedef struct xr_node {
     xr_cclass_t cc;      /* for XR_CCLASS */
     struct xr_node *out1;
     struct xr_node *out2;
+    struct xr_node *prev;  /* the one allocated before, for freeing */
+    int mark;              /* last closure that went through it */
 } xr_node;
 
 /* compiled regex */
 typedef struct {
-    xr_node *nodes;     /* array of nodes */
+    xr_node *nodes;     /* the newest; the rest hang off ->prev */
     int nnodes;
-    int cap;
     xr_node *start;     /* entry node */
     int nsub;           /* number of capture groups */
     int flags;
@@ -74,16 +75,15 @@ typedef struct {
     int nsub;           /* capture group counter */
     xr_node *nodes;
     int nnodes;
-    int cap;
 } xr_parse_t;
 
 static xr_node *xr_alloc(xr_parse_t *p) {
-    if (p->nnodes >= p->cap) {
-        p->cap = p->cap ? p->cap * 2 : 64;
-        p->nodes = (xr_node*)realloc(p->nodes, (size_t)p->cap * sizeof(xr_node));
-    }
-    xr_node *n = &p->nodes[p->nnodes++];
-    memset(n, 0, sizeof(*n));
+    /* one by one: they point at each other, so they can't move */
+    xr_node *n = (xr_node*)calloc(1, sizeof(xr_node));
+    if (!n) abort();
+    n->prev = p->nodes;
+    p->nodes = n;
+    p->nnodes++;
     return n;
 }
 
@@ -254,11 +254,69 @@ static xr_node *xr_parse_atom(xr_parse_t *p) {
     return n;
 }
 
+/* {n} {n,} or {n,m} at s: its length, or 0 when it's just a brace.
+   mx is -1 when there's no upper limit. */
+static int xr_braces(const char *s, int *mn, int *mx) {
+    int i = 1, v[2] = { 0, 0 };
+    for (int k = 0; k < 2; k++) {
+        int digits = 0;
+        for (; s[i] >= '0' && s[i] <= '9'; i++, digits++)
+            if (v[k] < 1000) v[k] = v[k] * 10 + (s[i] - '0');
+        if (k == 0 && !digits) return 0;
+        if (k == 0 && s[i] == '}') { *mn = *mx = v[0]; return i + 1; }
+        if (k == 0 && s[i++] != ',') return 0;
+        if (k == 1 && s[i] != '}') return 0;
+        if (k == 1) { *mn = v[0]; *mx = digits ? v[1] : -1; }
+    }
+    return i + 1;
+}
+
+static xr_node *xr_split(xr_parse_t *p, xr_node *atom) {
+    xr_node *sp = xr_alloc(p);
+    sp->type = XR_SPLIT;
+    sp->out1 = atom;
+    return sp;
+}
+
+/* atom{mn,mx}: that many copies in a row, each read from the pattern
+   again, the ones past mn skippable */
+static xr_node *xr_repeat(xr_parse_t *p, xr_node *atom, int from, int subs,
+                          int mn, int mx, int after) {
+    xr_node *first = NULL, *last = NULL;
+    int n = mx < 0 ? mn + 1 : mx;
+    if (n > 1000) n = 1000;
+    for (int i = 0; i < n; i++) {
+        if (i > 0) {
+            p->pos = from;
+            p->nsub = subs;
+            atom = xr_parse_atom(p);
+        }
+        xr_node *q = atom;
+        if (i >= mn) {
+            q = xr_split(p, atom);
+            if (mx < 0) xr_do_patch(atom, q);
+        }
+        if (first) xr_do_patch(last, q);
+        else first = q;
+        last = q;
+    }
+    p->pos = after;
+    if (first) return first;
+    /* {0}: nothing, but something has to stand there */
+    first = xr_alloc(p);
+    first->type = XR_JMP;
+    return first;
+}
+
 static xr_node *xr_parse_quant(xr_parse_t *p) {
+    int from = p->pos, subs = p->nsub;
     xr_node *atom = xr_parse_atom(p);
     if (!atom) return NULL;
 
     int c = xr_peek(p);
+    int mn, mx, len;
+    if (c == '{' && (len = xr_braces(p->src + p->pos, &mn, &mx)) > 0)
+        return xr_repeat(p, atom, from, subs, mn, mx, p->pos + len);
     if (c == '*') {
         xr_next(p);
         /* split -> atom -> (loop back to split), or skip */
@@ -340,7 +398,8 @@ static void xr_tlist_free(xr_tlist *l) { free(l->threads); }
 static void xr_tlist_add_ex(xr_tlist *l, xr_node *node, const int *saved,
                             int nsub, int *gen, int curgen,
                             const char *str, int sp, int slen) {
-    if (!node) return;
+    if (!node || node->mark == gen[1]) return;
+    node->mark = gen[1];   /* a second way here can't match anything new */
     /* epsilon closure */
     switch (node->type) {
     case XR_JMP:
@@ -379,7 +438,7 @@ static void xr_tlist_add_ex(xr_tlist *l, xr_node *node, const int *saved,
 }
 
 static int xr_run_nfa(xr_node *start, const char *str, int pos, int nsub,
-                       int *best_saved, int slen) {
+                       int *best_saved, int slen, int *marks) {
     xr_tlist cur, nxt;
     xr_tlist_init(&cur);
     xr_tlist_init(&nxt);
@@ -391,11 +450,13 @@ static int xr_run_nfa(xr_node *start, const char *str, int pos, int nsub,
     int matched = 0;
 
     gen_arr[0] = pos;
+    gen_arr[1] = ++*marks;
     xr_tlist_add_ex(&cur, start, saved, nsub, gen_arr, 0, str, pos, slen);
 
     for (int sp = pos; ; sp++) {
         int ch = (sp < slen) ? (unsigned char)str[sp] : -1;
         nxt.n = 0;
+        gen_arr[1] = ++*marks;
 
         for (int i = 0; i < cur.n; i++) {
             xr_thread *t = &cur.threads[i];
@@ -474,6 +535,7 @@ static inline int regcomp(regex_t *preg, const char *pattern, int cflags) {
     save0_end->type = XR_SAVE;
     save0_end->sub = 1;
 
+    /* last, so preg->nodes: regexec counts its marks in match->ch */
     xr_node *match = xr_alloc(&ps);
     match->type = XR_MATCH;
 
@@ -488,7 +550,6 @@ static inline int regcomp(regex_t *preg, const char *pattern, int cflags) {
 
     preg->nodes = ps.nodes;
     preg->nnodes = ps.nnodes;
-    preg->cap = ps.cap;
     preg->start = save0_start;
     preg->nsub = ps.nsub - 1; /* POSIX: nsub = number of sub-groups, not counting group 0 */
     return 0;
@@ -502,7 +563,7 @@ static inline int regexec(const regex_t *preg, const char *string,
 
     for (int pos = 0; pos <= slen; pos++) {
         for (int i = 0; i < XR_MAX_SUB; i++) best[i] = -1;
-        if (xr_run_nfa(preg->start, string, pos, preg->nsub, best, slen)) {
+        if (xr_run_nfa(preg->start, string, pos, preg->nsub, best, slen, &preg->nodes->ch)) {
             if (pmatch && nmatch > 0) {
                 for (size_t i = 0; i < nmatch; i++) {
                     if (i * 2 + 1 < XR_MAX_SUB && best[i*2] >= 0) {
@@ -521,10 +582,12 @@ static inline int regexec(const regex_t *preg, const char *string,
 }
 
 static inline void regfree(regex_t *preg) {
-    free(preg->nodes);
-    preg->nodes = NULL;
+    while (preg->nodes) {
+        xr_node *n = preg->nodes;
+        preg->nodes = n->prev;
+        free(n);
+    }
     preg->nnodes = 0;
-    preg->cap = 0;
 }
 
 #endif /* XS_REGEX_H */

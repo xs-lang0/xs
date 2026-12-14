@@ -334,6 +334,50 @@ static void compile_node(Compiler *c, Node *n, int want_value);
    Consumes the value. Recurses into nested tuple / slice / struct
    patterns so `let ((x, y), z) = ((10, 20), 30)` actually fills
    x, y, z and not just z. */
+static void compile_name_load(Compiler *c, const char *name);
+
+static int has_spread_arg(NodeList *args) {
+    for (int i = 0; i < args->len; i++)
+        if (args->items[i] && VAL_TAG(args->items[i]) == NODE_SPREAD) return 1;
+    return 0;
+}
+
+/* obj.m(a, k: 5) and obj.m(...a): the runtime helper lines the arguments up with m's
+   parameters, which aren't known here */
+static void compile_method_kw(Compiler *c, Node *n) {
+    int slot = local_add_hidden(c), skip = -1;
+    compile_node(c, n->method_call.obj, 1);
+    emit_a(c, OP_STORE_LOCAL, slot);
+    if (n->method_call.optional) {
+        emit_a(c, OP_LOAD_LOCAL, slot);
+        emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+        emit(c, MAKE_A(OP_EQ, 0, 0));
+        skip = emit_jump(c, OP_JUMP_IF_TRUE);
+    }
+    compile_name_load(c, "__xs_method_kw");
+    emit_a(c, OP_LOAD_LOCAL, slot);
+    emit_const(c, xs_str(n->method_call.method));
+    /* as an array literal, which also takes ...spread */
+    Node *pos = node_new(NODE_LIT_ARRAY, n->span);
+    pos->lit_array.elems = n->method_call.args;
+    compile_node(c, pos, 1);
+    pos->lit_array.elems = nodelist_new();
+    node_free(pos);
+    NodePairList *kw = &n->method_call.kwargs;
+    for (int i = 0; i < kw->len; i++) {
+        emit_const(c, xs_str(kw->items[i].key ? kw->items[i].key : ""));
+        compile_node(c, kw->items[i].val, 1);
+    }
+    emit(c, MAKE_B(OP_MAKE_ARRAY, 0, 0, (uint8_t)(unsigned)(kw->len * 2)));
+    emit(c, MAKE_B(OP_CALL, 0, 0, 4));
+    if (skip >= 0) {
+        int end = emit_jump(c, OP_JUMP);
+        patch_jump(c, skip);
+        emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+        patch_jump(c, end);
+    }
+}
+
 static void compile_let_pat(Compiler *c, Node *pat) {
     if (!pat || VAL_TAG(pat) == NODE_PAT_WILD) {
         emit(c, MAKE_A(OP_POP, 0, 0));
@@ -419,137 +463,266 @@ static void compile_let_pat(Compiler *c, Node *pat) {
     emit(c, MAKE_A(OP_POP, 0, 0));
 }
 
-static void compile_tuple_pattern_at(Compiler *c, Node *pat, int val_slot,
-                                     int *fail_jumps, int *n_fail, int max_fails);
-static void compile_map_pattern_at(Compiler *c, Node *pat, int val_slot,
-                                    int *fail_jumps, int *n_fail, int max_fails);
-static void compile_struct_pattern_at(Compiler *c, Node *pat, int val_slot,
-                                      int *fail_jumps, int *n_fail, int max_fails);
+/* Match patterns. Each one tests the value in a local slot: a failed
+   test jumps to whatever comes after the arm, names are bound on the
+   way. Alternatives of an or-pattern bind the same names, so a name
+   gets one slot per arm however often it's bound. */
+typedef struct {
+    int  *fails;
+    int   n_fails, cap_fails;
+    int   names_from;      /* locals added since are this arm's */
+} ArmPat;
 
-/* Dispatch a sub-pattern when the value is already on top of stack. */
-static void compile_sub_pattern_tos(Compiler *c, Node *sub,
-                                     int *fail_jumps, int *n_fail, int max_fails) {
-    if (!sub) {
+static void pat_fail_if(Compiler *c, ArmPat *ap, Opcode jump) {
+    if (ap->n_fails == ap->cap_fails) {
+        ap->cap_fails = ap->cap_fails ? ap->cap_fails * 2 : 16;
+        ap->fails = xs_realloc(ap->fails, (size_t)ap->cap_fails * sizeof(int));
+    }
+    ap->fails[ap->n_fails++] = emit_jump(c, jump);
+}
+
+static void pat_patch_fails(Compiler *c, ArmPat *ap, int from) {
+    for (int i = from; i < ap->n_fails; i++) patch_jump(c, ap->fails[i]);
+    ap->n_fails = from;
+}
+
+static int pat_name_slot(Compiler *c, ArmPat *ap, const char *name) {
+    CompilerScope *s = c->current;
+    for (int i = ap->names_from; i < s->n_locals; i++)
+        if (strcmp(s->locals[i].name, name) == 0) return s->locals[i].slot;
+    return local_add(s, name);
+}
+
+static void emit_pat_lit(Compiler *c, Node *pat) {
+    switch (pat->pat_lit.tag) {
+    case 0: emit_const(c, xs_int(pat->pat_lit.ival));   break;
+    case 1: emit_const(c, xs_float(pat->pat_lit.fval)); break;
+    case 2: emit_const(c, xs_str(pat->pat_lit.sval));   break;
+    case 3: emit(c, MAKE_A(pat->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
+    default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
+    }
+}
+
+static void pat_need_type(Compiler *c, ArmPat *ap, int slot, const char *type) {
+    emit_a(c, OP_LOAD_LOCAL, slot);
+    emit_const(c, xs_str(type));
+    emit(c, MAKE_A(OP_IS, 0, 0));
+    pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
+}
+
+static void compile_pat(Compiler *c, Node *pat, int slot, ArmPat *ap);
+
+/* the value to test is on top of the stack; takes it */
+static void compile_pat_tos(Compiler *c, Node *sub, ArmPat *ap) {
+    if (!sub || VAL_TAG(sub) == NODE_PAT_WILD) {
         emit(c, MAKE_A(OP_POP, 0, 0));
+    } else if (VAL_TAG(sub) == NODE_PAT_IDENT) {
+        emit_a(c, OP_STORE_LOCAL, pat_name_slot(c, ap, sub->pat_ident.name));
+    } else if (VAL_TAG(sub) == NODE_PAT_LIT) {
+        emit_pat_lit(c, sub);
+        emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
+        pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
+    } else {
+        int slot = local_add_hidden(c);
+        emit_a(c, OP_STORE_LOCAL, slot);
+        compile_pat(c, sub, slot, ap);
+    }
+}
+
+static void compile_pat(Compiler *c, Node *pat, int slot, ArmPat *ap) {
+    if (!pat) return;
+    switch (VAL_TAG(pat)) {
+    case NODE_PAT_WILD:
+        return;
+    case NODE_PAT_IDENT:
+        if (!pat->pat_ident.name) return;
+        /* fall through */
+    case NODE_PAT_LIT:
+        emit_a(c, OP_LOAD_LOCAL, slot);
+        compile_pat_tos(c, pat, ap);
+        return;
+
+    case NODE_PAT_RANGE: case NODE_RANGE: {
+        int pr = VAL_TAG(pat) == NODE_PAT_RANGE;
+        Node *start = pr ? pat->pat_range.start : pat->range.start;
+        Node *end   = pr ? pat->pat_range.end   : pat->range.end;
+        int   incl  = pr ? pat->pat_range.inclusive : pat->range.inclusive;
+        emit_a(c, OP_LOAD_LOCAL, slot);
+        if (start) compile_node(c, start, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+        if (end)   compile_node(c, end, 1);   else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+        emit(c, MAKE_A(OP_IN_RANGE, incl, 0));
+        pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
         return;
     }
-    if (VAL_TAG(sub) == NODE_PAT_IDENT) {
-        int slot = local_add(c->current, sub->pat_ident.name);
-        emit_a(c, OP_STORE_LOCAL, slot);
-    } else if (VAL_TAG(sub) == NODE_PAT_WILD) {
-        emit(c, MAKE_A(OP_POP, 0, 0));
-    } else if (VAL_TAG(sub) == NODE_PAT_LIT) {
-        switch (sub->pat_lit.tag) {
-        case 0: emit_const(c, xs_int(sub->pat_lit.ival)); break;
-        case 1: emit_const(c, xs_float(sub->pat_lit.fval)); break;
-        case 2: emit_const(c, xs_str(sub->pat_lit.sval)); break;
-        case 3: emit(c, MAKE_A(sub->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
-        default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
+
+    case NODE_PAT_CAPTURE:
+        compile_pat(c, pat->pat_capture.pattern, slot, ap);
+        if (pat->pat_capture.name) {
+            emit_a(c, OP_LOAD_LOCAL, slot);
+            emit_a(c, OP_STORE_LOCAL, pat_name_slot(c, ap, pat->pat_capture.name));
         }
-        emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
-        if (*n_fail < max_fails)
-            fail_jumps[(*n_fail)++] = emit_jump(c, OP_JUMP_IF_FALSE);
-    } else if (VAL_TAG(sub) == NODE_PAT_TUPLE) {
-        int slot = local_add_hidden(c);
-        emit_a(c, OP_STORE_LOCAL, slot);
-        compile_tuple_pattern_at(c, sub, slot, fail_jumps, n_fail, max_fails);
-    } else if (VAL_TAG(sub) == NODE_PAT_MAP) {
-        int slot = local_add_hidden(c);
-        emit_a(c, OP_STORE_LOCAL, slot);
-        compile_map_pattern_at(c, sub, slot, fail_jumps, n_fail, max_fails);
-    } else if (VAL_TAG(sub) == NODE_PAT_STRUCT) {
-        int slot = local_add_hidden(c);
-        emit_a(c, OP_STORE_LOCAL, slot);
-        compile_struct_pattern_at(c, sub, slot, fail_jumps, n_fail, max_fails);
-    } else {
-        emit(c, MAKE_A(OP_POP, 0, 0));
-    }
-}
+        return;
 
-/* Compile a struct pattern against the value stored in val_slot.
-   Appends any jumps that must be patched to the fail target to
-   fail_jumps. Recursive so nested struct / tuple / map patterns
-   inside fields actually compare and bind. */
-static void compile_struct_pattern_at(Compiler *c, Node *pat, int val_slot,
-                                      int *fail_jumps, int *n_fail, int max_fails) {
-    /* Type guard: a named pattern like `Circle { ... }` must only fire
-       on a value whose type matches. Without this, fields silently
-       resolve to null on the wrong shape and the arm fires anyway. */
-    if (pat->pat_struct.path) {
-        emit_a(c, OP_LOAD_LOCAL, val_slot);
-        emit_const(c, xs_str(pat->pat_struct.path));
-        emit(c, MAKE_A(OP_IS, 0, 0));
-        if (*n_fail < max_fails)
-            fail_jumps[(*n_fail)++] = emit_jump(c, OP_JUMP_IF_FALSE);
-    }
-    for (int fi = 0; fi < pat->pat_struct.fields.len; fi++) {
-        const char *fname = pat->pat_struct.fields.items[fi].key;
-        Node *fpat = pat->pat_struct.fields.items[fi].val;
-        emit_a(c, OP_LOAD_LOCAL, val_slot);
-        int fi_idx = emit_global_name(c, fname);
-        emit_a(c, OP_LOAD_FIELD, fi_idx);
-        if (!fpat) {
-            int slot = local_add(c->current, fname);
-            emit_a(c, OP_STORE_LOCAL, slot);
-        } else {
-            compile_sub_pattern_tos(c, fpat, fail_jumps, n_fail, max_fails);
+    case NODE_PAT_GUARD:
+        compile_pat(c, pat->pat_guard.pattern, slot, ap);
+        if (pat->pat_guard.guard) {
+            compile_node(c, pat->pat_guard.guard, 1);
+            pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
         }
+        return;
+
+    case NODE_PAT_EXPR:
+        emit_a(c, OP_LOAD_LOCAL, slot);
+        compile_node(c, pat->pat_expr.expr, 1);
+        emit(c, MAKE_A(OP_EQ, 0, 0));
+        pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
+        return;
+
+    case NODE_PAT_OR: {
+        /* left; if it fails, right. Only right's failures are the arm's. */
+        int from = ap->n_fails;
+        compile_pat(c, pat->pat_or.left, slot, ap);
+        if (ap->n_fails == from) return;   /* left always matches */
+        int hit = emit_jump(c, OP_JUMP);
+        pat_patch_fails(c, ap, from);
+        compile_pat(c, pat->pat_or.right, slot, ap);
+        patch_jump(c, hit);
+        return;
     }
-}
 
-static void compile_tuple_pattern_at(Compiler *c, Node *pat, int val_slot,
-                                     int *fail_jumps, int *n_fail, int max_fails) {
-    /* Guard: subject must actually be a tuple. Without this, tuple
-       patterns silently fired on arrays of the same length. */
-    emit_a(c, OP_LOAD_LOCAL, val_slot);
-    emit_const(c, xs_str("<tuple-like>"));
-    emit(c, MAKE_A(OP_IS, 0, 0));
-    if (*n_fail < max_fails)
-        fail_jumps[(*n_fail)++] = emit_jump(c, OP_JUMP_IF_FALSE);
-    /* Arity guard: a tuple pattern of length N only matches a tuple of
-       length N. Without this, (_, _) silently matched (1,). */
-    emit_a(c, OP_LOAD_LOCAL, val_slot);
-    emit(c, MAKE_A(OP_ITER_LEN, 0, 0));
-    emit_const(c, xs_int(pat->pat_tuple.elems.len));
-    emit(c, MAKE_A(OP_EQ, 0, 0));
-    if (*n_fail < max_fails)
-        fail_jumps[(*n_fail)++] = emit_jump(c, OP_JUMP_IF_FALSE);
-    for (int ti = 0; ti < pat->pat_tuple.elems.len; ti++) {
-        Node *sub = pat->pat_tuple.elems.items[ti];
-        emit_a(c, OP_LOAD_LOCAL, val_slot);
-        emit_const(c, xs_int(ti));
-        emit(c, MAKE_A(OP_INDEX_GET, 0, 0));
-        compile_sub_pattern_tos(c, sub, fail_jumps, n_fail, max_fails);
-    }
-}
-
-/* Compile a map pattern against the value stored in val_slot.
-   Appends any jumps that must be patched to the fail target to
-   fail_jumps. Recursive so nested #{...} patterns match correctly. */
-static void compile_map_pattern_at(Compiler *c, Node *pat, int val_slot,
-                                    int *fail_jumps, int *n_fail, int max_fails) {
-    for (int fi = 0; fi < pat->pat_map.nfields; fi++) {
-        const char *fname = pat->pat_map.keys[fi];
-        Node *fpat = pat->pat_map.sub[fi];
-
-        emit_a(c, OP_LOAD_LOCAL, val_slot);
-        int fi_idx = emit_global_name(c, fname);
-        emit_a(c, OP_LOAD_FIELD, fi_idx);
-
-        if (fpat && VAL_TAG(fpat) == NODE_PAT_WILD) {
-            emit(c, MAKE_A(OP_POP, 0, 0));
-            continue;
+    case NODE_PAT_ENUM: {
+        emit_a(c, OP_LOAD_LOCAL, slot);
+        emit_a(c, OP_LOAD_FIELD, emit_global_name(c, "_tag"));
+        const char *path = pat->pat_enum.path ? pat->pat_enum.path : "";
+        const char *last_colon = strrchr(path, ':');
+        emit_const(c, xs_str(last_colon && last_colon > path ? last_colon + 1 : path));
+        emit(c, MAKE_A(OP_EQ, 0, 0));
+        pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
+        int n_args = pat->pat_enum.args.len;
+        for (int i = 0; i < n_args; i++) {
+            Node *arg = pat->pat_enum.args.items[i];
+            if (!arg || VAL_TAG(arg) == NODE_PAT_WILD) continue;
+            emit_a(c, OP_LOAD_LOCAL, slot);
+            emit_a(c, OP_LOAD_FIELD, emit_global_name(c, "_val"));
+            if (n_args > 1) {
+                emit_const(c, xs_int(i));
+                emit(c, MAKE_A(OP_INDEX_GET, 0, 0));
+            }
+            compile_pat_tos(c, arg, ap);
         }
+        return;
+    }
 
-        /* LOAD_FIELD returns null for missing keys; non-wildcard
-           sub-patterns require a real value. */
-        emit(c, MAKE_A(OP_DUP, 0, 0));
-        emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
-        emit(c, MAKE_A(OP_NEQ, 0, 0));
-        if (*n_fail < max_fails)
-            fail_jumps[(*n_fail)++] = emit_jump(c, OP_JUMP_IF_FALSE);
+    case NODE_PAT_TUPLE: case NODE_PAT_SLICE: {
+        /* (a, b) takes tuples only, [a, b] arrays only */
+        int tuple = VAL_TAG(pat) == NODE_PAT_TUPLE;
+        NodeList *elems = tuple ? &pat->pat_tuple.elems : &pat->pat_slice.elems;
+        const char *rest = tuple ? NULL : pat->pat_slice.rest;
+        pat_need_type(c, ap, slot, tuple ? "<tuple-like>" : "<array-like>");
+        emit_a(c, OP_LOAD_LOCAL, slot);
+        emit(c, MAKE_A(OP_ITER_LEN, 0, 0));
+        emit_const(c, xs_int(elems->len));
+        emit(c, MAKE_A(rest ? OP_GTE : OP_EQ, 0, 0));
+        pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
+        for (int i = 0; i < elems->len; i++) {
+            if (!elems->items[i] || VAL_TAG(elems->items[i]) == NODE_PAT_WILD) continue;
+            emit_a(c, OP_LOAD_LOCAL, slot);
+            emit_const(c, xs_int(i));
+            emit(c, MAKE_A(OP_INDEX_GET, 0, 0));
+            compile_pat_tos(c, elems->items[i], ap);
+        }
+        if (rest) {
+            emit_a(c, OP_LOAD_LOCAL, slot);
+            emit_const(c, xs_int(elems->len));
+            emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)emit_global_name(c, "slice")));
+            emit_a(c, OP_STORE_LOCAL, pat_name_slot(c, ap, rest));
+        }
+        return;
+    }
 
-        compile_sub_pattern_tos(c, fpat, fail_jumps, n_fail, max_fails);
+    case NODE_PAT_STRUCT:
+        /* `Circle { ... }` takes only a Circle */
+        if (pat->pat_struct.path) pat_need_type(c, ap, slot, pat->pat_struct.path);
+        for (int i = 0; i < pat->pat_struct.fields.len; i++) {
+            const char *fname = pat->pat_struct.fields.items[i].key;
+            Node *fpat = pat->pat_struct.fields.items[i].val;
+            Node *def  = i < pat->pat_struct.defaults.len ? pat->pat_struct.defaults.items[i] : NULL;
+            emit_a(c, OP_LOAD_LOCAL, slot);
+            emit_a(c, OP_LOAD_FIELD, emit_global_name(c, fname));
+            if (def) {
+                emit(c, MAKE_A(OP_DUP, 0, 0));
+                emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+                emit(c, MAKE_A(OP_EQ, 0, 0));
+                int have = emit_jump(c, OP_JUMP_IF_FALSE);
+                emit(c, MAKE_A(OP_POP, 0, 0));
+                compile_node(c, def, 1);
+                patch_jump(c, have);
+            }
+            if (fpat) compile_pat_tos(c, fpat, ap);
+            else emit_a(c, OP_STORE_LOCAL, pat_name_slot(c, ap, fname));
+        }
+        return;
+
+    case NODE_PAT_MAP:
+        pat_need_type(c, ap, slot, "<map-like>");
+        for (int i = 0; i < pat->pat_map.nfields; i++) {
+            Node *fpat = pat->pat_map.sub[i];
+            emit_a(c, OP_LOAD_LOCAL, slot);
+            emit_a(c, OP_LOAD_FIELD, emit_global_name(c, pat->pat_map.keys[i]));
+            if (fpat && VAL_TAG(fpat) == NODE_PAT_WILD) {
+                emit(c, MAKE_A(OP_POP, 0, 0));
+                continue;
+            }
+            /* a missing key reads as null: anything but `_` needs a value */
+            int v = local_add_hidden(c);
+            emit_a(c, OP_STORE_LOCAL, v);
+            emit_a(c, OP_LOAD_LOCAL, v);
+            emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
+            emit(c, MAKE_A(OP_NEQ, 0, 0));
+            pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
+            emit_a(c, OP_LOAD_LOCAL, v);
+            compile_pat_tos(c, fpat, ap);
+        }
+        return;
+
+    case NODE_PAT_STRING_CONCAT: {
+        /* "prefix" ++ rest */
+        const char *prefix = pat->pat_str_concat.prefix ? pat->pat_str_concat.prefix : "";
+        Node *rest = pat->pat_str_concat.rest;
+        pat_need_type(c, ap, slot, "str");
+        emit_a(c, OP_LOAD_LOCAL, slot);
+        emit_const(c, xs_str(prefix));
+        emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)emit_global_name(c, "starts_with")));
+        pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
+        if (rest && VAL_TAG(rest) != NODE_PAT_WILD) {
+            emit_a(c, OP_LOAD_LOCAL, slot);
+            emit_const(c, xs_int((int64_t)strlen(prefix)));
+            emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)emit_global_name(c, "slice")));
+            compile_pat_tos(c, rest, ap);
+        }
+        return;
+    }
+
+    case NODE_PAT_REGEX: {
+        /* the whole string has to match */
+        const char *raw = pat->pat_regex.pattern ? pat->pat_regex.pattern : "";
+        size_t rlen = strlen(raw);
+        char *anchored = xs_malloc(rlen + 5);
+        snprintf(anchored, rlen + 5, strchr(raw, '|') ? "^(%s)$" : "^%s$", raw);
+        Value *rv = xs_regex(anchored);
+        free(anchored);
+        int rk = chunk_add_const(&c->current->proto->chunk, rv);
+        value_decref(rv);
+        pat_need_type(c, ap, slot, "str");
+        emit_a(c, OP_PUSH_CONST, rk);
+        emit_a(c, OP_LOAD_LOCAL, slot);
+        emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)emit_global_name(c, "test")));
+        pat_fail_if(c, ap, OP_JUMP_IF_FALSE);
+        return;
+    }
+
+    default:
+        return;
     }
 }
 
@@ -1638,6 +1811,11 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
     }
 
     case NODE_METHOD_CALL: {
+        if (n->method_call.kwargs.len > 0 || has_spread_arg(&n->method_call.args)) {
+            compile_method_kw(c, n);
+            if (!want_value) emit(c, MAKE_A(OP_POP, 0, 0));
+            return;
+        }
         compile_node(c, n->method_call.obj, 1);
         if (n->method_call.optional) {
             emit(c, MAKE_A(OP_DUP, 0, 0));
@@ -1900,405 +2078,20 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             MatchArm *arm = &n->match.arms.items[ai];
             Node *pat = arm->pattern;
 
-            int j_next = -1;
-            int tuple_jumps[16];
-            int n_tuple_jumps = 0;
-
-            if (!pat || VAL_TAG(pat) == NODE_PAT_WILD) {
-                /* wildcard: always matches, no binding */
-            } else if (VAL_TAG(pat) == NODE_PAT_IDENT && !arm->guard) {
-                /* Catchall binding: `n => ...` matches anything and binds
-                   `n` to the subject. Without this, the arm body can't
-                   reference the bound name. */
-                if (pat->pat_ident.name) {
-                    int bs = local_add(c->current, pat->pat_ident.name);
-                    emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                    emit_a(c, OP_STORE_LOCAL, bs);
-                }
-            } else if (VAL_TAG(pat) == NODE_PAT_LIT) {
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                switch (pat->pat_lit.tag) {
-                case 0: emit_const(c, xs_int(pat->pat_lit.ival));   break;
-                case 1: emit_const(c, xs_float(pat->pat_lit.fval)); break;
-                case 2: emit_const(c, xs_str(pat->pat_lit.sval));   break;
-                case 3: emit(c, MAKE_A(pat->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
-                default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
-                }
-                emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
-                j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-            } else if (VAL_TAG(pat) == NODE_PAT_RANGE || VAL_TAG(pat) == NODE_RANGE) {
-                Node *start = (VAL_TAG(pat) == NODE_PAT_RANGE)
-                    ? pat->pat_range.start : pat->range.start;
-                Node *end_n = (VAL_TAG(pat) == NODE_PAT_RANGE)
-                    ? pat->pat_range.end   : pat->range.end;
-                int incl = (VAL_TAG(pat) == NODE_PAT_RANGE)
-                    ? pat->pat_range.inclusive : pat->range.inclusive;
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                if (start) compile_node(c, start, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
-                if (end_n) compile_node(c, end_n, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
-                emit(c, MAKE_A(OP_IN_RANGE, incl, 0));
-                int jf_range = emit_jump(c, OP_JUMP_IF_FALSE);
-                if (arm->guard) {
-                    compile_node(c, arm->guard, 1);
-                    int jf_guard = emit_jump(c, OP_JUMP_IF_FALSE);
-                    compile_node(c, arm->body, want_value);
-                    arm_jumps[n_arm_jumps++] = emit_jump(c, OP_JUMP);
-                    patch_jump(c, jf_range);
-                    patch_jump(c, jf_guard);
-                } else {
-                    compile_node(c, arm->body, want_value);
-                    arm_jumps[n_arm_jumps++] = emit_jump(c, OP_JUMP);
-                    patch_jump(c, jf_range);
-                }
-                continue; /* handled */
-            } else if (VAL_TAG(pat) == NODE_PAT_CAPTURE) {
-                Node *sub = pat->pat_capture.pattern;
-                if (sub && VAL_TAG(sub) == NODE_PAT_RANGE) {
-                    Node *start = sub->pat_range.start;
-                    Node *end_n = sub->pat_range.end;
-                    int incl = sub->pat_range.inclusive;
-                    emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                    if (start) compile_node(c, start, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
-                    if (end_n) compile_node(c, end_n, 1); else emit(c, MAKE_A(OP_PUSH_NULL, 0, 0));
-                    emit(c, MAKE_A(OP_IN_RANGE, incl, 0));
-                    int jf_start = emit_jump(c, OP_JUMP_IF_FALSE);
-                    if (pat->pat_capture.name) {
-                        int bs = local_add(c->current, pat->pat_capture.name);
-                        emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                        emit_a(c, OP_STORE_LOCAL, bs);
-                    }
-                    if (arm->guard) {
-                        compile_node(c, arm->guard, 1);
-                        j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-                    }
-                    compile_node(c, arm->body, want_value);
-                    arm_jumps[n_arm_jumps++] = emit_jump(c, OP_JUMP);
-                    patch_jump(c, jf_start);
-                    if (j_next >= 0) patch_jump(c, j_next);
-                    continue; /* handled */
-                } else if (!sub || VAL_TAG(sub) == NODE_PAT_WILD) {
-                    if (pat->pat_capture.name) {
-                        int bs = local_add(c->current, pat->pat_capture.name);
-                        emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                        emit_a(c, OP_STORE_LOCAL, bs);
-                    }
-                } else {
-                    /* unsupported sub-pattern */
-                }
-            } else if (VAL_TAG(pat) == NODE_PAT_IDENT) {
-                int bs = local_add(c->current, pat->pat_ident.name);
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                emit_a(c, OP_STORE_LOCAL, bs);
-            } else if (VAL_TAG(pat) == NODE_PAT_TUPLE) {
-                compile_tuple_pattern_at(c, pat, subj_slot,
-                                         tuple_jumps, &n_tuple_jumps, 16);
-            } else if (VAL_TAG(pat) == NODE_PAT_ENUM) {
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                {
-                    int tag_idx = emit_global_name(c, "_tag");
-                    emit_a(c, OP_LOAD_FIELD, tag_idx);
-                }
-                {
-                    const char *epath = pat->pat_enum.path;
-                    const char *last_colon = strrchr(epath, ':');
-                    const char *variant = (last_colon && last_colon > epath) ? last_colon + 1 : epath;
-                    emit_const(c, xs_str(variant));
-                }
-                emit(c, MAKE_A(OP_EQ, 0, 0));
-                j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-                for (int eai = 0; eai < pat->pat_enum.args.len; eai++) {
-                    Node *arg_pat = pat->pat_enum.args.items[eai];
-                    if (!arg_pat || VAL_TAG(arg_pat) == NODE_PAT_WILD) continue;
-                    if (VAL_TAG(arg_pat) == NODE_PAT_IDENT) {
-                        emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                        {
-                            int val_idx = emit_global_name(c, "_val");
-                            emit_a(c, OP_LOAD_FIELD, val_idx);
-                        }
-                        if (pat->pat_enum.args.len > 1) {
-                            emit_const(c, xs_int(eai));
-                            emit(c, MAKE_A(OP_INDEX_GET, 0, 0));
-                        }
-                        int slot = local_add(c->current, arg_pat->pat_ident.name);
-                        emit_a(c, OP_STORE_LOCAL, slot);
-                    } else {
-                        /* Nested struct / tuple / map / lit pattern inside
-                           an enum arg. Push the arg value, then route
-                           through compile_sub_pattern_tos so its tests
-                           run and any fails skip past the arm. */
-                        emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                        int val_idx = emit_global_name(c, "_val");
-                        emit_a(c, OP_LOAD_FIELD, val_idx);
-                        if (pat->pat_enum.args.len > 1) {
-                            emit_const(c, xs_int(eai));
-                            emit(c, MAKE_A(OP_INDEX_GET, 0, 0));
-                        }
-                        compile_sub_pattern_tos(c, arg_pat,
-                                                tuple_jumps,
-                                                &n_tuple_jumps, 16);
-                    }
-                }
-            } else if (VAL_TAG(pat) == NODE_PAT_OR) {
-                /* Flatten the OR tree into leaves. Leaves can be PAT_LIT,
-                   PAT_IDENT, PAT_WILD, or PAT_ENUM. Each leaf either tests
-                   the subject and jumps to a shared hit target on success,
-                   or unconditionally falls through (catchall). PAT_ENUM
-                   leaves with payload args bind the args using slots
-                   allocated once; alternatives must bind the same names. */
-                Node *stack[32]; int stop = 0;
-                stack[stop++] = pat;
-                Node *leaves[64]; int nleaves = 0;
-                while (stop > 0 && nleaves < 64) {
-                    Node *cur = stack[--stop];
-                    if (cur && VAL_TAG(cur) == NODE_PAT_OR) {
-                        if (stop < 30) {
-                            if (cur->pat_or.right) stack[stop++] = cur->pat_or.right;
-                            if (cur->pat_or.left)  stack[stop++] = cur->pat_or.left;
-                        }
-                    } else if (cur) {
-                        leaves[nleaves++] = cur;
-                    }
-                }
-                /* Pre-allocate slots for any enum payload bindings using
-                   the first enum leaf as the template. All enum leaves in
-                   an or-pattern must bind the same set of names. */
-                int payload_slots[8]; int n_payload = 0;
-                int payload_total = 0;
-                for (int li = 0; li < nleaves; li++) {
-                    Node *lf = leaves[li];
-                    if (VAL_TAG(lf) == NODE_PAT_ENUM) {
-                        int n_args = lf->pat_enum.args.len;
-                        if (n_args > payload_total) payload_total = n_args;
-                        for (int eai = 0; eai < n_args && n_payload < 8; eai++) {
-                            Node *arg_pat = lf->pat_enum.args.items[eai];
-                            if (arg_pat && VAL_TAG(arg_pat) == NODE_PAT_IDENT &&
-                                arg_pat->pat_ident.name && eai >= n_payload) {
-                                payload_slots[n_payload++] =
-                                    local_add(c->current, arg_pat->pat_ident.name);
-                            }
-                        }
-                        break;
-                    }
-                }
-                int hit_jumps[64]; int n_hit = 0;
-                int has_catchall = 0;
-                for (int li = 0; li < nleaves; li++) {
-                    Node *lf = leaves[li];
-                    if (VAL_TAG(lf) == NODE_PAT_LIT) {
-                        emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                        switch (lf->pat_lit.tag) {
-                        case 0: emit_const(c, xs_int(lf->pat_lit.ival)); break;
-                        case 1: emit_const(c, xs_float(lf->pat_lit.fval)); break;
-                        case 2: emit_const(c, xs_str(lf->pat_lit.sval)); break;
-                        case 3: emit(c, MAKE_A(lf->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
-                        default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
-                        }
-                        emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
-                        if (n_hit < 64)
-                            hit_jumps[n_hit++] = emit_jump(c, OP_JUMP_IF_TRUE);
-                    } else if (VAL_TAG(lf) == NODE_PAT_ENUM) {
-                        /* Test enum tag; if mismatch, skip to next leaf.
-                           If match, bind args into pre-allocated slots and
-                           jump to the shared hit target. */
-                        emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                        {
-                            int tag_idx = emit_global_name(c, "_tag");
-                            emit_a(c, OP_LOAD_FIELD, tag_idx);
-                        }
-                        {
-                            const char *epath = lf->pat_enum.path;
-                            const char *last_colon = epath ? strrchr(epath, ':') : NULL;
-                            const char *variant = (last_colon && last_colon > epath)
-                                                  ? last_colon + 1 : epath;
-                            emit_const(c, xs_str(variant ? variant : ""));
-                        }
-                        emit(c, MAKE_A(OP_EQ, 0, 0));
-                        int j_skip_leaf = emit_jump(c, OP_JUMP_IF_FALSE);
-                        for (int eai = 0; eai < lf->pat_enum.args.len && eai < n_payload; eai++) {
-                            Node *arg_pat = lf->pat_enum.args.items[eai];
-                            if (!arg_pat || VAL_TAG(arg_pat) != NODE_PAT_IDENT) continue;
-                            emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                            int val_idx = emit_global_name(c, "_val");
-                            emit_a(c, OP_LOAD_FIELD, val_idx);
-                            if (payload_total > 1) {
-                                emit_const(c, xs_int(eai));
-                                emit(c, MAKE_A(OP_INDEX_GET, 0, 0));
-                            }
-                            emit_a(c, OP_STORE_LOCAL, payload_slots[eai]);
-                        }
-                        if (n_hit < 64)
-                            hit_jumps[n_hit++] = emit_jump(c, OP_JUMP);
-                        patch_jump(c, j_skip_leaf);
-                    } else if (VAL_TAG(lf) == NODE_PAT_WILD || VAL_TAG(lf) == NODE_PAT_IDENT) {
-                        has_catchall = 1;
-                        if (VAL_TAG(lf) == NODE_PAT_IDENT) {
-                            int bs = local_add(c->current, lf->pat_ident.name);
-                            emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                            emit_a(c, OP_STORE_LOCAL, bs);
-                        }
-                    }
-                }
-                if (!has_catchall) {
-                    /* No leaf matched: jump past the arm. */
-                    j_next = emit_jump(c, OP_JUMP);
-                }
-                /* all hit jumps land here */
-                for (int hi = 0; hi < n_hit; hi++)
-                    patch_jump(c, hit_jumps[hi]);
-            } else if (VAL_TAG(pat) == NODE_PAT_SLICE) {
-                int head_n = pat->pat_slice.elems.len;
-                /* Guard: subject must actually be array-like. Without this
-                   an int like 99 would sail through because ITER_LEN returns
-                   0 for it and the pattern [] would spuriously match. */
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                emit_const(c, xs_str("<array-like>"));
-                emit(c, MAKE_A(OP_IS, 0, 0));
-                j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-                /* Closed pattern (no rest): require exact length. Open
-                   pattern: require at least head_n. */
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                emit(c, MAKE_A(OP_ITER_LEN, 0, 0));
-                emit_const(c, xs_int(head_n));
-                emit(c, pat->pat_slice.rest
-                        ? MAKE_A(OP_GTE, 0, 0)
-                        : MAKE_A(OP_EQ, 0, 0));
-                if (n_tuple_jumps < 16)
-                    tuple_jumps[n_tuple_jumps++] = emit_jump(c, OP_JUMP_IF_FALSE);
-                for (int si = 0; si < head_n; si++) {
-                    Node *elem_pat = pat->pat_slice.elems.items[si];
-                    if (VAL_TAG(elem_pat) == NODE_PAT_IDENT) {
-                        emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                        emit_const(c, xs_int(si));
-                        emit(c, MAKE_A(OP_INDEX_GET, 0, 0));
-                        int slot = local_add(c->current, elem_pat->pat_ident.name);
-                        emit_a(c, OP_STORE_LOCAL, slot);
-                    } else if (VAL_TAG(elem_pat) == NODE_PAT_LIT) {
-                        emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                        emit_const(c, xs_int(si));
-                        emit(c, MAKE_A(OP_INDEX_GET, 0, 0));
-                        switch (elem_pat->pat_lit.tag) {
-                        case 0: emit_const(c, xs_int(elem_pat->pat_lit.ival)); break;
-                        case 1: emit_const(c, xs_float(elem_pat->pat_lit.fval)); break;
-                        case 2: emit_const(c, xs_str(elem_pat->pat_lit.sval)); break;
-                        case 3: emit(c, MAKE_A(elem_pat->pat_lit.bval ? OP_PUSH_TRUE : OP_PUSH_FALSE, 0, 0)); break;
-                        default: emit(c, MAKE_A(OP_PUSH_NULL, 0, 0)); break;
-                        }
-                        emit(c, MAKE_A(OP_EQ_STRICT, 0, 0));
-                        j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-                    } else if (VAL_TAG(elem_pat) == NODE_PAT_WILD) {
-                        /* nothing to do */
-                    }
-                }
-                /* rest binding: subject.slice(head_n) */
-                if (pat->pat_slice.rest) {
-                    emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                    emit_const(c, xs_int(head_n));
-                    int sl_k = emit_global_name(c, "slice");
-                    emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)sl_k));
-                    int rs = local_add(c->current, pat->pat_slice.rest);
-                    emit_a(c, OP_STORE_LOCAL, rs);
-                }
-            } else if (VAL_TAG(pat) == NODE_PAT_EXPR) {
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                compile_node(c, pat->pat_expr.expr, 1);
-                emit(c, MAKE_A(OP_EQ, 0, 0));
-                j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-            } else if (VAL_TAG(pat) == NODE_PAT_GUARD) {
-                if (pat->pat_guard.pattern && VAL_TAG(pat->pat_guard.pattern) == NODE_PAT_IDENT) {
-                    int bs = local_add(c->current, pat->pat_guard.pattern->pat_ident.name);
-                    emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                    emit_a(c, OP_STORE_LOCAL, bs);
-                }
-                if (pat->pat_guard.guard) {
-                    compile_node(c, pat->pat_guard.guard, 1);
-                    j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-                }
-            } else if (VAL_TAG(pat) == NODE_PAT_STRUCT) {
-                /* Routes through compile_struct_pattern_at so nested
-                   patterns inside fields actually run their tests. The
-                   common per-arm fail-jump array (tuple_jumps) gets
-                   any new fails appended. */
-                compile_struct_pattern_at(c, pat, subj_slot,
-                                          tuple_jumps, &n_tuple_jumps, 16);
-            } else if (VAL_TAG(pat) == NODE_PAT_STRING_CONCAT) {
-                /* "prefix" ++ rest: match iff subject is a string starting
-                   with prefix, bind rest to the tail. */
-                const char *prefix = pat->pat_str_concat.prefix ? pat->pat_str_concat.prefix : "";
-                size_t plen = strlen(prefix);
-
-                /* starts_with(subject, prefix) as a bool, using method call */
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                emit_const(c, xs_str(prefix));
-                int sw_k = emit_global_name(c, "starts_with");
-                emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)sw_k));
-                j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-
-                /* Compute rest = subject.slice(plen). slice(start) with one
-                   arg returns the substring from start to end. */
-                Node *rest = pat->pat_str_concat.rest;
-                if (rest && VAL_TAG(rest) == NODE_PAT_IDENT) {
-                    emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                    emit_const(c, xs_int((int64_t)plen));
-                    int sl_k = emit_global_name(c, "slice");
-                    emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)sl_k));
-                    int rs = local_add(c->current, rest->pat_ident.name);
-                    emit_a(c, OP_STORE_LOCAL, rs);
-                } else if (rest && VAL_TAG(rest) == NODE_PAT_WILD) {
-                    /* no binding needed */
-                }
-            } else if (VAL_TAG(pat) == NODE_PAT_MAP) {
-                /* Guard: subject must be map-like. Without this the
-                   pattern #{} would spuriously match any value, including
-                   ints, because the field loop below has nothing to check
-                   on an empty pattern. */
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                emit_const(c, xs_str("<map-like>"));
-                emit(c, MAKE_A(OP_IS, 0, 0));
-                j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-                compile_map_pattern_at(c, pat, subj_slot,
-                                       tuple_jumps, &n_tuple_jumps, 16);
-            } else if (VAL_TAG(pat) == NODE_PAT_REGEX) {
-                /* /re/ arm: match iff subject is a string that the regex
-                   matches fully. Anchor the pattern with ^...$ at compile
-                   time and call test(). */
-                const char *raw = pat->pat_regex.pattern ? pat->pat_regex.pattern : "";
-                size_t rlen = strlen(raw);
-                char *anchored = xs_malloc(rlen + 3);
-                anchored[0] = '^';
-                memcpy(anchored + 1, raw, rlen);
-                anchored[rlen + 1] = '$';
-                anchored[rlen + 2] = '\0';
-                Value *rv = xs_regex(anchored);
-                free(anchored);
-                int rk = chunk_add_const(&c->current->proto->chunk, rv);
-                value_decref(rv);
-                emit_a(c, OP_PUSH_CONST, rk);
-                emit_a(c, OP_LOAD_LOCAL, subj_slot);
-                int test_k = emit_global_name(c, "test");
-                emit(c, MAKE_A(OP_METHOD_CALL, 1, (uint16_t)(unsigned)test_k));
-                j_next = emit_jump(c, OP_JUMP_IF_FALSE);
-            }
-
-            int j_guard = -1;
+            ArmPat ap = { NULL, 0, 0, c->current->n_locals };
+            compile_pat(c, pat, subj_slot, &ap);
             if (arm->guard) {
                 compile_node(c, arm->guard, 1);
-                j_guard = emit_jump(c, OP_JUMP_IF_FALSE);
+                pat_fail_if(c, &ap, OP_JUMP_IF_FALSE);
             }
-
+            int names_to = c->current->n_locals;
             compile_node(c, arm->body, want_value);
             arm_jumps[n_arm_jumps++] = emit_jump(c, OP_JUMP);
-            if (j_next >= 0)  patch_jump(c, j_next);
-            if (j_guard >= 0) patch_jump(c, j_guard);
-            /* patch per-element fail jumps from tuple / slice / map /
-               struct patterns, plus the nested-arg path on enum. */
-            if (pat && (VAL_TAG(pat) == NODE_PAT_TUPLE ||
-                        VAL_TAG(pat) == NODE_PAT_SLICE ||
-                        VAL_TAG(pat) == NODE_PAT_MAP ||
-                        VAL_TAG(pat) == NODE_PAT_STRUCT ||
-                        VAL_TAG(pat) == NODE_PAT_ENUM)) {
-                for (int tj = 0; tj < n_tuple_jumps; tj++)
-                    patch_jump(c, tuple_jumps[tj]);
-            }
+            pat_patch_fails(c, &ap, 0);
+            free(ap.fails);
+            /* the arm's names end with it */
+            for (int li = ap.names_from; li < names_to && li < c->current->n_locals; li++)
+                c->current->locals[li].name[0] = '\0';
         }
 
         /* Fall-through: no arm matched. Raise MatchError instead of
@@ -2703,7 +2496,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
         if (t) { t->loop_depth = c->loop_depth; t->open = 0; t->finally = fin; }
         int all_start = -1;
         if (fin) {
-            all_start = emit_jump(c, OP_TRY_BEGIN);
+            all_start = emit_jump_a(c, OP_TRY_BEGIN, 1);   /* runs on every way out */
             if (t) t->open++;
         }
         int try_start = emit_jump(c, OP_TRY_BEGIN);
@@ -3245,11 +3038,14 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                 /* matched: drop eff_name, bind eff_val to the arm's
                  * first param. */
                 emit(c, MAKE_A(OP_POP, 0, 0));
-                if (earm->params.len > 0) {
-                    int slot = local_add(c->current, earm->params.items[0].name);
-                    emit_a(c, OP_STORE_LOCAL, slot);
-                } else {
-                    emit(c, MAKE_A(OP_POP, 0, 0));
+                int val = local_add_hidden(c);
+                emit_a(c, OP_STORE_LOCAL, val);
+                for (int pi = 0; pi < earm->params.len; pi++) {
+                    compile_name_load(c, "__xs_eff_arg");
+                    emit_a(c, OP_LOAD_LOCAL, val);
+                    emit_const(c, xs_int(pi));
+                    emit(c, MAKE_B(OP_CALL, 0, 0, 2));
+                    emit_a(c, OP_STORE_LOCAL, local_add(c->current, earm->params.items[pi].name));
                 }
                 compile_node(c, earm->body, 1);
                 emit(c, MAKE_A(OP_EFFECT_DONE, 0, 0));
@@ -3437,12 +3233,28 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             emit_a(c, OP_STORE_LOCAL, bs);
         }
 
-        compile_node(c, n->with_.body, want_value);
-
+        /* the body as a try whose finally closes the resource, so it's
+           closed on every way out */
+        char rname[32];
+        snprintf(rname, sizeof rname, "__with%d", res_slot);
+        int rs = local_add(c->current, rname);
         emit_a(c, OP_LOAD_LOCAL, res_slot);
-        int close_k = emit_global_name(c, "close");
-        emit(c, MAKE_A(OP_METHOD_CALL, 0, (uint16_t)(unsigned)close_k));
-        emit(c, MAKE_A(OP_POP, 0, 0));
+        emit_a(c, OP_STORE_LOCAL, rs);
+        Node *call = node_new(NODE_CALL, n->span);
+        call->call.callee = node_new(NODE_IDENT, n->span);
+        call->call.callee->ident.name = xs_strdup("__xs_close");
+        Node *res = node_new(NODE_IDENT, n->span);
+        res->ident.name = xs_strdup(rname);
+        call->call.args = nodelist_new();
+        nodelist_push(&call->call.args, res);
+        call->call.kwargs = nodepairlist_new();
+        Node *try = node_new(NODE_TRY, n->span);
+        try->try_.body = n->with_.body;
+        try->try_.catch_arms = matcharmlist_new();
+        try->try_.finally_block = call;
+        compile_node(c, try, want_value);
+        try->try_.body = NULL;
+        node_free(try);
         return;
     }
 

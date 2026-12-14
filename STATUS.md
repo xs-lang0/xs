@@ -316,7 +316,7 @@ path; `--emit wasm` is the AOT path.
 
 ## Platform Support
 
-CI runs the full 7-layer suite on every commit across each of these.
+CI runs the full 8-layer suite on every commit across each of these.
 libFuzzer runs the parser fuzz harness on a short budget, and the
 WASM job cross-compiles with wasi-sdk and runs the conformance and
 regression layers under wasmtime.
@@ -414,6 +414,15 @@ starts itself, on Windows and macOS only under CI.
 
 - `gfx` has no sound, no fonts beyond the built-in 5x7 one, and draws on
   the CPU. Programs that import it can't go through `--emit`.
+- What `--emit` doesn't do yet, on one or more of C, JavaScript and
+  WebAssembly: named arguments to methods, defaults on `init`, `...spread`
+  into a method call, `"prefix" ++ rest` patterns, `is` with a trait, a
+  type alias after `as`, and looping over a `Set`. Some of these are silent,
+  so run what comes out.
+- On the interpreter, an arm that does something with what `resume` gives
+  back, and resumes only once, stops at the `resume`.
+- The Windows build has no `http` or `net` client or server yet; they raise
+  an error or return null.
 - VM effects: multi-shot resume captures the live stack at perform
   time. Mutable heap state (arrays, maps, closures) is shared by
   reference between resumes, not deep-cloned. Matches the "values

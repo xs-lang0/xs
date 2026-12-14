@@ -102,6 +102,8 @@ struct Interp {
        by NODE_PERFORM so nested perform/handle pairs don't trip on
        each other. */
     int          multi_shot_used;
+    /* the handle a CF_HANDLE_DONE is on its way to */
+    HandleRun   *handle_target;
 
     Value       *nursery_queue;
 
@@ -166,10 +168,15 @@ struct Interp {
        like `42` or `fact(7)`. Cleared at the start of each
        interp_run; refreshed for every NODE_EXPR_STMT executed. */
     Value       *last_expr_value;
+
+    int          n_generators;   /* generators whose workers run on this */
 };
 
 Interp *interp_new(const char *filename);
 void    interp_free(Interp *i);
+Interp *interp_new_task(Interp *parent);
+void    interp_free_task(Interp *i);
+int     interp_is_a(Value *inst, const char *type);
 void    interp_run(Interp *i, Node *program);
 void    interp_exec(Interp *i, Node *stmt);
 void    interp_setup_tracer_suppress(Interp *i);

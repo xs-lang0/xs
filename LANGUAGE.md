@@ -550,7 +550,7 @@ m.merge(other_map)               -- merge (right side wins on key conflict)
 let m2 = #{...m, "extra": true}
 ```
 
-Map literals use `#{}`: the `#` distinguishes them from blocks. Keys can be strings or integers.
+Map literals use `#{}`: the `#` distinguishes them from blocks, and can be left out where a block couldn't be meant, as in `{name: "Alice"}`. Keys are strings: `{1: "a"}` and `m[1] = "a"` both make the key `"1"`, which `m[1]` finds.
 
 ---
 
@@ -969,6 +969,9 @@ let result = loop {
 println(result)                  -- 42
 ```
 
+The value can be anything. A bare name after `break` is a label if a loop
+around it has that label, and a value otherwise.
+
 ### Labeled Loops
 
 Break or continue an outer loop from an inner one.
@@ -1130,6 +1133,10 @@ println(greet("world", "hi"))    -- hi, world
 println(greet("world", null))    -- null, world: passing null is passing a value
 fn span(a, b = a + 1) { [a, b] } -- a default can use the parameters before it
 println(span(4))                 -- [4, 5]
+
+-- arguments by name, after any given by position; the ones left out take
+-- their defaults. Methods, constructors and functions in modules take them too
+println(greet("world", greeting: "hey")) -- hey, world
 
 -- variadic
 fn sum(...args) {
@@ -1772,7 +1779,9 @@ cat.sound = "meow"
 println(cat.speak())             -- Cat says meow
 ```
 
-The constructor method is `init`. Instantiate with `ClassName(args)`.
+The constructor method is `init`. Instantiate with `ClassName(args)`; like any
+function, `init` can have defaults and take arguments by name. A class without
+one takes its fields, in the order they're declared.
 
 ### Inheritance
 
@@ -1986,7 +1995,13 @@ In strict mode, every `let`/`var`/`const`, every function parameter, and every f
 ```xs
 type UserId = i64
 type Handler = fn(str) -> bool
+
+let id: UserId = 7
+println(id is UserId)            -- true
 ```
+
+An alias is another name for the type, not a new one: a `UserId` is an `i64`
+and takes any. It can be used above the line that declares it.
 
 ### Generic Type Parameters
 
@@ -2201,7 +2216,7 @@ let result = handle greet() {
 println(result)                  -- Hello, World!
 ```
 
-`resume` returns a value to the `perform` site: execution continues from where it left off.
+`resume` returns a value to the `perform` site: execution continues from where it left off. An arm that finishes without resuming ends the whole `handle`, with the arm's value. The functions in between are left as an error would leave them, through their `defer`s, `finally`s and `with`s. Both work from inside a function handed to a method like `map`. The nearest `handle` with an arm for the effect answers it; with none, `perform` raises an `UnhandledEffect` error.
 
 ### Effect with Accumulator
 
@@ -3107,9 +3122,9 @@ println(re.test("^\\d+$", "123"))              -- true
 | `float()` | Random float in [0.0, 1.0) |
 | `bool()` | Random boolean |
 | `choice(arr)` | Random element from array |
-| `shuffle(arr)` | Shuffle array in-place |
+| `shuffle(arr)` | Shuffled copy of the array |
 | `sample(arr, n)` | n random elements without replacement |
-| `seed(n)` | Set random seed |
+| `seed(n)` | Make the numbers that follow the same on every run and every platform |
 
 ```xs
 import random
@@ -3119,6 +3134,7 @@ println(random.bool())           -- random boolean
 println(random.choice(["a", "b", "c"]))  -- random element
 ```
 
+Without `seed` the numbers are different each time the program runs.
 `random.int(lo, hi)` is **inclusive** on both ends, like `lua` and
 `ruby`. Coming from Python's exclusive `randrange`? Pass
 `random.int(lo, hi - 1)`.
@@ -3199,7 +3215,7 @@ Note: there's also a standalone `base64` module with `encode()` and `decode()`, 
 |----------|-------------|
 | `Counter(arr)` | Map of element counts |
 | `Stack()` | Stack with `push`, `pop`, `peek`, `is_empty`, `len` |
-| `PriorityQueue()` | Min-heap priority queue |
+| `PriorityQueue()` | `push(item, priority)`; `pop` gives the highest priority first |
 | `Deque()` | Double-ended queue |
 | `Set(arr)` | Set (unique elements) |
 | `OrderedMap()` | Map that preserves insertion order |
@@ -3274,7 +3290,9 @@ log.set_level("warn")           -- only warn and above
 | `assert(cond)` | Assert truthy |
 | `assert_eq(a, b)` | Assert equal |
 | `assert_ne(a, b)` | Assert not equal |
-| `run(name, fn)` | Register a named test |
+| `assert_throws(fn)` | Assert that calling it throws |
+| `run(name, fn)` | Run a named test, true if it passed. A throw fails it |
+| `run(map)` | Run each function in a map as a test; returns how many failed |
 | `summary()` | Print test results summary |
 
 ```xs
@@ -3317,9 +3335,9 @@ println(rows[0])                 -- ["a", "b", "c"]
 | Function | Description |
 |----------|-------------|
 | `type_of(val)` | Type name string |
-| `fields(val)` | Field names of struct/class instance |
-| `methods(val)` | Method names of struct/class instance |
-| `is_instance(val, type)` | Check if value is instance of type |
+| `fields(val)` | `{name, value}` for each field of a struct or class instance |
+| `methods(val)` | Method names of an instance or a class, inherited ones included |
+| `is_instance(val, type)` | Whether a value is of a type, through inheritance and traits too |
 
 ---
 
@@ -3337,8 +3355,8 @@ println(rows[0])                 -- ["a", "b", "c"]
 
 | Function | Description |
 |----------|-------------|
-| `spawn(fn)` | Run function as async task |
-| `sleep(secs)` | Async sleep |
+| `spawn(fn, ...args)` | Run a function now and keep what it returned or threw as a task, for `await` |
+| `sleep(secs)` | Sleep |
 | `channel()` | Create a channel |
 | `select(channels)` | Poll multiple channels, return first ready |
 | `all(tasks)` | Wait for all tasks, return results array |
@@ -3369,7 +3387,8 @@ println(r["code"])               -- 0
 
 | Function | Description |
 |----------|-------------|
-| `spawn(fn)` | Spawn a thread |
+| `spawn(fn)` | Run a function on a thread. `await` takes what this returns, as does `join` |
+| `join(task)` | Wait for it: gives what the function returned, or throws what it threw |
 | `id()` | Current thread ID |
 | `cpu_count()` | Number of CPU cores |
 | `sleep(secs)` | Sleep current thread |
@@ -3396,14 +3415,18 @@ suffixes follow the integer size: `u8` is one byte, `u32` four,
 
 ### `db`
 
-Embedded database (SQLite-style).
+Tables in memory, with a little SQL: `CREATE TABLE`, `INSERT INTO`,
+`SELECT` (`*` or columns), `DELETE FROM` and `DROP TABLE`, with
+`WHERE column = value` on the two that take one. Rows are maps by column
+name; `SELECT *` also has them by position, as `c0`, `c1` and so on. What goes
+wrong comes back as a string starting with `error:`.
 
 | Function | Description |
 |----------|-------------|
-| `open(path)` | Open database at path |
-| `exec(sql)` | Execute SQL statement |
-| `query(sql)` | Execute query, return rows |
-| `close()` | Close database |
+| `open(name)` | A new, empty database |
+| `exec(db, sql)` | Run a statement |
+| `query(db, sql)` | Run a `SELECT`, return an array of rows |
+| `close(db)` | Let go of its tables |
 
 ---
 
@@ -3473,15 +3496,16 @@ for line in fs.read_lines("/etc/hosts") { println(line) }
 
 ### `cli`
 
-Command-line argument parsing. The parser is built up declaratively
-and `parse(args)` returns a map of `{flags, options, positional}`.
+Command-line argument parsing: say what the program takes, then `parse(args)`
+gives a map with a key for each, and `args` for everything that isn't an
+option.
 
 | Function | Description |
 |----------|-------------|
-| `flag(name, help?)` | Boolean flag like `--verbose` |
-| `option(name, default?, help?)` | Value flag like `--port 8080` |
-| `positional(name, help?)` | Required positional arg |
-| `parse(args)` | Parse against the configured spec; returns a map |
+| `flag(name, help?)` | `--verbose`: true when given, else false |
+| `option(name, default?, help?)` | `--port 8080` or `--port=8080`. The value gets the type of the default |
+| `positional(name, help?)` | The next argument that isn't an option, or null |
+| `parse(args)` | Options that weren't declared are kept too, as `true` or the text after `=`. `--` ends them |
 
 ```xs
 import cli
@@ -3489,7 +3513,7 @@ cli.flag("verbose")
 cli.option("port", 8080)
 cli.positional("file")
 let opts = cli.parse(argv)
-println(opts.options.port)
+println(opts.port, opts.verbose, opts.file)
 ```
 
 ---

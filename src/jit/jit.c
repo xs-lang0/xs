@@ -167,12 +167,15 @@ int tier2_run_until(VM *vm, int target_fc) {
                the way). Any other error goes back to our caller. */
             int catchable = 0;
             if (g_xs_pending_throw)
-                for (int k = target_fc; k < vm->frame_count; k++)
-                    if (vm->frames[k].try_depth > 0) { catchable = 1; break; }
+                for (int k = target_fc; k < vm->frame_count && !catchable; k++)
+                    for (int t = 0; t < vm->frames[k].try_depth; t++)
+                        /* a `handle` sits there too, and catches nothing */
+                        if (vm->frames[k].try_stack[t].handle_local_base < 0) catchable = 1;
             if (!catchable) break;
             vm->single_step = 1;
             rc = vm_step_jit(vm);
-            if (rc != 0 && vm->step_unwound && !g_xs_pending_throw) {
+            if (rc != 0 && vm->step_unwound && !g_xs_pending_throw &&
+                vm->frame_count > target_fc) {
                 vm->step_unwound = 0;
                 rc = 0;
             }

@@ -20,6 +20,7 @@ Value *XS_TRUE_VAL   = NULL;
 Value *XS_FALSE_VAL  = NULL;
 Value *XS_DELETED_VAL = NULL;
 Value *XS_UNSET_VAL   = NULL;
+Value *g_xs_handle_exit = NULL;
 
 /* Thread-local freelist for Value structs. Arithmetic-heavy code
    (fib, loop_sum) allocates millions of short-lived ints; going
@@ -84,6 +85,8 @@ void value_init_singletons(void) {
     XS_DELETED_VAL->refcount = 1000000; /* pinned tombstone; identified by pointer only */
     XS_UNSET_VAL = val_alloc(XS_NULL);
     XS_UNSET_VAL->refcount = 1000000;
+    g_xs_handle_exit = val_alloc(XS_NULL);
+    g_xs_handle_exit->refcount = 1000000;
 }
 
 /* Release the pinned singletons and drain the int-value freelist.
@@ -95,6 +98,7 @@ void value_free_singletons(void) {
     if (XS_FALSE_VAL)    { free(XS_FALSE_VAL);    XS_FALSE_VAL    = NULL; }
     if (XS_DELETED_VAL)  { free(XS_DELETED_VAL);  XS_DELETED_VAL  = NULL; }
     if (XS_UNSET_VAL)    { free(XS_UNSET_VAL);    XS_UNSET_VAL    = NULL; }
+    if (g_xs_handle_exit) { free(g_xs_handle_exit); g_xs_handle_exit = NULL; }
     while (g_val_freelist) {
         Value *next = (Value *)g_val_freelist->fn;
         free(g_val_freelist);
@@ -404,10 +408,12 @@ void value_free_slow(Value *v) {
    tags that natives accept as a callback so backend differences don't
    leak: --interp produces XS_OVERLOAD for `fn h(){}`, --vm produces
    XS_CLOSURE, and both backends still hand around XS_FUNC anonymous
-   lambdas plus stdlib XS_NATIVE entries. */
+   lambdas plus stdlib XS_NATIVE entries. A function under @memoize and
+   the like is a map the call paths know how to run. */
 int value_is_callable(Value *v) {
     if (!v) return 0;
     ValueTag t = VAL_TAG(v);
+    if (t == XS_MAP) return v->map && map_get_lit(v->map, "_wrap_kind") != NULL;
     return t == XS_FUNC || t == XS_NATIVE || t == XS_OVERLOAD
 #ifdef XSC_ENABLE_VM
         || t == XS_CLOSURE
@@ -1020,14 +1026,55 @@ int value_cmp(Value *a, Value *b) {
 
 /* x in coll: an element of an array or tuple, a key of a map, a
    substring of a string, a member of a range (its step included) */
+/* `v is name` for the built-in types: 1, 0, or -1 when name isn't one */
+int value_is_type(Value *v, const char *name) {
+    static const struct { const char *name; int tag, or_tag; } types[] = {
+        { "int", XS_INT, XS_BIGINT },   { "i64", XS_INT, XS_BIGINT },
+        { "float", XS_FLOAT, -1 },      { "f64", XS_FLOAT, -1 },
+        { "str", XS_STR, -1 },          { "string", XS_STR, -1 },
+        { "bool", XS_BOOL, -1 },        { "char", XS_CHAR, -1 },
+        { "array", XS_ARRAY, -1 },      { "map", XS_MAP, -1 },
+        { "tuple", XS_TUPLE, -1 },      { "range", XS_RANGE, -1 },
+        { "null", XS_NULL, -1 },        { "duration", XS_DURATION, -1 },
+        { "re", XS_REGEX, -1 },         { "regex", XS_REGEX, -1 },
+    };
+    for (size_t k = 0; k < sizeof types / sizeof *types; k++)
+        if (strcmp(types[k].name, name) == 0)
+            return (int)VAL_TAG(v) == types[k].tag || (int)VAL_TAG(v) == types[k].or_tag;
+    if (strcmp(name, "fn") == 0 || strcmp(name, "function") == 0) return value_is_callable(v);
+    if (strcmp(name, "any") == 0) return 1;
+    return -1;
+}
+
+/* What a loop over a Set, Stack or Deque goes through: the map (by key) or
+   array it keeps its values in. NULL for anything else. */
+Value *collection_items(Value *v) {
+    if (VAL_TAG(v) != XS_MAP || !v->map) return NULL;
+    Value *t = map_get_lit(v->map, "_type");
+    if (!t || VAL_TAG(t) != XS_STR) return NULL;
+    if (strcmp(t->s, "Set") != 0 && strcmp(t->s, "Stack") != 0 && strcmp(t->s, "Deque") != 0)
+        return NULL;
+    Value *d = map_get_lit(v->map, "_data");
+    return d && (VAL_TAG(d) == XS_MAP || VAL_TAG(d) == XS_ARRAY) ? d : NULL;
+}
+
 int value_in(Value *coll, Value *x) {
     switch (VAL_TAG(coll)) {
     case XS_ARRAY: case XS_TUPLE:
         for (int j = 0; j < coll->arr->len; j++)
             if (value_equal(x, coll->arr->items[j])) return 1;
         return 0;
-    case XS_MAP: case XS_MODULE:
-        return VAL_TAG(x) == XS_STR && map_has(coll->map, x->s);
+    case XS_MAP: case XS_MODULE: {
+        Value *items = collection_items(coll);
+        if (items && VAL_TAG(items) == XS_ARRAY) return value_in(items, x);
+        XSMap *m = items ? items->map : coll->map;
+        if (VAL_TAG(x) == XS_STR) return map_has(m, x->s);
+        /* keys are strings; m[1] finds "1", so `1 in m` does too */
+        char *k = value_str(x);
+        int found = map_has(m, k);
+        free(k);
+        return found;
+    }
     case XS_STR:
         return VAL_TAG(x) == XS_STR && strstr(coll->s, x->s) != NULL;
     case XS_RANGE: {

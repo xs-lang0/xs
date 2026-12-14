@@ -13,21 +13,28 @@
 
 /* async module */
 
+static Value *task_value(const char *status, const char *key, Value *v) {
+    Value *task = xs_map_new();
+    map_take(task->map, "_status", xs_str(status));
+    map_set(task->map, key, v);
+    return task;
+}
+
+/* Cooperative: the function runs right away, and the task holds what it
+   returned or threw for `await`, async.all and the rest. */
 static Value *native_async_spawn(Interp *ig, Value **a, int n) {
-    (void)ig;
-    /* Cooperative/synchronous semantics: call the function eagerly and
-       wrap the result in a task map with _result / _status fields. */
-    XSMap *task = map_new();
-    if (n < 1 || (VAL_TAG(a[0]) != XS_NATIVE && VAL_TAG(a[0]) != XS_FUNC)) {
-        map_take(task, "_status", xs_str("rejected"));
-        map_take(task, "_error",  xs_str("spawn requires a callable"));
-        return xs_module(task);
+    Value *err = NULL, *r;
+    if (n < 1 || !value_is_callable(a[0])) {
+        r = value_incref(XS_NULL_VAL);
+        err = xs_str("spawn requires a callable");
+    } else {
+        r = call_value_catching(ig, a[0], a + 1, n - 1, "async.spawn", &err);
     }
-    Value *result = call_value(ig, a[0], (n > 1 ? a + 1 : NULL), (n > 1 ? n - 1 : 0), "async.spawn");
-    map_take(task, "_status", xs_str("resolved"));
-    map_set(task, "_result", result);
-    value_decref(result);
-    return xs_module(task);
+    Value *task = err ? task_value("rejected", "_error", err)
+                      : task_value("resolved", "_result", r);
+    value_decref(r);
+    if (err) value_decref(err);
+    return task;
 }
 
 static Value *native_async_sleep(Interp *ig, Value **a, int n) {
@@ -210,69 +217,103 @@ Value *native_async_select(Interp *ig, Value **a, int n) {
     return value_incref(XS_NULL_VAL);
 }
 
-static Value *native_async_all(Interp *ig, Value **a, int n) {
-    (void)ig;
-    /* Collect _result from each task map into a results array.
-       If the argument is not an array of task maps, return it as-is. */
-    if (n < 1 || VAL_TAG(a[0]) != XS_ARRAY) return xs_array_new();
-    XSArray *tasks = a[0]->arr;
-    Value *results = xs_array_new();
-    for (int i = 0; i < tasks->len; i++) {
-        Value *t = tasks->items[i];
-        if ((VAL_TAG(t) == XS_MAP || VAL_TAG(t) == XS_MODULE) && t->map) {
-            Value *r = map_get(t->map, "_result");
-            if (r) {
-                array_push(results->arr, r);
-            } else {
-                array_push(results->arr, XS_NULL_VAL);
-            }
-        } else {
-            /* Not a task map: include the value itself */
-            array_push(results->arr, t);
-        }
+static Value *rethrow(Interp *ig, Value *err) {
+    if (ig) {
+        if (ig->cf.value) value_decref(ig->cf.value);
+        ig->cf.signal = CF_THROW;
+        ig->cf.value  = err;
+    } else {
+        if (g_xs_pending_throw) value_decref(g_xs_pending_throw);
+        g_xs_pending_throw = err;
     }
-    return results;
+    return value_incref(XS_NULL_VAL);
 }
 
+static int task_id_of(Value *v) {
+    Value *id = VAL_TAG(v) == XS_MAP ? map_get_lit(v->map, "_task_id") : NULL;
+    return id && VAL_TAG(id) == XS_INT ? (int)VAL_INT(id) : 0;
+}
+
+/* What `await v` comes to, for a native: a spawned task, a Promise, an
+   async.spawn task, or v itself when it's none of them. */
+Value *async_await_value(Interp *ig, Value *v, Value **err) {
+    *err = NULL;
+    Value *out = NULL;
+    int id = task_id_of(v), errored = 0;
+    if (id) {
+#ifdef XSC_ENABLE_VM
+        if (!ig) {
+            Value *vm_await_task(int task_id, int *errored_out, Value **err_out);
+            return vm_await_task(id, &errored, err);
+        }
+#endif
+        return xs_await_task_ex(id, &errored, err);
+    }
+    if (async_settle(v, &out, err)) return out ? out : value_incref(XS_NULL_VAL);
+    return value_incref(v);
+}
+
+static int async_ready(Interp *ig, Value *v) {
+    int id = task_id_of(v);
+#ifdef XSC_ENABLE_VM
+    if (id && !ig) { int vm_task_done(int id); return vm_task_done(id); }
+#endif
+    if (id) return xs_task_done(id);
+    if (value_is_promise(v)) {
+        XSPromise *p = value_to_promise(v);
+        return !p || p->state != PROMISE_PENDING;
+    }
+    return 1;
+}
+
+/* every result, in order; the first failure is this call's failure */
+static Value *native_async_all(Interp *ig, Value **a, int n) {
+    if (n < 1 || VAL_TAG(a[0]) != XS_ARRAY) return xs_array_new();
+    Value *results = xs_array_new(), *first = NULL;
+    for (int i = 0; i < a[0]->arr->len; i++) {
+        Value *err;
+        Value *r = async_await_value(ig, a[0]->arr->items[i], &err);
+        array_push(results->arr, r);
+        value_decref(r);
+        if (err && first) value_decref(err);
+        else if (err) first = err;
+    }
+    if (!first) return results;
+    value_decref(results);
+    return rethrow(ig, first);
+}
+
+/* the result of whichever is done first */
 static Value *native_async_race(Interp *ig, Value **a, int n) {
-    (void)ig;
-    /* Return the _result of the first task in the array.
-       Since we use cooperative semantics, all tasks are already resolved,
-       so "first" is simply the first element. */
     if (n < 1 || VAL_TAG(a[0]) != XS_ARRAY || a[0]->arr->len == 0)
         return value_incref(XS_NULL_VAL);
-    Value *first = a[0]->arr->items[0];
-    if ((VAL_TAG(first) == XS_MAP || VAL_TAG(first) == XS_MODULE) && first->map) {
-        Value *r = map_get(first->map, "_result");
-        if (r) return value_incref(r);
+    XSArray *ts = a[0]->arr;
+    for (;;) {
+        for (int i = 0; i < ts->len; i++) {
+            if (!async_ready(ig, ts->items[i])) continue;
+            Value *err;
+            Value *r = async_await_value(ig, ts->items[i], &err);
+            if (!err) return r;
+            value_decref(r);
+            return rethrow(ig, err);
+        }
+        async_poll();
+        xs_sleep_seconds(0.001);
     }
-    return value_incref(first);
 }
 
 static Value *native_async_resolve(Interp *ig, Value **a, int n) {
     (void)ig;
-    /* Create a resolved task/future with the given value */
-    XSMap *task = map_new();
-    map_take(task, "_status", xs_str("resolved"));
-    if (n > 0) {
-        map_set(task, "_result", a[0]);
-    } else {
-        map_set(task, "_result", XS_NULL_VAL);
-    }
-    return xs_module(task);
+    return task_value("resolved", "_result", n > 0 ? a[0] : XS_NULL_VAL);
 }
 
 static Value *native_async_reject(Interp *ig, Value **a, int n) {
     (void)ig;
-    /* Create a rejected task/future with an error value */
-    XSMap *task = map_new();
-    map_take(task, "_status", xs_str("rejected"));
-    if (n > 0) {
-        map_set(task, "_error", a[0]);
-    } else {
-        map_take(task, "_error", xs_str("rejected"));
-    }
-    return xs_module(task);
+    if (n > 0) return task_value("rejected", "_error", a[0]);
+    Value *why = xs_str("rejected");
+    Value *t = task_value("rejected", "_error", why);
+    value_decref(why);
+    return t;
 }
 
 Value *make_async_module(void) {

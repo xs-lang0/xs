@@ -41,6 +41,10 @@ static XSBuf *buf_from_map(XSMap *m) {
     return (XSBuf*)(uintptr_t)VAL_INT(pv);
 }
 
+static int is_buf(Value *v) {
+    return VAL_TAG(v) == XS_MAP || VAL_TAG(v) == XS_MODULE;
+}
+
 static Value *native_buf_new(Interp *ig, Value **a, int n) {
     (void)ig;
     int cap = (n > 0 && VAL_TAG(a[0]) == XS_INT) ? (int)VAL_INT(a[0]) : 64;
@@ -52,7 +56,7 @@ static Value *native_buf_new(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_write_u8(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 2 || VAL_TAG(a[0]) != XS_MAP) return value_incref(XS_NULL_VAL);
+    if (n < 2 || !is_buf(a[0])) return value_incref(XS_NULL_VAL);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b) return value_incref(XS_NULL_VAL);
     uint8_t val = (VAL_TAG(a[1]) == XS_INT) ? (uint8_t)VAL_INT(a[1]) : 0;
@@ -63,7 +67,7 @@ static Value *native_buf_write_u8(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_write_u16(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 2 || VAL_TAG(a[0]) != XS_MAP) return value_incref(XS_NULL_VAL);
+    if (n < 2 || !is_buf(a[0])) return value_incref(XS_NULL_VAL);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b) return value_incref(XS_NULL_VAL);
     uint16_t val = (VAL_TAG(a[1]) == XS_INT) ? (uint16_t)VAL_INT(a[1]) : 0;
@@ -75,7 +79,7 @@ static Value *native_buf_write_u16(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_write_u32(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 2 || VAL_TAG(a[0]) != XS_MAP) return value_incref(XS_NULL_VAL);
+    if (n < 2 || !is_buf(a[0])) return value_incref(XS_NULL_VAL);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b) return value_incref(XS_NULL_VAL);
     uint32_t val = (VAL_TAG(a[1]) == XS_INT) ? (uint32_t)VAL_INT(a[1]) : 0;
@@ -86,7 +90,7 @@ static Value *native_buf_write_u32(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_write_u64(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 2 || VAL_TAG(a[0]) != XS_MAP) return value_incref(XS_NULL_VAL);
+    if (n < 2 || !is_buf(a[0])) return value_incref(XS_NULL_VAL);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b) return value_incref(XS_NULL_VAL);
     uint64_t val = (VAL_TAG(a[1]) == XS_INT) ? (uint64_t)VAL_INT(a[1]) : 0;
@@ -97,7 +101,7 @@ static Value *native_buf_write_u64(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_read_u8(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 1 || VAL_TAG(a[0]) != XS_MAP) return xs_int(0);
+    if (n < 1 || !is_buf(a[0])) return xs_int(0);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b || b->pos >= b->len) return xs_int(0);
     return xs_int(b->data[b->pos++]);
@@ -105,7 +109,7 @@ static Value *native_buf_read_u8(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_read_u16(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 1 || VAL_TAG(a[0]) != XS_MAP) return xs_int(0);
+    if (n < 1 || !is_buf(a[0])) return xs_int(0);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b || b->pos + 2 > b->len) return xs_int(0);
     uint16_t v = (uint16_t)b->data[b->pos] | ((uint16_t)b->data[b->pos+1] << 8);
@@ -115,7 +119,7 @@ static Value *native_buf_read_u16(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_read_u32(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 1 || VAL_TAG(a[0]) != XS_MAP) return xs_int(0);
+    if (n < 1 || !is_buf(a[0])) return xs_int(0);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b || b->pos + 4 > b->len) return xs_int(0);
     uint32_t v = 0;
@@ -125,7 +129,7 @@ static Value *native_buf_read_u32(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_read_u64(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 1 || VAL_TAG(a[0]) != XS_MAP) return xs_int(0);
+    if (n < 1 || !is_buf(a[0])) return xs_int(0);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b || b->pos + 8 > b->len) return xs_int(0);
     uint64_t v = 0;
@@ -135,7 +139,7 @@ static Value *native_buf_read_u64(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_write_str(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 2 || VAL_TAG(a[0]) != XS_MAP || VAL_TAG(a[1]) != XS_STR)
+    if (n < 2 || !is_buf(a[0]) || VAL_TAG(a[1]) != XS_STR)
         return value_incref(XS_NULL_VAL);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b) return value_incref(XS_NULL_VAL);
@@ -148,7 +152,7 @@ static Value *native_buf_write_str(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_to_str(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 1 || VAL_TAG(a[0]) != XS_MAP) return xs_str("");
+    if (n < 1 || !is_buf(a[0])) return xs_str("");
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b) return xs_str("");
     return xs_str_n((const char*)b->data, (size_t)b->len);
@@ -156,7 +160,7 @@ static Value *native_buf_to_str(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_to_hex(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 1 || VAL_TAG(a[0]) != XS_MAP) return xs_str("");
+    if (n < 1 || !is_buf(a[0])) return xs_str("");
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b || b->len == 0) return xs_str("");
     char *hex = xs_malloc((size_t)b->len * 2 + 1);
@@ -169,7 +173,7 @@ static Value *native_buf_to_hex(Interp *ig, Value **a, int n) {
 
 static Value *native_buf_len(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n < 1 || VAL_TAG(a[0]) != XS_MAP) return xs_int(0);
+    if (n < 1 || !is_buf(a[0])) return xs_int(0);
     XSBuf *b = buf_from_map(a[0]->map);
     if (!b) return xs_int(0);
     return xs_int(b->len);

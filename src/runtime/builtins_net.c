@@ -3,6 +3,7 @@
 #include "core/xs_compat.h"
 #include "runtime/interp.h"
 #include "runtime/builtins.h"
+#include "runtime/concurrent.h"
 #include "tls/xs_tls.h"
 #include "core/value.h"
 #include "runtime/error.h"
@@ -57,6 +58,31 @@ static int net_getaddrinfo(const char *host, const char *port,
 }
 #endif
 
+#if !defined(__MINGW32__) && !defined(__wasi__)
+/* The calls that can wait on the network let go of the GIL while they do,
+   so other tasks run: one of them may be the server being talked to. */
+#define UNLOCKED(type, name, params, call) \
+    static type name params { \
+        xs_gil_release(); \
+        type r_ = call; \
+        int e_ = errno; \
+        xs_gil_acquire(); \
+        errno = e_; \
+        return r_; \
+    }
+UNLOCKED(int, unlocked_getaddrinfo, (const char *h, const char *p, const struct addrinfo *hints, struct addrinfo **res),
+         net_getaddrinfo(h, p, hints, res))
+UNLOCKED(int, unlocked_connect, (int fd, const struct sockaddr *a, socklen_t n), connect(fd, a, n))
+UNLOCKED(ssize_t, unlocked_read, (int fd, void *b, size_t n), read(fd, b, n))
+UNLOCKED(ssize_t, unlocked_write, (int fd, const void *b, size_t n), write(fd, b, n))
+UNLOCKED(ssize_t, unlocked_recvfrom, (int fd, void *b, size_t n, int f, struct sockaddr *a, socklen_t *l),
+         recvfrom(fd, b, n, f, a, l))
+UNLOCKED(int, unlocked_tls_read, (xs_tls_conn *c, void *b, int n), xs_tls_read(c, b, n))
+UNLOCKED(int, unlocked_tls_write, (xs_tls_conn *c, const void *b, int n), xs_tls_write(c, b, n))
+UNLOCKED(xs_tls_conn *, unlocked_tls_connect, (int fd, const char *host), xs_tls_connect(fd, host))
+#undef UNLOCKED
+#endif
+
 static Value *native_net_tcp_connect(Interp *ig, Value **a, int n) {
     (void)ig;
 #if !defined(__MINGW32__) && !defined(__wasi__)
@@ -70,12 +96,12 @@ static Value *native_net_tcp_connect(Interp *ig, Value **a, int n) {
     hints.ai_socktype = SOCK_STREAM;
     char port_str[16];
     snprintf(port_str, sizeof port_str, "%d", port);
-    if (net_getaddrinfo(host, port_str, &hints, &res) != 0)
+    if (unlocked_getaddrinfo(host, port_str, &hints, &res) != 0)
         return value_incref(XS_NULL_VAL);
 
     int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) { freeaddrinfo(res); return value_incref(XS_NULL_VAL); }
-    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
+    if (unlocked_connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
         close(fd); freeaddrinfo(res); return value_incref(XS_NULL_VAL);
     }
     freeaddrinfo(res);
@@ -129,7 +155,7 @@ static Value *native_net_resolve(Interp *ig, Value **a, int n) {
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    if (net_getaddrinfo(a[0]->s, NULL, &hints, &res) != 0)
+    if (unlocked_getaddrinfo(a[0]->s, NULL, &hints, &res) != 0)
         return xs_array_new();
 
     Value *arr = xs_array_new();
@@ -257,11 +283,11 @@ static int http_connect(const char *host, int port) {
     hints.ai_socktype = SOCK_STREAM;
     char port_str[16];
     snprintf(port_str, sizeof port_str, "%d", port);
-    if (net_getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
+    if (unlocked_getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
 
     int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) { freeaddrinfo(res); return -1; }
-    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
+    if (unlocked_connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
         close(fd); freeaddrinfo(res); return -1;
     }
     freeaddrinfo(res);
@@ -510,8 +536,8 @@ static size_t http_read_n(int fd, xs_tls_conn *tls, HttpBuf *buf, size_t n) {
     while (got < n) {
         size_t want = n - got;
         if (want > sizeof tmp) want = sizeof tmp;
-        int nr = tls ? xs_tls_read(tls, tmp, (int)want)
-                     : (int)read(fd, tmp, want);
+        int nr = tls ? unlocked_tls_read(tls, tmp, (int)want)
+                     : (int)unlocked_read(fd, tmp, want);
         if (nr <= 0) break;
         httpbuf_append(buf, tmp, (size_t)nr);
         got += (size_t)nr;
@@ -528,8 +554,8 @@ static size_t http_read_headers(int fd, xs_tls_conn *tls, HttpBuf *buf) {
             char *eoh = strstr(buf->data, "\r\n\r\n");
             if (eoh) return (size_t)(eoh - buf->data) + 4;
         }
-        int nr = tls ? xs_tls_read(tls, tmp, sizeof tmp)
-                     : (int)read(fd, tmp, sizeof tmp);
+        int nr = tls ? unlocked_tls_read(tls, tmp, sizeof tmp)
+                     : (int)unlocked_read(fd, tmp, sizeof tmp);
         if (nr <= 0) return 0;
         httpbuf_append(buf, tmp, (size_t)nr);
         if (buf->len > 64 * 1024) return 0;  /* header bomb */
@@ -552,8 +578,8 @@ static void http_read_chunked(int fd, xs_tls_conn *tls,
             if (buf->len >= body_start + 5 &&
                 memcmp(buf->data + body_start, "0\r\n\r\n", 5) == 0) return;
         }
-        int nr = tls ? xs_tls_read(tls, tmp, sizeof tmp)
-                     : (int)read(fd, tmp, sizeof tmp);
+        int nr = tls ? unlocked_tls_read(tls, tmp, sizeof tmp)
+                     : (int)unlocked_read(fd, tmp, sizeof tmp);
         if (nr <= 0) return;
         httpbuf_append(buf, tmp, (size_t)nr);
     }
@@ -584,7 +610,7 @@ Value *http_do_request(const char *method, const char *url,
             return value_incref(XS_NULL_VAL);
         }
         if (use_tls) {
-            tls = xs_tls_connect(fd, host);
+            tls = unlocked_tls_connect(fd, host);
             if (!tls) {
                 close(fd);
                 xs_runtime_error(span_zero(), "HttpError", NULL,
@@ -648,13 +674,13 @@ Value *http_do_request(const char *method, const char *url,
 
     /* send request */
     if (tls) {
-        if (xs_tls_write(tls, req.data, (int)req.len) < 0) {
+        if (unlocked_tls_write(tls, req.data, (int)req.len) < 0) {
             xs_tls_close(tls); httpbuf_free(&req); return value_incref(XS_NULL_VAL);
         }
     } else {
         size_t sent = 0;
         while (sent < req.len) {
-            ssize_t w = write(fd, req.data + sent, req.len - sent);
+            ssize_t w = unlocked_write(fd, req.data + sent, req.len - sent);
             if (w <= 0) { close(fd); httpbuf_free(&req); return value_incref(XS_NULL_VAL); }
             sent += (size_t)w;
         }
@@ -664,13 +690,13 @@ Value *http_do_request(const char *method, const char *url,
     /* send body */
     if (body && body_len > 0) {
         if (tls) {
-            if (xs_tls_write(tls, body, (int)body_len) < 0) {
+            if (unlocked_tls_write(tls, body, (int)body_len) < 0) {
                 xs_tls_close(tls); return value_incref(XS_NULL_VAL);
             }
         } else {
             size_t sent = 0;
             while (sent < body_len) {
-                ssize_t w = write(fd, body + sent, body_len - sent);
+                ssize_t w = unlocked_write(fd, body + sent, body_len - sent);
                 if (w <= 0) { close(fd); return value_incref(XS_NULL_VAL); }
                 sent += (size_t)w;
             }
@@ -739,8 +765,8 @@ Value *http_do_request(const char *method, const char *url,
         /* no framing; read until close (legacy HTTP/1.0 path) */
         char tmp[4096];
         int nr;
-        while ((nr = tls ? xs_tls_read(tls, tmp, sizeof tmp)
-                         : (int)read(fd, tmp, sizeof tmp)) > 0)
+        while ((nr = tls ? unlocked_tls_read(tls, tmp, sizeof tmp)
+                         : (int)unlocked_read(fd, tmp, sizeof tmp)) > 0)
             httpbuf_append(&resp, tmp, (size_t)nr);
         server_close = 1;
     }
@@ -884,7 +910,7 @@ static Value *native_net_udp_recv(Interp *ig, Value **a, int n) {
     char *buf = xs_malloc(maxsz + 1);
     struct sockaddr_in from;
     socklen_t fromlen = sizeof(from);
-    ssize_t nr = recvfrom(fd, buf, maxsz, 0, (struct sockaddr*)&from, &fromlen);
+    ssize_t nr = unlocked_recvfrom(fd, buf, maxsz, 0, (struct sockaddr*)&from, &fromlen);
     if (nr < 0) { free(buf); return value_incref(XS_NULL_VAL); }
     buf[nr] = '\0';
     Value *result = xs_map_new();
@@ -966,7 +992,7 @@ static Value *native_net_send(Interp *ig, Value **a, int n) {
         return xs_int(-1);
     Value *fdv = map_get(a[0]->map, "fd");
     if (!fdv || VAL_TAG(fdv) != XS_INT) return xs_int(-1);
-    ssize_t w = write((int)VAL_INT(fdv), a[1]->s, strlen(a[1]->s));
+    ssize_t w = unlocked_write((int)VAL_INT(fdv), a[1]->s, strlen(a[1]->s));
     return xs_int((int64_t)w);
 #else
     (void)a; (void)n;
@@ -984,7 +1010,7 @@ static Value *native_net_recv(Interp *ig, Value **a, int n) {
     int maxsz = 4096;
     if (n >= 2 && VAL_TAG(a[1]) == XS_INT) maxsz = (int)VAL_INT(a[1]);
     char *buf = xs_malloc(maxsz + 1);
-    ssize_t nr = read((int)VAL_INT(fdv), buf, maxsz);
+    ssize_t nr = unlocked_read((int)VAL_INT(fdv), buf, maxsz);
     if (nr <= 0) { free(buf); return value_incref(XS_NULL_VAL); }
     buf[nr] = '\0';
     Value *v = xs_str_n(buf, nr); free(buf); return v;

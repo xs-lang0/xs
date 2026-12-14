@@ -4,6 +4,7 @@
 #include "runtime/interp.h"
 #include "runtime/builtins.h"
 #include "runtime/concurrent.h"
+#include "runtime/error.h"
 #include "core/value.h"
 #include <stdlib.h>
 #include <string.h>
@@ -19,73 +20,54 @@
 /* threads */
 #include "core/xs_thread.h"
 
-typedef struct {
-    Interp *interp;  /* parent interp (used read-only for call_value) */
-    Value  *fn;      /* function to call: incref'd before thread start */
-    Value  *result;  /* output: set by the thread */
-} ThreadArg;
-
-static void *thread_entry(void *arg) {
-    ThreadArg *ta = (ThreadArg *)arg;
-    /* Call the XS function in isolation.
-       Since XS values are not thread-safe we keep it simple:
-       the function receives no arguments and its return value is
-       stored for later retrieval via thread.join(). */
-    ta->result = call_value(ta->interp, ta->fn, NULL, 0, "thread.spawn");
-    env_pool_drain();
-    return NULL;
-}
-
-/* forward declaration so the non-POSIX stub in spawn can reference join */
-static Value *native_thread_join(Interp *ig, Value **a, int n);
-
+/* The same tasks `spawn` makes, so `await` takes them too. The VM passes
+   no interpreter, and has its own table of them. */
 static Value *native_thread_spawn(Interp *ig, Value **a, int n) {
-    if (n < 1 || (VAL_TAG(a[0]) != XS_FUNC && VAL_TAG(a[0]) != XS_NATIVE))
-        return xs_str("error: thread.spawn requires a callable");
-
-    ThreadArg *ta = xs_malloc(sizeof(ThreadArg));
-    ta->interp = ig;
-    ta->fn     = value_incref(a[0]);
-    ta->result = NULL;
-
-    xs_thread_t tid;
-    if (xs_thread_create(&tid, thread_entry, ta) != 0) {
-        value_decref(ta->fn);
-        free(ta);
-        return xs_str("error: thread creation failed");
+    if (n < 1 || !value_is_callable(a[0])) {
+        xs_runtime_error(span_zero(), "TypeError", NULL, "thread.spawn needs a function");
+        return value_incref(XS_NULL_VAL);
     }
-
-    XSMap *handle = map_new();
-    map_take(handle, "_tid", xs_int((int64_t)(uintptr_t)tid));
-    map_take(handle, "_targ", xs_int((int64_t)(uintptr_t)ta));
-    map_take(handle, "status", xs_str("running"));
-    return xs_module(handle);
+    Value *task;
+#ifdef XSC_ENABLE_VM
+    if (!ig) {
+        extern _Thread_local struct VM *g_vm_for_invoke;
+        Value *vm_spawn_real(struct VM *parent, Value *closure);
+        task = vm_spawn_real(g_vm_for_invoke, a[0]);
+    } else
+#endif
+    task = xs_spawn_thread(ig, a[0]);
+    if (VAL_TAG(task) == XS_MAP) map_take(task->map, "status", xs_str("running"));
+    return task;
 }
 
 static Value *native_thread_join(Interp *ig, Value **a, int n) {
-    (void)ig;
-    if (n < 1 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE))
-        return xs_str("error: thread.join requires a thread handle");
-    Value *tid_v  = map_get(a[0]->map, "_tid");
-    Value *targ_v = map_get(a[0]->map, "_targ");
-    if (!tid_v || VAL_TAG(tid_v) != XS_INT || !targ_v || VAL_TAG(targ_v) != XS_INT)
-        return xs_str("error: invalid thread handle");
-
-    xs_thread_t tid = (xs_thread_t)(uintptr_t)VAL_INT(tid_v);
-    ThreadArg *ta = (ThreadArg *)(uintptr_t)VAL_INT(targ_v);
-
-    int err = xs_thread_join(tid, NULL);
-    if (err != 0)
-        return xs_str("error: thread join failed");
-
-    Value *result = ta->result ? ta->result : value_incref(XS_NULL_VAL);
-    value_decref(ta->fn);
-    free(ta);
-
-    /* Update handle status */
+    Value *id = n > 0 && VAL_TAG(a[0]) == XS_MAP ? map_get_lit(a[0]->map, "_task_id") : NULL;
+    if (!id || VAL_TAG(id) != XS_INT) {
+        xs_runtime_error(span_zero(), "TypeError", NULL, "thread.join needs what thread.spawn returned");
+        return value_incref(XS_NULL_VAL);
+    }
+    int errored = 0;
+    Value *err = NULL, *r;
+#ifdef XSC_ENABLE_VM
+    if (!ig) {
+        Value *vm_await_task(int task_id, int *errored_out, Value **err_out);
+        r = vm_await_task((int)VAL_INT(id), &errored, &err);
+    } else
+#endif
+    r = xs_await_task_ex((int)VAL_INT(id), &errored, &err);
     map_take(a[0]->map, "status", xs_str("joined"));
-
-    return result;
+    if (err) {
+        /* it threw: so does the join */
+        if (ig) {
+            if (ig->cf.value) value_decref(ig->cf.value);
+            ig->cf.signal = CF_THROW;
+            ig->cf.value  = err;
+        } else {
+            if (g_xs_pending_throw) value_decref(g_xs_pending_throw);
+            g_xs_pending_throw = err;
+        }
+    }
+    return r;
 }
 
 static Value *native_thread_id(Interp *ig, Value **a, int n) {
