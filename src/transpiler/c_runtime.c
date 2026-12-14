@@ -1060,7 +1060,10 @@ const CRuntimePart *c_runtime_parts(void) {
       "        XS_EACH(b.m, k, v) xs_set(r.m, k, v);\n"
       "        return r;\n"
       "    }\n"
-      "    return xs_cat(a, b);\n"
+      "    if (a.tag == XT_STR || b.tag == XT_STR || a.tag == XT_CHAR || b.tag == XT_CHAR) return xs_cat(a, b);\n"
+      "    xs_val r;\n"
+      "    if (a.tag == XT_MAP && xs_overloaded(a, b, NULL, \"++\", 0, &r)) return r;\n"
+      "    return xs_fail(\"type mismatch\", \"operator '++' is not defined for these operands\");\n"
       "}\n");
     add_part("core", "xs_dur_text",
       "/* ---- text of a value ---- */\n"
@@ -1261,10 +1264,17 @@ const CRuntimePart *c_runtime_parts(void) {
       "        if (d && d->tag == XT_ARR) return xs_in(x, *d);\n"
       "        return xs_get(d ? d->m : c.m, xs_show(x)) != NULL;\n"
       "    }\n"
-      "    case XT_STR: return x.tag == XT_STR && strstr(c.s, x.s) != NULL;\n"
+      "    case XT_STR: case XT_CHAR: return (x.tag == XT_STR || x.tag == XT_CHAR) && strstr(c.s, x.s) != NULL;\n"
       "    case XT_RANGE: return x.tag == XT_INT && xs_rng_has(c.r, x.i);\n"
       "    default: return 0;\n"
       "    }\n"
+      "}\n");
+    add_part("core", "xs_in_op",
+      "/* x in c: nothing is in a number, a bool or a duration */\n"
+      "static xs_val xs_in_op(xs_val x, xs_val c) {\n"
+      "    if (xs_is_num(c) || c.tag == XT_BOOL || c.tag == XT_DUR)\n"
+      "        return xs_fail(\"type mismatch\", \"operator 'in' is not defined for these operands\");\n"
+      "    return XS_BOOL(xs_in(x, c));\n"
       "}\n");
     add_part("core", "xs_kind_of",
       "static int xs_kind_of(xs_val v) { return xs_is_num(v) ? 1 : v.tag == XT_STR ? 2 : v.tag == XT_DUR ? 3 : 0; }\n");
@@ -1381,10 +1391,10 @@ const CRuntimePart *c_runtime_parts(void) {
     add_part("core", "xs_call",
       "static xs_val xs_call(xs_val f, xs_val *a, int n) { return xs_call_given(f, a, n, (uint64_t)n); }\n");
     add_part("core", "xs_cb",
-      "/* from a builtin that takes a function: nothing more runs after an error,\n"
-      "   and something that isn't a function gives null */\n"
+      "/* from a builtin that takes a function: nothing more runs after an error */\n"
       "static xs_val xs_cb(xs_val f, xs_val *a, int n) {\n"
-      "    if (xs_err || (f.tag != XT_FN && f.tag != XT_NAT && f.tag != XT_OVL && f.tag != XT_MAP && f.tag != XT_MOD)) return XS_NULL;\n"
+      "    if (xs_err) return XS_NULL;\n"
+      "    if (!xs_callable(f) && !((f.tag == XT_MAP || f.tag == XT_MOD) && xs_get(f.m, \"__fields\"))) return xs_not_callable(f);\n"
       "    return xs_call(f, a, n);\n"
       "}\n");
     add_part("core", "XS_GIVEN",
@@ -1599,6 +1609,10 @@ const CRuntimePart *c_runtime_parts(void) {
       "        else { xs_seth(o.m, k->s, k->h, v); k->at = xs_find(o.m, k->s, k->h); }\n"
       "    } else if (o.tag == XT_TUP) xs_fail(\"TypeError\", \"tuples are immutable; cannot assign field '%s'\", k->s);\n"
       "}\n");
+    add_part("core", "xs_u8len",
+      "static int64_t xs_u8len(const char *s);\n");
+    add_part("core", "xs_cslice",
+      "static xs_val xs_cslice(const char *s, int64_t a, int64_t b, int has_end);\n");
     add_part("core", "xs_index_slow",
       "static xs_val xs_index_slow(xs_val c, xs_val i) {\n"
       "    if ((c.tag == XT_ARR || c.tag == XT_TUP) && i.tag == XT_INT) {\n"
@@ -1606,6 +1620,14 @@ const CRuntimePart *c_runtime_parts(void) {
       "        if (k < 0 || k >= c.a->n)\n"
       "            return xs_fail(\"IndexError\", \"index %lld out of bounds (len %d)\", (long long)i.i, c.a->n);\n"
       "        return c.a->v[k];\n"
+      "    }\n"
+      "    if (i.tag == XT_RANGE && c.tag == XT_STR) {\n"
+      "        /* the bounds wrap first, then ..= takes one more */\n"
+      "        int64_t n = xs_u8len(c.s), a = i.r->a, b = i.r->b;\n"
+      "        if (a < 0) a += n;\n"
+      "        if (b < 0) b += n;\n"
+      "        if (i.r->incl && b < INT64_MAX) b++;\n"
+      "        return xs_cslice(c.s, a < 0 ? 0 : a, b < 0 ? 0 : b, 1);\n"
       "    }\n"
       "    if (i.tag == XT_RANGE && (c.tag == XT_ARR || c.tag == XT_TUP || c.tag == XT_STR)) {\n"
       "        int64_t n = c.tag == XT_STR ? (int64_t)strlen(c.s) : c.a->n, a = i.r->a, b = i.r->b;\n"
@@ -1695,6 +1717,58 @@ const CRuntimePart *c_runtime_parts(void) {
       "static int64_t xs_u8len(const char *s) { int64_t n = 0; int cp; for (; *s; n++) s += xs_u8(s, &cp); return n; }\n");
     add_part("core", "xs_ascii",
       "static int xs_ascii(const char *s) { for (; *s; s++) if ((unsigned char)*s >= 0x80) return 0; return 1; }\n");
+    add_part("core", "xs_cskip",
+      "static const char *xs_cskip(const char *s, int64_t k) { int cp; for (; k > 0 && *s; k--) s += xs_u8(s, &cp); return s; }\n");
+    add_part("core", "xs_cpos",
+      "/* the character at byte at is the how many'th; -1 for none */\n"
+      "static int64_t xs_cpos(const char *s, const char *at) {\n"
+      "    int64_t n = 0;\n"
+      "    int cp;\n"
+      "    if (!at) return -1;\n"
+      "    while (s < at && *s) { s += xs_u8(s, &cp); n++; }\n"
+      "    return n;\n"
+      "}\n");
+    add_part("core", "xs_cslice",
+      "/* characters a..b (b left out with has_end 0); negative ones count from the end */\n"
+      "static xs_val xs_cslice(const char *s, int64_t a, int64_t b, int has_end) {\n"
+      "    int64_t n = xs_u8len(s);\n"
+      "    if (a < 0) a += n;\n"
+      "    if (!has_end) b = n;\n"
+      "    else if (b < 0) b += n;\n"
+      "    if (a < 0) a = 0;\n"
+      "    if (b > n) b = n;\n"
+      "    if (a >= b) return XS_STR(\"\");\n"
+      "    const char *p = xs_cskip(s, a);\n"
+      "    return xs_strn(p, (size_t)(xs_cskip(p, b - a) - p));\n"
+      "}\n");
+    add_part("core", "xs_cpad",
+      "/* s padded to width characters with the first character of fill: on the\n"
+      "   left (where 0), right (1) or both (2) */\n"
+      "static xs_val xs_cpad(const char *s, int64_t width, xs_val fill, int where) {\n"
+      "    const char *f = (fill.tag == XT_STR || fill.tag == XT_CHAR) && fill.s[0] ? fill.s : \" \";\n"
+      "    int cp;\n"
+      "    size_t fl = (size_t)xs_u8(f, &cp), sl = strlen(s);\n"
+      "    int64_t n = xs_u8len(s);\n"
+      "    if (width <= n) return XS_STR((char *)s);\n"
+      "    int64_t pad = width - n, left = where == 0 ? pad : where == 2 ? pad / 2 : 0;\n"
+      "    xs_sb b = {0};\n"
+      "    for (int64_t k = 0; k < pad; k++) {\n"
+      "        if (k == left) xs_sbs(&b, s);\n"
+      "        for (size_t i = 0; i < fl; i++) xs_sbc(&b, f[i]);\n"
+      "    }\n"
+      "    if (left == pad) xs_sbs(&b, s);\n"
+      "    return XS_STR(xs_sbz(&b));\n"
+      "}\n");
+    add_part("core", "xs_ctrunc",
+      "/* at most m characters, the end of them suffix when s is longer */\n"
+      "static xs_val xs_ctrunc(const char *s, int64_t m, const char *suffix) {\n"
+      "    if (m < 0) m = 0;\n"
+      "    int64_t n = xs_u8len(s), sn = xs_u8len(suffix), cut = m - sn;\n"
+      "    if (n <= m) return XS_STR((char *)s);\n"
+      "    if (cut < 0) cut = 0;\n"
+      "    xs_val h = xs_cslice(s, 0, cut, 1), t = xs_cslice(suffix, 0, m - cut, 1);\n"
+      "    return xs_cat(h, t);\n"
+      "}\n");
     add_part("core", "xs_frame",
       "/* ---- loops ---- */\n"
       "typedef struct xs_frame xs_frame;\n");
@@ -1906,7 +1980,7 @@ const CRuntimePart *c_runtime_parts(void) {
       "    X(contains_key) X(contains) X(includes) X(delete) X(remove) X(clear) X(keys) X(values) X(entries) X(items) \\\n"
       "    X(to_pairs) X(to_array) X(collect) X(to_list) X(next) X(map) X(filter) X(reduce) X(fold) X(each) X(for_each) \\\n"
       "    X(any) X(all) X(count) X(find) X(index_of) X(find_index) X(sort) X(reverse) X(slice) X(concat) X(extend) X(join) \\\n"
-      "    X(first) X(head) X(last) X(tail) X(init) X(clone) X(copy) X(is_empty) X(sum) X(total) X(min) X(max) X(enumerate) \\\n"
+      "    X(first) X(head) X(last) X(tail) X(init) X(clone) X(copy) X(is_empty) X(sum) X(product) X(total) X(min) X(max) X(enumerate) \\\n"
       "    X(flat) X(flatten) X(take) X(skip) X(unique) X(step) X(stride) X(chunks) X(windows) X(pairwise) X(to_map) X(avg) \\\n"
       "    X(mean) X(cycle) X(count_by) X(sample) X(shuffle) X(sum_by) X(from_chars) X(merge) X(union) X(intersection) \\\n"
       "    X(difference) X(most_common) X(start) X(end) X(split) X(chars) X(graphemes) X(to_chars) X(bytes) X(to_bytes) \\\n"
@@ -1915,8 +1989,9 @@ const CRuntimePart *c_runtime_parts(void) {
       "    X(replace_one) X(repeat) X(rfind) X(last_index_of) X(substr) X(substring) X(to_int) X(as_int) X(to_float) X(as_float) \\\n"
       "    X(to_str) X(to_string) X(as_str) X(abs) X(floor) X(ceil) X(round) X(trunc) X(is_a) X(is_some) X(is_none) X(unwrap_or) \\\n"
       "    X(send) X(recv) X(try_recv) X(recv_pair) X(close) X(is_closed) X(cap) X(is_full) X(test) X(is_match) X(match) \\\n"
-      "    X(source) X(pattern) X(subscribe) X(update) X(value) X(elapsed) X(elapsed_ms) X(reset) X(peek) X(intersperse)\n");
-    add_part("core", "XM_END XM_NONE XM_abs XM_add XM_all XM_any XM_append XM_as_float XM_as_int XM_as_str XM_avg XM_byte_len XM_bytes XM_bytes_len XM_cap XM_ceil XM_char_len XM_chars XM_chunks XM_clear XM_clone XM_close XM_collect XM_concat XM_contains XM_contains_key XM_copy XM_count XM_count_by XM_cycle XM_delete XM_difference XM_each XM_elapsed XM_elapsed_ms XM_end XM_ends_with XM_endswith XM_entries XM_enumerate XM_extend XM_filter XM_find XM_find_index XM_first XM_flat XM_flatten XM_floor XM_fold XM_for_each XM_from_chars XM_get XM_get_or XM_graphemes XM_has XM_has_key XM_head XM_includes XM_index_of XM_init XM_insert XM_intersection XM_intersperse XM_is_a XM_is_closed XM_is_empty XM_is_full XM_is_match XM_is_none XM_is_some XM_items XM_join XM_keys XM_last XM_last_index_of XM_len XM_length XM_lower XM_ltrim XM_map XM_match XM_max XM_mean XM_merge XM_min XM_most_common XM_next XM_pairwise XM_pattern XM_peek XM_pop XM_pop_back XM_pop_front XM_prepend XM_push XM_push_back XM_push_front XM_recv XM_recv_pair XM_reduce XM_remove XM_repeat XM_replace XM_replace_all XM_replace_first XM_replace_one XM_reset XM_reverse XM_rfind XM_round XM_rtrim XM_sample XM_send XM_set XM_shift XM_shuffle XM_size XM_skip XM_slice XM_sort XM_source XM_split XM_start XM_starts_with XM_startswith XM_step XM_stride XM_subscribe XM_substr XM_substring XM_sum XM_sum_by XM_tail XM_take XM_test XM_to_array XM_to_bytes XM_to_chars XM_to_float XM_to_int XM_to_list XM_to_lower XM_to_map XM_to_pairs XM_to_str XM_to_string XM_to_upper XM_total XM_trim XM_trim_end XM_trim_left XM_trim_right XM_trim_start XM_trunc XM_try_recv XM_union XM_unique XM_unshift XM_unwrap_or XM_update XM_upper XM_value XM_values XM_windows XS_ENUM",
+      "    X(source) X(pattern) X(subscribe) X(update) X(value) X(elapsed) X(elapsed_ms) X(reset) X(peek) X(intersperse) \\\n"
+      "    X(pad_left) X(pad_right) X(lpad) X(rpad) X(pad_start) X(pad_end) X(center) X(truncate) X(split_at) X(format)\n");
+    add_part("core", "XM_END XM_NONE XM_abs XM_add XM_all XM_any XM_append XM_as_float XM_as_int XM_as_str XM_avg XM_byte_len XM_bytes XM_bytes_len XM_cap XM_ceil XM_char_len XM_chars XM_chunks XM_clear XM_clone XM_close XM_collect XM_concat XM_contains XM_contains_key XM_copy XM_count XM_count_by XM_cycle XM_delete XM_difference XM_each XM_elapsed XM_elapsed_ms XM_end XM_ends_with XM_endswith XM_entries XM_enumerate XM_extend XM_filter XM_find XM_find_index XM_first XM_flat XM_flatten XM_floor XM_fold XM_for_each XM_from_chars XM_get XM_get_or XM_graphemes XM_has XM_has_key XM_head XM_includes XM_index_of XM_init XM_insert XM_intersection XM_intersperse XM_is_a XM_is_closed XM_is_empty XM_is_full XM_is_match XM_is_none XM_is_some XM_items XM_join XM_keys XM_last XM_last_index_of XM_len XM_length XM_lower XM_ltrim XM_map XM_match XM_max XM_mean XM_merge XM_min XM_most_common XM_next XM_pairwise XM_pattern XM_peek XM_pop XM_pop_back XM_pop_front XM_prepend XM_product XM_push XM_push_back XM_push_front XM_recv XM_recv_pair XM_reduce XM_remove XM_repeat XM_replace XM_replace_all XM_replace_first XM_replace_one XM_reset XM_reverse XM_rfind XM_round XM_rtrim XM_sample XM_send XM_set XM_shift XM_shuffle XM_size XM_skip XM_slice XM_sort XM_source XM_split XM_start XM_starts_with XM_startswith XM_step XM_stride XM_subscribe XM_substr XM_substring XM_sum XM_sum_by XM_tail XM_take XM_test XM_to_array XM_to_bytes XM_to_chars XM_to_float XM_to_int XM_to_list XM_to_lower XM_to_map XM_to_pairs XM_to_str XM_to_string XM_to_upper XM_total XM_trim XM_trim_end XM_trim_left XM_trim_right XM_trim_start XM_trunc XM_try_recv XM_union XM_unique XM_unshift XM_unwrap_or XM_update XM_upper XM_value XM_values XM_windows XM_pad_left XM_pad_right XM_lpad XM_rpad XM_pad_start XM_pad_end XM_center XM_truncate XM_split_at XM_format XS_ENUM",
       "enum { XM_NONE,\n"
       "#define XS_ENUM(n) XM_##n,\n"
       "    XS_METHODS(XS_ENUM)\n"
@@ -1925,16 +2000,21 @@ const CRuntimePart *c_runtime_parts(void) {
       "static int64_t xs_argi(xs_val *a, int n, int i, int64_t d) {\n"
       "    return i >= n ? d : a[i].tag == XT_INT ? a[i].i : a[i].tag == XT_FLOAT ? (int64_t)a[i].f : d;\n"
       "}\n");
-    add_part("core", "xs_sum_of",
-      "static xs_val xs_sum_of(xs_arr *a) {\n"
-      "    int64_t s = 0;\n"
-      "    double f = 0;\n"
-      "    int fl = 0;\n"
-      "    for (int i = 0; i < a->n; i++) {\n"
-      "        if (a->v[i].tag == XT_INT) s += a->v[i].i;\n"
-      "        else if (a->v[i].tag == XT_FLOAT) { f += a->v[i].f; fl = 1; }\n"
+    add_part("core", "xs_fold",
+      "/* the sum or product of numbers, past 64 bits; a float in it makes a float */\n"
+      "static xs_val xs_fold(const xs_val *v, int n, int mul, const char *who) {\n"
+      "    xs_val acc = XS_INT(mul ? 1 : 0);\n"
+      "    for (int i = 0; i < n && !xs_err; i++) {\n"
+      "        if (!xs_is_num(v[i])) return xs_fail(\"TypeError\", \"%s expected numbers, got %s\", who, xs_tstr(v[i]));\n"
+      "        acc = mul ? xs_mul(acc, v[i]) : xs_add(acc, v[i]);\n"
       "    }\n"
-      "    return fl ? XS_FLOAT(f + (double)s) : XS_INT(s);\n"
+      "    return acc;\n"
+      "}\n");
+    add_part("core", "xs_mean",
+      "static xs_val xs_mean(const xs_val *v, int n, const char *who) {\n"
+      "    if (!n) return XS_FLOAT(0.0);\n"
+      "    xs_val s = xs_fold(v, n, 0, who);\n"
+      "    return xs_err ? XS_NULL : XS_FLOAT(xs_d(s) / (double)n);\n"
       "}\n");
     add_part("core", "xs_sort",
       "static void xs_sort(xs_arr *a, xs_val f) {\n"
@@ -2080,17 +2160,13 @@ const CRuntimePart *c_runtime_parts(void) {
       "        *r = acc;\n"
       "        return 1;\n"
       "    }\n"
-      "    case XM_sum: case XM_total: *r = xs_sum_of(a); return 1;\n"
-      "    case XM_avg: case XM_mean: {\n"
-      "        double s = 0;\n"
-      "        for (int i = 0; i < a->n; i++) if (a->v[i].tag == XT_INT || a->v[i].tag == XT_FLOAT) s += xs_d(a->v[i]);\n"
-      "        *r = XS_FLOAT(a->n ? s / a->n : 0.0);\n"
-      "        return 1;\n"
-      "    }\n"
+      "    case XM_sum: case XM_total: *r = xs_fold(a->v, a->n, 0, \".sum()\"); return 1;\n"
+      "    case XM_product: *r = xs_fold(a->v, a->n, 1, \".product()\"); return 1;\n"
+      "    case XM_avg: case XM_mean: *r = xs_mean(a->v, a->n, \".avg()\"); return 1;\n"
       "    case XM_sum_by:\n"
       "        if (n < 1) return 0;\n"
       "        if (!xs_arr_method(o, XM_map, v, n, &t)) return 0;\n"
-      "        *r = xs_sum_of(t.a);\n"
+      "        if (!xs_err) *r = xs_fold(t.a->v, t.a->n, 0, \".sum_by()\");\n"
       "        return 1;\n"
       "    case XM_min: case XM_max:\n"
       "        if (a->n) *r = a->v[0];\n"
@@ -2204,6 +2280,8 @@ const CRuntimePart *c_runtime_parts(void) {
       "    *out = neg ? xs_neg(r) : r;\n"
       "    return 0;\n"
       "}\n");
+    add_part("core", "xs_b_format",
+      "static xs_val xs_b_format(xs_val *a, int n);\n");
     add_part("core", "xs_str_method",
       "static int xs_str_method(xs_val o, int id, xs_val *v, int n, xs_val *r) {\n"
       "    const char *s = o.s, *f;\n"
@@ -2218,14 +2296,40 @@ const CRuntimePart *c_runtime_parts(void) {
       "    case XM_contains: case XM_includes: *r = XS_BOOL(a && strstr(s, a)); return 1;\n"
       "    case XM_starts_with: case XM_startswith: *r = XS_BOOL(a && strncmp(s, a, strlen(a)) == 0); return 1;\n"
       "    case XM_ends_with: case XM_endswith: *r = XS_BOOL(a && strlen(a) <= l && strcmp(s + l - strlen(a), a) == 0); return 1;\n"
-      "    case XM_index_of: case XM_find: f = a ? strstr(s, a) : NULL; *r = XS_INT(f ? f - s : -1); return 1;\n"
+      "    case XM_index_of: case XM_find: *r = XS_INT(xs_cpos(s, a ? strstr(s, a) : NULL)); return 1;\n"
       "    case XM_rfind: case XM_last_index_of: {\n"
-      "        int64_t at = -1;\n"
-      "        if (a && *a) for (f = strstr(s, a); f; f = strstr(f + 1, a)) at = f - s;\n"
-      "        *r = XS_INT(at);\n"
+      "        const char *at = NULL;\n"
+      "        if (a && *a) for (f = strstr(s, a); f; f = strstr(f + 1, a)) at = f;\n"
+      "        *r = XS_INT(xs_cpos(s, at));\n"
       "        return 1;\n"
       "    }\n"
-      "    case XM_split: *r = xs_split(s, a ? a : \" \"); return 1;\n"
+      "    case XM_split_at: {\n"
+      "        if (x.tag != XT_INT) return 0;\n"
+      "        int64_t k = x.i, m = xs_u8len(s);\n"
+      "        if (k < 0) k += m;\n"
+      "        if (k < 0) k = 0;\n"
+      "        *r = xs_pair(xs_cslice(s, 0, k, 1), xs_cslice(s, k, 0, 0));\n"
+      "        return 1;\n"
+      "    }\n"
+      "    case XM_pad_left: case XM_pad_right: case XM_center:\n"
+      "        if (x.tag != XT_INT) return 0;\n"
+      "        /* fall through */\n"
+      "    case XM_lpad: case XM_pad_start: case XM_rpad: case XM_pad_end:\n"
+      "        *r = xs_cpad(s, x.tag == XT_INT ? x.i : 0, n > 1 ? v[1] : XS_NULL,\n"
+      "                     id == XM_center ? 2 : id == XM_pad_left || id == XM_lpad || id == XM_pad_start ? 0 : 1);\n"
+      "        return 1;\n"
+      "    case XM_format: {\n"
+      "        xs_val *t = xs_alloc((size_t)(n + 1) * sizeof *t);\n"
+      "        t[0] = o;\n"
+      "        if (n) memcpy(t + 1, v, (size_t)n * sizeof *t);\n"
+      "        *r = xs_b_format(t, n + 1);\n"
+      "        return 1;\n"
+      "    }\n"
+      "    case XM_truncate:\n"
+      "        if (x.tag != XT_INT) return 0;\n"
+      "        *r = xs_ctrunc(s, x.i, n > 1 && v[1].tag == XT_STR ? v[1].s : \"...\");\n"
+      "        return 1;\n"
+      "    case XM_split: if (!a || *a) { *r = xs_split(s, a ? a : \" \"); return 1; } /* fall through */\n"
       "    case XM_chars: case XM_graphemes: case XM_to_chars: {\n"
       "        int cp, k;\n"
       "        *r = xs_arr_new((int)l);\n"
@@ -2243,16 +2347,16 @@ const CRuntimePart *c_runtime_parts(void) {
       "    case XM_replace_first: case XM_replace_one: *r = !a || n < 2 || v[1].tag != XT_STR ? o : xs_replace(s, a, v[1].s, 1); return 1;\n"
       "    case XM_repeat: if (x.tag != XT_INT) return 0; *r = xs_mul_slow(o, x); return 1;\n"
       "    case XM_slice: case XM_substr: case XM_substring: {\n"
-      "        int64_t b = x.tag == XT_INT ? x.i : 0, e = n > 1 && v[1].tag == XT_INT ? v[1].i : (int64_t)l, m = (int64_t)l;\n"
-      "        if (id != XM_slice) return 0;\n"
-      "        if (b < 0) b += m;\n"
-      "        if (e < 0) e += m;\n"
-      "        if (b < 0) b = 0;\n"
-      "        if (e > m) e = m;\n"
-      "        *r = b < e ? xs_strn(s + b, (size_t)(e - b)) : XS_STR(\"\");\n"
+      "        int end = n > 1 && v[1].tag == XT_INT;\n"
+      "        *r = xs_cslice(s, x.tag == XT_INT ? x.i : 0, end ? v[1].i : 0, end);\n"
       "        return 1;\n"
       "    }\n"
-      "    case XM_join: if (n < 1) return 0; if (x.tag == XT_ARR || x.tag == XT_TUP) *r = XS_STR(xs_joined(x.a, s)); return 1;\n"
+      "    case XM_join:\n"
+      "        if (n < 1) return 0;\n"
+      "        if (x.tag == XT_STR || x.tag == XT_CHAR) xs_str_method(x, XM_chars, v, 0, &x);\n"
+      "        if (x.tag == XT_ARR || x.tag == XT_TUP) *r = XS_STR(xs_joined(x.a, s));\n"
+      "        else *r = xs_fail(\"TypeError\", \"join() expected an array, got %s\", xs_tstr(x));\n"
+      "        return 1;\n"
       "    case XM_upper: case XM_to_upper: case XM_lower: case XM_to_lower: {\n"
       "        if (!xs_ascii(s)) return 0;\n"
       "        char *t = xs_sdupn(s, l);\n"
@@ -2335,13 +2439,17 @@ const CRuntimePart *c_runtime_parts(void) {
       "    case XM_len: case XM_size: case XM_length: *r = XS_INT(m->len); return 1;\n"
       "    case XM_is_empty: *r = XS_BOOL(m->len == 0); return 1;\n"
       "    case XM_has: case XM_has_key: case XM_contains_key: case XM_contains: case XM_includes:\n"
-      "        *r = XS_BOOL(x.tag == XT_STR && xs_get(m, x.s));\n"
+      "    case XM_get: case XM_get_or: {\n"
+      "        /* a key that isn't a string means its text, as m[k] does */\n"
+      "        char b[64];\n"
+      "        int get = id == XM_get || id == XM_get_or;\n"
+      "        if (get && x.tag != XT_STR && (!n || xs_get(m, \"__type\"))) return 0;\n"
+      "        const char *k = n ? xs_keytext(x, b, sizeof b) : NULL;\n"
+      "        p = k ? xs_get(m, k) : NULL;\n"
+      "        if (!get) *r = XS_BOOL(p != NULL);\n"
+      "        else *r = p ? *p : n > 1 ? v[1] : XS_NULL;\n"
       "        return 1;\n"
-      "    case XM_get: case XM_get_or:\n"
-      "        if (x.tag != XT_STR) return 0;\n"
-      "        p = xs_get(m, x.s);\n"
-      "        *r = p ? *p : n > 1 ? v[1] : XS_NULL;\n"
-      "        return 1;\n"
+      "    }\n"
       "    case XM_set: case XM_insert: if (n < 2 || x.tag != XT_STR) return 0; xs_set(m, x.s, v[1]); return 1;\n"
       "    case XM_delete: case XM_remove:\n"
       "        if (xs_get(m, \"__type\") || xs_get(m, \"__methods\")) return 0;\n"
@@ -2458,6 +2566,8 @@ const CRuntimePart *c_runtime_parts(void) {
       "            return xs_call_self(o, *f, a, n, !(w && w->tag == XT_FN && w->c->p->self));\n"
       "        }\n"
       "        if (f && f->tag == XT_MAP && xs_get(f->m, \"__fields\")) return xs_construct(*f, a, n, 0);\n"
+      "        if (k->id == XM_is_some || k->id == XM_is_none) return XS_BOOL(k->id == XM_is_some);\n"
+      "        if (k->id == XM_unwrap_or) return o;\n"
       "        return xs_no_method(o, k->s);\n"
       "    }\n"
       "    if (k->id == XM_is_none) return XS_BOOL(o.tag == XT_NULL);\n"
@@ -2594,18 +2704,39 @@ const CRuntimePart *c_runtime_parts(void) {
       "XS_FN(xs_b_bool) { return XS_BOOL(n && xs_truthy(a[0])); }\n");
     add_part("core", "xs_b_type",
       "XS_FN(xs_b_type) { return xs_str(n ? xs_typename(a[0]) : \"null\"); }\n");
+    add_part("core", "xs_b_type_of",
+      "/* type()'s answer, a built-in one capitalised */\n"
+      "XS_FN(xs_b_type_of) {\n"
+      "    static const char *const names[][2] = {\n"
+      "        {\"null\", \"Null\"}, {\"bool\", \"Bool\"}, {\"int\", \"Int\"}, {\"float\", \"Float\"}, {\"str\", \"Str\"},\n"
+      "        {\"char\", \"Char\"}, {\"array\", \"Array\"}, {\"tuple\", \"Tuple\"}, {\"map\", \"Map\"}, {\"fn\", \"Fn\"},\n"
+      "        {\"range\", \"Range\"}, {\"duration\", \"Duration\"}, {\"module\", \"Map\"}, {\"re\", \"Re\"}, {\"signal\", \"Signal\"},\n"
+      "    };\n"
+      "    const char *t = n ? xs_typename(a[0]) : \"null\";\n"
+      "    for (size_t k = 0; k < sizeof names / sizeof names[0]; k++)\n"
+      "        if (strcmp(t, names[k][0]) == 0) return XS_STR(names[k][1]);\n"
+      "    return xs_str(t);\n"
+      "}\n");
     add_part("core", "xs_b_range",
       "XS_FN(xs_b_range) {\n"
-      "    int64_t s = 0, e = 0, st = 1;\n"
-      "    if (!n) return xs_arr_new(0);\n"
-      "    if (n == 1) e = a[0].tag == XT_INT ? a[0].i : 0;\n"
-      "    else { s = a[0].tag == XT_INT ? a[0].i : 0; e = a[1].tag == XT_INT ? a[1].i : 0; }\n"
-      "    if (n > 2 && a[2].tag == XT_INT) st = a[2].i;\n"
-      "    if (!st) { fprintf(stderr, \"range: step cannot be zero\\n\"); return xs_range(0, 0, 0, 1); }\n"
-      "    return xs_range(s, e, 0, st);\n"
+      "    int64_t v[3] = { 0, 0, 1 };\n"
+      "    if (n < 1 || n > 3) return xs_fail(\"TypeError\", \"range() takes 1 to 3 ints, got %d arguments\", n);\n"
+      "    for (int k = 0; k < n; k++) {\n"
+      "        if (a[k].tag != XT_INT) return xs_fail(\"TypeError\", \"range() expected ints, got %s\", xs_tstr(a[k]));\n"
+      "        v[n == 1 ? 1 : k] = a[k].i;\n"
+      "    }\n"
+      "    if (!v[2]) return xs_fail(\"ValueError\", \"range() step cannot be zero\");\n"
+      "    return xs_range(v[0], v[1], 0, v[2]);\n"
       "}\n");
     add_part("core", "xs_b_abs",
-      "XS_FN(xs_b_abs) { xs_val r; return !n ? XS_INT(0) : xs_is_num(a[0]) && xs_num_method(a[0], XM_abs, a, 0, &r) ? r : a[0]; }\n");
+      "XS_FN(xs_b_abs) {\n"
+      "    xs_val r;\n"
+      "    if (!n) return XS_INT(0);\n"
+      "    if (a[0].tag == XT_DUR) return XS_DUR(a[0].i < 0 ? -a[0].i : a[0].i);\n"
+      "    if (!xs_is_num(a[0])) return xs_fail(\"TypeError\", \"abs() expected a number, got %s\", xs_tstr(a[0]));\n"
+      "    xs_num_method(a[0], XM_abs, a, 0, &r);\n"
+      "    return r;\n"
+      "}\n");
     add_part("core", "xs_minmax",
       "static xs_val xs_minmax(xs_val *a, int n, int sign) {\n"
       "    if (n == 1 && a[0].tag == XT_ARR) { n = a[0].a->n; a = a[0].a->v; }\n"
@@ -2618,22 +2749,35 @@ const CRuntimePart *c_runtime_parts(void) {
       "XS_FN(xs_b_min) { return xs_minmax(a, n, -1); }\n");
     add_part("core", "xs_b_max",
       "XS_FN(xs_b_max) { return xs_minmax(a, n, 1); }\n");
-    add_part("core", "xs_f0",
-      "static double xs_f0(xs_val *a, int n) { return n ? xs_d(a[0]) : 0.0; }\n");
+    add_part("core", "xs_numarg",
+      "/* a number for the math functions; anything else is an error */\n"
+      "static int xs_numarg(xs_val *a, int n, int k, const char *fn, double *out) {\n"
+      "    if (k < n && xs_is_num(a[k])) { *out = xs_d(a[k]); return 1; }\n"
+      "    xs_fail(\"TypeError\", \"%s() expected a number, got %s\", fn, k < n ? xs_tstr(a[k]) : \"nothing\");\n"
+      "    return 0;\n"
+      "}\n");
     add_part("core", "XS_MATH1",
-      "#define XS_MATH1(name, fn) XS_FN(name) { return XS_FLOAT(n ? fn(xs_d(a[0])) : 0.0); }\n");
+      "#define XS_MATH1(name, fn) XS_FN(xs_b_##name) { double x; return xs_numarg(a, n, 0, #name, &x) ? XS_FLOAT(fn(x)) : XS_NULL; }\n");
     add_part("core", "xs_b_sqrt",
-      "XS_MATH1(xs_b_sqrt, sqrt)\n");
+      "XS_MATH1(sqrt, sqrt)\n");
     add_part("core", "xs_b_sin",
-      "XS_MATH1(xs_b_sin, sin)\n");
+      "XS_MATH1(sin, sin)\n");
     add_part("core", "xs_b_cos",
-      "XS_MATH1(xs_b_cos, cos)\n");
+      "XS_MATH1(cos, cos)\n");
     add_part("core", "xs_b_tan",
-      "XS_MATH1(xs_b_tan, tan)\n");
+      "XS_MATH1(tan, tan)\n");
     add_part("core", "xs_b_pow",
-      "XS_FN(xs_b_pow) { return XS_FLOAT(n < 2 ? 0.0 : pow(xs_d(a[0]), xs_d(a[1]))); }\n");
+      "XS_FN(xs_b_pow) {\n"
+      "    double x, y;\n"
+      "    return xs_numarg(a, n, 0, \"pow\", &x) && xs_numarg(a, n, 1, \"pow\", &y) ? XS_FLOAT(pow(x, y)) : XS_NULL;\n"
+      "}\n");
     add_part("core", "xs_b_log",
-      "XS_FN(xs_b_log) { return XS_FLOAT(!n ? 0.0 : n > 1 ? log(xs_f0(a, n)) / log(xs_d(a[1])) : log(xs_f0(a, n))); }\n");
+      "XS_FN(xs_b_log) {\n"
+      "    double x, b;\n"
+      "    if (!xs_numarg(a, n, 0, \"log\", &x)) return XS_NULL;\n"
+      "    if (n < 2) return XS_FLOAT(log(x));\n"
+      "    return xs_numarg(a, n, 1, \"log\", &b) ? XS_FLOAT(log(x) / log(b)) : XS_NULL;\n"
+      "}\n");
     add_part("core", "xs_whole",
       "static xs_val xs_whole(xs_val *a, int n, int id, const char *name) {\n"
       "    xs_val r;\n"
@@ -2705,12 +2849,48 @@ const CRuntimePart *c_runtime_parts(void) {
       "}\n");
     add_part("core", "xs_seq",
       "static int xs_seq(xs_val *a, int n) { return n > 0 && (a[0].tag == XT_ARR || a[0].tag == XT_TUP); }\n");
+    add_part("core", "xs_not_seq",
+      "static xs_val xs_not_seq(xs_val *a, int n, const char *fn) {\n"
+      "    return xs_fail(\"TypeError\", \"%s() expected an array, got %s\", fn, n ? xs_tstr(a[0]) : \"nothing\");\n"
+      "}\n");
+    add_part("core", "xs_msort",
+      "/* stable; f(a, b) below 0 (or true) puts a first */\n"
+      "static void xs_msort(xs_val *v, int n, xs_val f) {\n"
+      "    if (n < 2) return;\n"
+      "    int h = n / 2, x = 0, y = h, k = 0;\n"
+      "    xs_msort(v, h, f);\n"
+      "    xs_msort(v + h, n - h, f);\n"
+      "    xs_val *t = xs_realloc(NULL, (size_t)n * sizeof *t);\n"
+      "    while (x < h && y < n) {\n"
+      "        xs_val c = xs_err ? XS_NULL : xs_cb(f, (xs_val[]){v[y], v[x]}, 2);\n"
+      "        int less = c.tag == XT_INT ? c.i < 0 : c.tag == XT_FLOAT ? c.f < 0 : c.tag == XT_BOOL ? (int)c.i : 0;\n"
+      "        t[k++] = less ? v[y++] : v[x++];\n"
+      "    }\n"
+      "    while (x < h) t[k++] = v[x++];\n"
+      "    while (y < n) t[k++] = v[y++];\n"
+      "    memcpy(v, t, (size_t)n * sizeof *t);\n"
+      "    free(t);\n"
+      "}\n");
     add_part("core", "xs_b_sorted",
-      "XS_FN(xs_b_sorted) { xs_val r = xs_seq(a, n) ? xs_arr_of(XT_ARR, a[0].a->v, a[0].a->n) : xs_arr_new(0); xs_sort(r.a, XS_NULL); return r; }\n");
+      "XS_FN(xs_b_sorted) {\n"
+      "    xs_val r;\n"
+      "    if (n && (a[0].tag == XT_STR || a[0].tag == XT_CHAR)) xs_str_method(a[0], XM_chars, a, 0, &r);\n"
+      "    else if (xs_seq(a, n)) r = xs_arr_of(XT_ARR, a[0].a->v, a[0].a->n);\n"
+      "    else return xs_not_seq(a, n, \"sorted\");\n"
+      "    if (n > 1 && xs_callable(a[1])) xs_msort(r.a->v, r.a->n, a[1]);\n"
+      "    else xs_sort(r.a, XS_NULL);\n"
+      "    return r;\n"
+      "}\n");
     add_part("core", "xs_b_reversed",
       "XS_FN(xs_b_reversed) { xs_val r = xs_arr_new(0); if (xs_seq(a, n)) for (int i = a[0].a->n - 1; i >= 0; i--) xs_push(r.a, a[0].a->v[i]); return r; }\n");
     add_part("core", "xs_b_enumerate",
-      "XS_FN(xs_b_enumerate) { xs_val r = xs_arr_new(0); if (xs_seq(a, n)) xs_arr_method(a[0], XM_enumerate, a, 0, &r); return r; }\n");
+      "XS_FN(xs_b_enumerate) {\n"
+      "    if (!xs_seq(a, n)) return xs_not_seq(a, n, \"enumerate\");\n"
+      "    int64_t s = xs_argi(a, n, 1, 0);\n"
+      "    xs_val r = xs_arr_new(a[0].a->n);\n"
+      "    for (int i = 0; i < a[0].a->n; i++) xs_push(r.a, xs_pair(XS_INT(s + i), a[0].a->v[i]));\n"
+      "    return r;\n"
+      "}\n");
     add_part("core", "xs_b_zip",
       "XS_FN(xs_b_zip) {\n"
       "    xs_val r = xs_arr_new(0);\n"
@@ -2719,26 +2899,29 @@ const CRuntimePart *c_runtime_parts(void) {
       "    return r;\n"
       "}\n");
     add_part("core", "xs_b_sum",
-      "XS_FN(xs_b_sum) { return xs_seq(a, n) ? xs_sum_of(a[0].a) : XS_INT(0); }\n");
+      "XS_FN(xs_b_sum) { return xs_seq(a, n) ? xs_fold(a[0].a->v, a[0].a->n, 0, \"sum()\") : xs_not_seq(a, n, \"sum\"); }\n");
     add_part("core", "xs_fn_seq",
-      "/* map(xs, f) and map(f, xs) */\n"
-      "static int xs_fn_seq(xs_val *a, int n, xs_val *f, xs_val *c) {\n"
-      "    if (n < 2) return 0;\n"
-      "    int k = xs_seq(a, n) && xs_callable(a[1]) ? 0 : xs_callable(a[0]) && xs_seq(a + 1, 1) ? 1 : -1;\n"
-      "    if (k < 0) return 0;\n"
+      "/* map(xs, f) and map(f, xs); 0 after an error */\n"
+      "static int xs_fn_seq(xs_val *a, int n, const char *fn, xs_val *f, xs_val *c) {\n"
+      "    if (n < 2) { xs_fail(\"TypeError\", \"%s() takes an array and a function\", fn); return 0; }\n"
+      "    int k = xs_callable(a[0]) && !xs_callable(a[1]);\n"
       "    *c = a[k]; *f = a[1 - k];\n"
+      "    if (c->tag != XT_ARR && c->tag != XT_TUP) { xs_fail(\"TypeError\", \"%s() expected an array, got %s\", fn, xs_tstr(*c)); return 0; }\n"
+      "    if (!xs_callable(*f) && f->tag != XT_MAP) { xs_fail(\"TypeError\", \"%s() expected a function, got %s\", fn, xs_tstr(*f)); return 0; }\n"
       "    return 1;\n"
       "}\n");
     add_part("core", "xs_b_map",
-      "XS_FN(xs_b_map) { xs_val f, c, r; return xs_fn_seq(a, n, &f, &c) && xs_arr_method(c, XM_map, &f, 1, &r) ? r : xs_arr_new(0); }\n");
+      "XS_FN(xs_b_map) { xs_val f, c, r; if (!n) return xs_map_new(); return xs_fn_seq(a, n, \"map\", &f, &c) && xs_arr_method(c, XM_map, &f, 1, &r) ? r : XS_NULL; }\n");
     add_part("core", "xs_b_filter",
-      "XS_FN(xs_b_filter) { xs_val f, c, r; return xs_fn_seq(a, n, &f, &c) && xs_arr_method(c, XM_filter, &f, 1, &r) ? r : xs_arr_new(0); }\n");
+      "XS_FN(xs_b_filter) { xs_val f, c, r; return xs_fn_seq(a, n, \"filter\", &f, &c) && xs_arr_method(c, XM_filter, &f, 1, &r) ? r : XS_NULL; }\n");
     add_part("core", "xs_b_reduce",
       "XS_FN(xs_b_reduce) {\n"
-      "    xs_val f, c, r;\n"
-      "    if (!xs_fn_seq(a, n, &f, &c)) return XS_NULL;\n"
-      "    xs_arr_method(c, XM_reduce, (xs_val[]){f, XS_A(2)}, n > 2 ? 2 : 1, &r);\n"
-      "    return r;\n"
+      "    xs_val f, c;\n"
+      "    if (!xs_fn_seq(a, n, \"reduce\", &f, &c)) return XS_NULL;\n"
+      "    xs_arr *s = c.a;\n"
+      "    xs_val acc = n > 2 ? a[2] : s->n ? s->v[0] : XS_NULL;\n"
+      "    for (int i = n > 2 ? 0 : 1; i < s->n && !xs_err; i++) acc = xs_cb(f, (xs_val[]){acc, s->v[i]}, 2);\n"
+      "    return acc;\n"
       "}\n");
     add_part("core", "xs_map_list",
       "/* these three go by where the keys landed, not when they were added */\n"
@@ -2794,13 +2977,35 @@ const CRuntimePart *c_runtime_parts(void) {
       "XS_FN(xs_b_is_fn) { return XS_BOOL(n && xs_isfn(a[0])); }\n");
     add_part("core", "xs_b_is_pure",
       "XS_FN(xs_b_is_pure) { return XS_BOOL(n && a[0].tag == XT_FN && a[0].c->p->pure); }\n");
+    add_part("core", "xs_b_chr",
+      "XS_FN(xs_b_chr) {\n"
+      "    static const unsigned char lead[] = { 0, 0, 0xC0, 0xE0, 0xF0 };\n"
+      "    if (!n || a[0].tag != XT_INT || a[0].i < 0 || a[0].i > 0x10FFFF)\n"
+      "        return xs_fail(n && a[0].tag == XT_INT ? \"ValueError\" : \"TypeError\",\n"
+      "                       \"chr() expected a code point from 0 to 0x10FFFF, got %s\", n ? xs_tstr(a[0]) : \"nothing\");\n"
+      "    unsigned c = (unsigned)a[0].i;\n"
+      "    char b[4];\n"
+      "    int k = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;\n"
+      "    for (int i = k - 1; i > 0; i--, c >>= 6) b[i] = (char)(0x80 | (c & 0x3F));\n"
+      "    b[0] = (char)(lead[k] | c);\n"
+      "    return xs_strn(b, (size_t)k);\n"
+      "}\n");
     add_part("core", "xs_b_char",
+      "/* char(n) is chr(n); char(s) the first character of s */\n"
       "XS_FN(xs_b_char) {\n"
-      "    char c = !n ? 0 : a[0].tag == XT_INT ? (char)a[0].i : a[0].tag == XT_STR ? a[0].s[0] : 0;\n"
-      "    return xs_strn(&c, c != 0);\n"
+      "    int cp;\n"
+      "    if (n && (a[0].tag == XT_STR || a[0].tag == XT_CHAR) && a[0].s[0]) return xs_strn(a[0].s, (size_t)xs_u8(a[0].s, &cp));\n"
+      "    return xs_b_chr(a, n);\n"
       "}\n");
     add_part("core", "xs_b_ord",
-      "XS_FN(xs_b_ord) { return !n ? XS_INT(0) : a[0].tag == XT_STR ? XS_INT((unsigned char)a[0].s[0]) : a[0].tag == XT_INT ? a[0] : XS_INT(0); }\n");
+      "XS_FN(xs_b_ord) {\n"
+      "    int cp;\n"
+      "    if (!n || (a[0].tag != XT_STR && a[0].tag != XT_CHAR) || !a[0].s[0])\n"
+      "        return xs_fail(\"TypeError\", \"ord() expected a character, got %s\",\n"
+      "                       !n ? \"nothing\" : a[0].tag == XT_STR ? \"an empty string\" : xs_tstr(a[0]));\n"
+      "    xs_u8(a[0].s, &cp);\n"
+      "    return XS_INT(cp);\n"
+      "}\n");
     add_part("core", "xs_b_bytes",
       "XS_FN(xs_b_bytes) { xs_val r; return n && a[0].tag == XT_STR && xs_str_method(a[0], XM_bytes, a, 0, &r) ? r : xs_arr_new(0); }\n");
     add_part("core", "xs_b___xs_b2s",
@@ -3053,34 +3258,6 @@ const CRuntimePart *c_runtime_parts(void) {
       "    for (int i = left; i < pad; i++) xs_sbc(&b, fill);\n"
       "    return XS_STR(xs_sbz(&b));\n"
       "}\n");
-    add_part("core", "xs_spec",
-      "static char *xs_spec(xs_val v, const char *s) {\n"
-      "    char fill = ' ', align = 0, type = 0;\n"
-      "    int zero = 0, width = 0, prec = -1;\n"
-      "    if (s[0] && s[1] && strchr(\"<>^\", s[1])) { fill = s[0]; align = s[1]; s += 2; }\n"
-      "    else if (*s && strchr(\"<>^\", *s)) align = *s++;\n"
-      "    if (*s == '0') { zero = 1; s++; }\n"
-      "    while (*s >= '0' && *s <= '9') width = width * 10 + (*s++ - '0');\n"
-      "    if (*s == '.') for (s++, prec = 0; *s >= '0' && *s <= '9'; s++) prec = prec * 10 + (*s - '0');\n"
-      "    if (*s) type = *s;\n"
-      "    char t[512], f[16];\n"
-      "    const char *b = t;\n"
-      "    if (type && strchr(\"dxXbo\", type) && (v.tag == XT_INT || v.tag == XT_BOOL)) {\n"
-      "        if (type == 'b') b = xs_radix(XS_INT(v.i), 2);\n"
-      "        else snprintf(t, sizeof t, type == 'x' ? \"%llx\" : type == 'X' ? \"%llX\" : type == 'o' ? \"%llo\" : \"%lld\", (long long)v.i);\n"
-      "    } else if (v.tag == XT_FLOAT || (type && strchr(\"feg\", type))) {\n"
-      "        snprintf(f, sizeof f, \"%%.%d%c\", prec >= 0 ? prec : 6, type == 'e' || type == 'g' ? type : 'f');\n"
-      "        snprintf(t, sizeof t, f, v.tag == XT_BOOL ? 0.0 : xs_d(v));\n"
-      "    } else { b = xs_show(v); if (prec >= 0 && strlen(b) > (size_t)prec) b = xs_sdupn(b, (size_t)prec); }\n"
-      "    if (!align) align = v.tag == XT_INT || v.tag == XT_FLOAT || v.tag == XT_BOOL ? '>' : '<';\n"
-      "    int pad = width - (int)strlen(b), left = align == '>' ? pad : align == '^' ? pad / 2 : 0;\n"
-      "    char pc = zero && align == '>' ? '0' : fill;\n"
-      "    xs_sb o = {0};\n"
-      "    for (int i = 0; i < left; i++) xs_sbc(&o, pc);\n"
-      "    xs_sbs(&o, b);\n"
-      "    for (int i = left < 0 ? 0 : left; i < pad; i++) xs_sbc(&o, pc);\n"
-      "    return xs_sbz(&o);\n"
-      "}\n");
     add_part("core", "xs_b_format",
       "XS_FN(xs_b_format) {\n"
       "    xs_sb b = {0};\n"
@@ -3096,7 +3273,8 @@ const CRuntimePart *c_runtime_parts(void) {
       "        if (*q == ':') { s = ++q; while (*q && *q != '}') q++; }\n"
       "        if (*q != '}') { xs_sbc(&b, *p++); continue; }\n"
       "        at = at >= 0 ? at + 1 : next++;\n"
-      "        if (at < n) xs_sbs(&b, xs_spec(a[at], s ? xs_sdupn(s, (size_t)(q - s)) : \"\"));\n"
+      "        /* the same spec language as \"{x:spec}\" in a string */\n"
+      "        if (at < n) xs_sbs(&b, xs_b___xs_fmt((xs_val[]){a[at], XS_STR(s ? xs_sdupn(s, (size_t)(q - s)) : \"\")}, 2).s);\n"
       "        p = q + 1;\n"
       "    }\n"
       "    return XS_STR(xs_sbz(&b));\n"
@@ -3474,6 +3652,20 @@ const CRuntimePart *c_runtime_parts(void) {
       "}\n");
     add_part("re", "xs_re_esc",
       "static int xs_re_esc(int c) { return c == 'n' ? '\\n' : c == 't' ? '\\t' : c == 'r' ? '\\r' : c == 'f' ? '\\f' : c == 'v' ? '\\v' : c; }\n");
+    add_part("re", "xs_re_whole",
+      "/* the matcher steps a byte at a time: a class that takes bytes past ASCII\n"
+      "   takes a lead byte and then the continuation bytes after it, so it\n"
+      "   matches whole UTF-8 characters */\n"
+      "static void xs_re_whole(xs_re *r, int k) {\n"
+      "    int multi = r->p[k].op == XR_ANY;\n"
+      "    for (int c = 0x80; c < 0xC0 && !multi; c++) r->p[k].set[c >> 3] &= (unsigned char)~(1 << (c & 7));\n"
+      "    for (int c = 0xC0; c < 0x100 && !multi; c++) multi = (r->p[k].set[c >> 3] >> (c & 7)) & 1;\n"
+      "    if (!multi) return;\n"
+      "    int s = xs_re_put(r, XR_SPLIT, 0, 0), m = xs_re_put(r, XR_SET, 0, 0);\n"
+      "    for (int c = 0x80; c < 0xC0; c++) xs_re_bit(r->p[m].set, c);\n"
+      "    xs_re_put(r, XR_JMP, s, 0);\n"
+      "    r->p[s].x = m; r->p[s].y = r->n;\n"
+      "}\n");
     add_part("re", "xs_re_set",
       "static void xs_re_set(xs_re *r) {\n"
       "    static const struct { const char *n; int (*f)(int); } cls[] = {\n"
@@ -3504,6 +3696,7 @@ const CRuntimePart *c_runtime_parts(void) {
       "    r->s++;\n"
       "    if (neg) for (int i = 0; i < 32; i++) s[i] = (unsigned char)~s[i];\n"
       "    memcpy(r->p[xs_re_put(r, XR_SET, 0, 0)].set, s, 32);\n"
+      "    xs_re_whole(r, r->n - 1);\n"
       "}\n");
     add_part("re", "xs_re_alt",
       "static void xs_re_alt(xs_re *r);\n");
@@ -3535,7 +3728,7 @@ const CRuntimePart *c_runtime_parts(void) {
       "        break;\n"
       "    }\n"
       "    case '[': xs_re_set(r); break;\n"
-      "    case '.': xs_re_put(r, XR_ANY, 0, 0); break;\n"
+      "    case '.': xs_re_whole(r, xs_re_put(r, XR_ANY, 0, 0)); break;\n"
       "    case '^': xs_re_put(r, XR_BOL, 0, 0); break;\n"
       "    case '$': xs_re_put(r, XR_EOL, 0, 0); break;\n"
       "    case '*': case '+': case '?': r->bad = 1; return;\n"
@@ -3543,7 +3736,7 @@ const CRuntimePart *c_runtime_parts(void) {
       "        unsigned char s[32] = {0};\n"
       "        if (!*r->s) { r->bad = 1; return; }\n"
       "        c = (unsigned char)*r->s++;\n"
-      "        if (xs_re_class(s, c)) memcpy(r->p[xs_re_put(r, XR_SET, 0, 0)].set, s, 32);\n"
+      "        if (xs_re_class(s, c)) { memcpy(r->p[xs_re_put(r, XR_SET, 0, 0)].set, s, 32); xs_re_whole(r, r->n - 1); }\n"
       "        else if (c == 'b' || c == 'B') xs_re_put(r, c == 'b' ? XR_WB : XR_NWB, 0, 0);\n"
       "        else if (c >= '1' && c <= '9') xs_re_put(r, XR_REF, c - '0', 0);\n"
       "        else xs_re_put(r, XR_CHAR, xs_re_esc(c), 0);\n"
@@ -3671,7 +3864,7 @@ const CRuntimePart *c_runtime_parts(void) {
       "                        hit = 1;\n"
       "                    }\n"
       "                }\n"
-      "            } else if (c >= 0) go = q->op == XR_CHAR ? c == q->x : q->op == XR_SET ? (q->set[c >> 3] >> (c & 7)) & 1 : !r->lines || c != '\\n';\n"
+      "            } else if (c >= 0) go = q->op == XR_CHAR ? c == q->x : q->op == XR_SET ? (q->set[c >> 3] >> (c & 7)) & 1 : (!r->lines || c != '\\n') && (c < 0x80 || c > 0xBF);\n"
       "            if (go) xs_re_add(r, nxt, &nn, mark, gen, cur[i].pc + 1, cur[i].sv, s, n, at + 1);\n"
       "        }\n"
       "        xs_rth *t = cur; cur = nxt; nxt = t;\n"
@@ -4894,7 +5087,11 @@ const CRuntimePart *c_runtime_parts(void) {
     add_part("fs", "xs_fs_dirname",
       "XS_FN(xs_fs_dirname) { const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL; return !s ? XS_STR(\".\") : s == p ? XS_STR(\"/\") : xs_strn(p, (size_t)(s - p)); }\n");
     add_part("fs", "xs_fs_ext",
-      "XS_FN(xs_fs_ext) { const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL, *d = p ? strrchr(s ? s : p, '.') : NULL; return XS_STR(d ? d : \"\"); }\n");
+      "XS_FN(xs_fs_ext) {\n"
+      "    const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL, *name = s ? s + 1 : p, *d = p ? strrchr(name, '.') : NULL;\n"
+      "    /* .bashrc is a name with no extension */\n"
+      "    return XS_STR(d && d > name ? d : \"\");\n"
+      "}\n");
     add_part("fs", "xs_real",
       "static char *xs_real(const char *p) {\n"
       "#if defined(_WIN32)\n"
@@ -5219,9 +5416,10 @@ const CRuntimePart *c_runtime_parts(void) {
       "        if (*e == 'e' || *e == 'E') { fl = 1; e++; if (*e == '+' || *e == '-') e++; while (isdigit((unsigned char)*e)) e++; }\n"
       "        p->at += (int)(e - s);\n"
       "        if (!fl) {\n"
-      "            errno = 0;\n"
-      "            long long i = strtoll(s, NULL, 10);\n"
-      "            if (errno != ERANGE) return XS_INT(i);\n"
+      "            /* an int past 64 bits stays exact */\n"
+      "            char *d = memcpy(xs_realloc(NULL, (size_t)(e - s) + 1), s, (size_t)(e - s));\n"
+      "            d[e - s] = 0;\n"
+      "            return xs_bi_val(d);\n"
       "        }\n"
       "        return XS_FLOAT(strtod(s, NULL));\n"
       "    }\n"
@@ -5243,10 +5441,9 @@ const CRuntimePart *c_runtime_parts(void) {
       "static void xs_j_line(xs_sb *b, int ind, int d) { if (ind > 0) { xs_sbc(b, '\\n'); for (int i = 0; i < d * ind; i++) xs_sbc(b, ' '); } }\n");
     add_part("json", "xs_j_put",
       "static void xs_j_put(xs_sb *b, xs_val v, int ind, int d) {\n"
-      "    char t[64];\n"
       "    if (d > 1024) { xs_sbs(b, \"null\"); return; }\n"
-      "    if (v.tag == XT_BOOL || v.tag == XT_INT) xs_sbs(b, xs_show(v));\n"
-      "    else if (v.tag == XT_FLOAT && !isnan(v.f) && !isinf(v.f)) { snprintf(t, sizeof t, \"%g\", v.f); xs_sbs(b, t); }\n"
+      "    if (v.tag == XT_BOOL || v.tag == XT_INT || v.tag == XT_BIG) xs_sbs(b, xs_show(v));\n"
+      "    else if (v.tag == XT_FLOAT && !isnan(v.f) && !isinf(v.f)) xs_float_text(b, v.f);\n"
       "    else if (v.tag == XT_STR || v.tag == XT_CHAR) xs_j_quote(b, v.s);\n"
       "    else if (v.tag == XT_ARR || v.tag == XT_TUP) {\n"
       "        xs_sbc(b, '[');\n"
@@ -5669,11 +5866,14 @@ const CRuntimePart *c_runtime_parts(void) {
       "    return !p || b == p ? XS_STR(\".\") : b == p + 1 ? XS_STR(\"/\") : xs_strn(p, (size_t)(b - p - 1));\n"
       "}\n");
     add_part("small", "xs_path_ext",
-      "XS_FN(xs_path_ext) { const char *p = xs_p0(a, n), *d = p ? strrchr(xs_p_base(p), '.') : NULL; return XS_STR(d ? d : \"\"); }\n");
+      "XS_FN(xs_path_ext) {\n"
+      "    const char *p = xs_p0(a, n), *b = p ? xs_p_base(p) : \"\", *d = strrchr(b, '.');\n"
+      "    return XS_STR(d && d > b ? d : \"\");\n"
+      "}\n");
     add_part("small", "xs_path_stem",
       "XS_FN(xs_path_stem) {\n"
       "    const char *p = xs_p0(a, n), *b = p ? xs_p_base(p) : \"\", *d = strrchr(b, '.');\n"
-      "    return d ? xs_strn(b, (size_t)(d - b)) : XS_STR(b);\n"
+      "    return d && d > b ? xs_strn(b, (size_t)(d - b)) : XS_STR(b);\n"
       "}\n");
     add_part("small", "xs_path_join",
       "XS_FN(xs_path_join) {\n"
@@ -5703,20 +5903,20 @@ const CRuntimePart *c_runtime_parts(void) {
       "    return XS_STR(r);\n"
       "}\n");
     add_part("small", "xs_s_pad",
-      "static xs_val xs_s_pad(xs_val *a, int n, int l, int r) { return !n ? XS_NULL : a[0].tag != XT_STR ? a[0] : xs_padded(a, n, l, r); }\n");
+      "static xs_val xs_s_pad(xs_val *a, int n, int where) {\n"
+      "    if (n < 2 || a[0].tag != XT_STR || a[1].tag != XT_INT) return XS_A(0);\n"
+      "    return xs_cpad(a[0].s, a[1].i, XS_A(2), where);\n"
+      "}\n");
     add_part("small", "xs_string_pad_left",
-      "XS_FN(xs_string_pad_left) { return xs_s_pad(a, n, 1, 0); }\n");
+      "XS_FN(xs_string_pad_left) { return xs_s_pad(a, n, 0); }\n");
     add_part("small", "xs_string_pad_right",
-      "XS_FN(xs_string_pad_right) { return xs_s_pad(a, n, 0, 1); }\n");
+      "XS_FN(xs_string_pad_right) { return xs_s_pad(a, n, 1); }\n");
     add_part("small", "xs_string_center",
-      "XS_FN(xs_string_center) { return xs_s_pad(a, n, 1, 1); }\n");
+      "XS_FN(xs_string_center) { return xs_s_pad(a, n, 2); }\n");
     add_part("small", "xs_string_truncate",
       "XS_FN(xs_string_truncate) {\n"
-      "    if (n < 2 || a[0].tag != XT_STR) return XS_A(0);\n"
-      "    const char *suf = n > 2 && a[2].tag == XT_STR ? a[2].s : \"...\";\n"
-      "    int64_t w = a[1].tag == XT_INT ? a[1].i : 0, keep = w - (int64_t)strlen(suf);\n"
-      "    if ((int64_t)strlen(a[0].s) <= w) return a[0];\n"
-      "    return xs_cat(xs_strn(a[0].s, (size_t)(keep > 0 ? keep : 0)), XS_STR(suf));\n"
+      "    if (n < 2 || a[0].tag != XT_STR || a[1].tag != XT_INT) return XS_A(0);\n"
+      "    return xs_ctrunc(a[0].s, a[1].i, n > 2 && a[2].tag == XT_STR ? a[2].s : \"...\");\n"
       "}\n");
     add_part("small", "xs_string_camel_to_snake",
       "XS_FN(xs_string_camel_to_snake) {\n"
@@ -5771,15 +5971,19 @@ const CRuntimePart *c_runtime_parts(void) {
     add_part("small", "xs_string_levenshtein",
       "XS_FN(xs_string_levenshtein) {\n"
       "    if (n < 2 || a[0].tag != XT_STR || a[1].tag != XT_STR) return XS_INT(0);\n"
-      "    size_t l = strlen(a[0].s), m = strlen(a[1].s);\n"
-      "    int *d = xs_alloc((m + 1) * sizeof *d);\n"
+      "    /* by characters, not bytes */\n"
+      "    size_t l = (size_t)xs_u8len(a[0].s), m = (size_t)xs_u8len(a[1].s);\n"
+      "    int *x = xs_alloc((l + 1) * sizeof *x), *y = xs_alloc((m + 1) * sizeof *y), *d = xs_alloc((m + 1) * sizeof *d);\n"
+      "    for (const char *s = a[0].s; *s;) s += xs_u8(s, x++);\n"
+      "    for (const char *s = a[1].s; *s;) s += xs_u8(s, y++);\n"
+      "    x -= l; y -= m;\n"
       "    for (size_t j = 0; j <= m; j++) d[j] = (int)j;\n"
       "    for (size_t i = 1; i <= l; i++) {\n"
       "        int prev = d[0];\n"
       "        d[0] = (int)i;\n"
       "        for (size_t j = 1; j <= m; j++) {\n"
       "            int old = d[j], k = prev < d[j - 1] ? prev : d[j - 1];\n"
-      "            d[j] = a[0].s[i - 1] == a[1].s[j - 1] ? prev : 1 + (k < old ? k : old);\n"
+      "            d[j] = x[i - 1] == y[j - 1] ? prev : 1 + (k < old ? k : old);\n"
       "            prev = old;\n"
       "        }\n"
       "    }\n"
@@ -5788,14 +5992,14 @@ const CRuntimePart *c_runtime_parts(void) {
     add_part("small", "xs_string_similarity",
       "XS_FN(xs_string_similarity) {\n"
       "    if (n < 2 || a[0].tag != XT_STR || a[1].tag != XT_STR) return XS_FLOAT(0.0);\n"
-      "    size_t l = strlen(a[0].s), m = strlen(a[1].s);\n"
+      "    int64_t l = xs_u8len(a[0].s), m = xs_u8len(a[1].s);\n"
       "    if (m > l) l = m;\n"
       "    return XS_FLOAT(l ? 1.0 - (double)xs_string_levenshtein(a, n).i / (double)l : 1.0);\n"
       "}\n");
     add_part("small", "xs_string_repeat",
       "XS_FN(xs_string_repeat) { return n < 2 || a[0].tag != XT_STR || a[1].tag != XT_INT ? XS_NULL : xs_mul_slow(a[0], a[1]); }\n");
     add_part("small", "xs_string_chars",
-      "XS_FN(xs_string_chars) { return n && a[0].tag == XT_STR ? xs_split(a[0].s, \"\") : XS_NULL; }\n");
+      "XS_FN(xs_string_chars) { xs_val r = XS_NULL; if (n && a[0].tag == XT_STR) xs_str_method(a[0], XM_chars, a, 0, &r); return r; }\n");
     add_part("small", "xs_string_bytes",
       "XS_FN(xs_string_bytes) { return n && a[0].tag == XT_STR ? xs_b_bytes(a, 1) : XS_NULL; }\n");
     add_part("small", "xs_fmt_pad_left",
@@ -5832,8 +6036,16 @@ const CRuntimePart *c_runtime_parts(void) {
     add_part("small", "xs_fmt_comma",
       "XS_FN(xs_fmt_comma) {\n"
       "    if (!n) return XS_STR(\"0\");\n"
-      "    xs_val s = a[0].tag == XT_INT ? a[0] : xs_from_double(a[0].tag == XT_FLOAT ? nearbyint(a[0].f) : 0.0);\n"
-      "    return xs_b___xs_fmt((xs_val[]){s, XS_STR(\",\")}, 2);\n"
+      "    if (!xs_is_num(a[0])) return xs_fail(\"TypeError\", \"fmt.comma() expected a number, got %s\", xs_tstr(a[0]));\n"
+      "    /* the digits before the point in threes, the rest as str() shows it */\n"
+      "    const char *s = xs_show(a[0]);\n"
+      "    size_t st = *s == '-', e = st;\n"
+      "    while (s[e] >= '0' && s[e] <= '9') e++;\n"
+      "    xs_sb b = {0};\n"
+      "    xs_sbn(&b, s, st);\n"
+      "    for (size_t j = st; j < e; j++) { if (j > st && (e - j) % 3 == 0) xs_sbc(&b, ','); xs_sbc(&b, s[j]); }\n"
+      "    xs_sbs(&b, s + e);\n"
+      "    return XS_STR(xs_sbz(&b));\n"
       "}\n");
     add_part("small", "xs_fmt_filesize",
       "XS_FN(xs_fmt_filesize) {\n"
@@ -5905,12 +6117,24 @@ const CRuntimePart *c_runtime_parts(void) {
       "XS_FN(xs_base64_decode) {\n"
       "    xs_sb b = {0};\n"
       "    if (!n || a[0].tag != XT_STR) return XS_NULL;\n"
-      "    for (const char *s = a[0].s; s[0] && s[1] && s[2] && s[3]; s += 4) {\n"
-      "        int p = xs_b64(s[0]), q = xs_b64(s[1]), r = xs_b64(s[2]), t = xs_b64(s[3]);\n"
-      "        if (p < 0 || q < 0) break;\n"
-      "        xs_sbc(&b, (char)(p << 2 | q >> 4));\n"
-      "        if (r >= 0) xs_sbc(&b, (char)(q << 4 | r >> 2));\n"
-      "        if (t >= 0) xs_sbc(&b, (char)(r << 6 | t));\n"
+      "    /* blanks and line breaks are skipped, the = padding may be left out;\n"
+      "       anything else that isn't base64 is an error */\n"
+      "    const char *s = a[0].s;\n"
+      "    int q[4], nq = 0, pad = 0;\n"
+      "    for (int j = 0;; j++) {\n"
+      "        int c = (unsigned char)s[j];\n"
+      "        if (c == ' ' || c == '\\n' || c == '\\r' || c == '\\t') continue;\n"
+      "        if (c == '=') { pad++; continue; }\n"
+      "        if (c && (xs_b64(c) < 0 || pad)) return xs_fail(\"ValueError\", \"base64.decode: not base64 at offset %d\", j);\n"
+      "        if (c) q[nq++] = xs_b64(c);\n"
+      "        if (nq == 4 || (!c && nq > 0)) {\n"
+      "            if (nq == 1) return xs_fail(\"ValueError\", \"base64.decode: the input ends in the middle of a byte\");\n"
+      "            xs_sbc(&b, (char)(q[0] << 2 | q[1] >> 4));\n"
+      "            if (nq > 2) xs_sbc(&b, (char)(q[1] << 4 | q[2] >> 2));\n"
+      "            if (nq > 3) xs_sbc(&b, (char)(q[2] << 6 | q[3]));\n"
+      "            nq = 0;\n"
+      "        }\n"
+      "        if (!c) break;\n"
       "    }\n"
       "    return XS_STR(xs_sbz(&b));\n"
       "}\n");
@@ -6118,17 +6342,17 @@ const CRuntimePart *c_runtime_parts(void) {
       "    return p ? *p : z;\n"
       "}\n");
     add_part("time", "xs_time_year",
-      "XS_FN(xs_time_year) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_year + 1900); }\n");
+      "XS_FN(xs_time_year) { return XS_INT(xs_tm(a, n).tm_year + 1900); }\n");
     add_part("time", "xs_time_month",
-      "XS_FN(xs_time_month) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_mon + 1); }\n");
+      "XS_FN(xs_time_month) { return XS_INT(xs_tm(a, n).tm_mon + 1); }\n");
     add_part("time", "xs_time_day",
-      "XS_FN(xs_time_day) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_mday); }\n");
+      "XS_FN(xs_time_day) { return XS_INT(xs_tm(a, n).tm_mday); }\n");
     add_part("time", "xs_time_hour",
-      "XS_FN(xs_time_hour) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_hour); }\n");
+      "XS_FN(xs_time_hour) { return XS_INT(xs_tm(a, n).tm_hour); }\n");
     add_part("time", "xs_time_minute",
-      "XS_FN(xs_time_minute) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_min); }\n");
+      "XS_FN(xs_time_minute) { return XS_INT(xs_tm(a, n).tm_min); }\n");
     add_part("time", "xs_time_second",
-      "XS_FN(xs_time_second) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_sec); }\n");
+      "XS_FN(xs_time_second) { return XS_INT(xs_tm(a, n).tm_sec); }\n");
     add_part("time", "xs_time_format",
       "XS_FN(xs_time_format) {\n"
       "    char b[256] = \"\";\n"
@@ -6266,7 +6490,7 @@ const char g_c_methods[] =
     "contains includes delete remove clear keys values entries items to_pairs to_array collect "
     "to_list next map filter reduce fold each for_each any all count find index_of find_index "
     "sort reverse slice concat extend join first head last tail init clone copy is_empty sum "
-    "total min max enumerate flat flatten take skip unique step stride chunks windows pairwise "
+    "product total min max enumerate flat flatten take skip unique step stride chunks windows pairwise "
     "to_map avg mean cycle count_by sample shuffle sum_by from_chars merge union intersection "
     "difference most_common start end split chars graphemes to_chars bytes to_bytes "
     "starts_with startswith ends_with endswith upper to_upper lower to_lower trim trim_start "
@@ -6274,7 +6498,8 @@ const char g_c_methods[] =
     "repeat rfind last_index_of substr substring to_int as_int to_float as_float to_str "
     "to_string as_str abs floor ceil round trunc is_a is_some is_none unwrap_or send recv "
     "try_recv recv_pair close is_closed cap is_full test is_match match source pattern "
-    "subscribe update value elapsed elapsed_ms reset peek intersperse";
+    "subscribe update value elapsed elapsed_ms reset peek intersperse pad_left pad_right lpad rpad pad_start "
+    "pad_end center truncate split_at format";
 
 /* global names: a function, or (with none) a value */
 static CBuiltin g_builtins[104];
@@ -6371,14 +6596,14 @@ const CBuiltin *c_builtins(void) {
     add_builtin("__trigger_registry_name", "xs_b___trigger_registry_name", "");
     add_builtin("type", "xs_b_type", "");
     add_builtin("typeof", "xs_b_type", "");
-    add_builtin("type_of", "xs_b_type", "");
+    add_builtin("type_of", "xs_b_type_of", "");
     add_builtin("dbg", "xs_b_repr", "");
     add_builtin("clone", "xs_b_copy", "");
     add_builtin("sprintf", "xs_b_format", "");
     add_builtin("__pure?", "xs_b_is_pure", "");
     add_builtin("i64", "xs_b_int", "");
     add_builtin("f64", "xs_b_float", "");
-    add_builtin("chr", "xs_b_char", "");
+    add_builtin("chr", "xs_b_chr", "");
     add_builtin("array", "xs_b_vec", "");
     add_builtin("channel", "xs_b_channel", "task");
     add_builtin("select", "xs_b_select", "task");

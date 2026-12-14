@@ -3603,14 +3603,29 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             int lv = locals_add(locals, lname);
             compile_expr(node->binop.left, code, locals, ctx);
             emit_local_set(code, lv);
+            char rname[32];
+            snprintf(rname, sizeof rname, "__inr%d", in_seq++);
+            int rv = locals_add(locals, rname);
+            compile_expr(node->binop.right, code, locals, ctx);
+            emit_local_set(code, rv);
+            /* a number, bool or duration has nothing in it */
+            emit_i32(code, 1 << TAG_INT | 1 << TAG_FLOAT | 1 << TAG_BIGINT | 1 << TAG_BOOL | 1 << TAG_DURATION);
+            emit_local_get(code, rv);
+            emit_call(code, RT_VAL_TAG);
+            buf_byte(code, OP_I32_SHR_U);
+            emit_i32(code, 1);
+            buf_byte(code, OP_I32_AND);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+            emit_raise(code, ctx, "type mismatch", "operator 'in' is not defined for these operands");
+            buf_byte(code, OP_ELSE);
             Node *call = node_new(NODE_METHOD_CALL, node->span);
-            call->method_call.obj = node->binop.right;
+            call->method_call.obj = mk_ident(rname);
             call->method_call.method = xs_strdup("contains");
             call->method_call.args = nodelist_new();
             nodelist_push(&call->method_call.args, mk_ident(lname));
             compile_expr(call, code, locals, ctx);
-            call->method_call.obj = NULL;
             node_free(call);
+            buf_byte(code, OP_END);
             if (op[0] == 'n') {
                 int t = locals_temp(locals, "__innot");
                 emit_call(code, RT_VAL_TRUTHY);
@@ -3660,9 +3675,20 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_local_get(code, lb);
             emit_call_prelude(code, ctx, "__xs_w_mapcat");
             buf_byte(code, OP_ELSE);
+            /* a string (or char) on either side joins as strings; anything
+               else is the error below */
+            emit_tag_is(code, la, TAG_STRING);
+            emit_tag_is(code, lb, TAG_STRING);
+            buf_byte(code, OP_I32_OR);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
             emit_local_get(code, la);
             emit_local_get(code, lb);
             emit_call(code, RT_STR_CAT);
+            buf_byte(code, OP_ELSE);
+            emit_i32(code, 1);
+            emit_global_set(code, GLOBAL_ERR_FLAG);
+            emit_null(code);
+            buf_byte(code, OP_END);
             buf_byte(code, OP_END);
             buf_byte(code, OP_END);
         }
@@ -3963,6 +3989,15 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_local_get(code, cell);
                 break;
             }
+            if (strcmp(name, "__xs_rinc") == 0 && nargs == 1) {
+                /* a range's inclusive flag, the int after its end */
+                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_call(code, RT_VAL_I32);
+                emit_i32(code, 16);
+                buf_byte(code, OP_I32_ADD);
+                buf_byte(code, OP_I32_LOAD); buf_leb128_u(code, 2); buf_leb128_u(code, 0);
+                break;
+            }
             if (strcmp(name, "__xs_f2bits") == 0 && nargs == 1) {
                 /* the 64 bits of a float, as an int (methods.c) */
                 int fv = locals_temp(locals, "__f2bv");
@@ -4119,25 +4154,58 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_null(code);
                 break;
             }
-            if ((strcmp(name, "floor") == 0 || strcmp(name, "ceil") == 0) && nargs == 1) {
+            if (((strcmp(name, "floor") == 0 || strcmp(name, "ceil") == 0) && nargs == 1) ||
+                (strcmp(name, "round") == 0 && (nargs == 1 || nargs == 2) &&
+                 funcs_find(ctx->funcs, "__xs_round") >= 0)) {
+                /* of a number only: anything else is a TypeError */
+                int xv = locals_temp(locals, "__whv"), nv = locals_temp(locals, "__whn");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
-                emit_call(code, name[0] == 'f' ? RT_VAL_FLOOR : RT_VAL_CEIL);
-                break;
-            }
-            if (strcmp(name, "round") == 0 && (nargs == 1 || nargs == 2) &&
-                funcs_find(ctx->funcs, "__xs_round") >= 0) {
-                compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_local_set(code, xv);
                 if (nargs == 2) {
                     compile_expr(node->call.args.items[1], code, locals, ctx);
+                    emit_local_set(code, nv);
+                }
+                emit_i32(code, 1 << TAG_INT | 1 << TAG_FLOAT | 1 << TAG_BIGINT);
+                emit_local_get(code, xv);
+                emit_call(code, RT_VAL_TAG);
+                buf_byte(code, OP_I32_SHR_U);
+                emit_i32(code, 1);
+                buf_byte(code, OP_I32_AND);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+                emit_local_get(code, xv);
+                if (name[0] != 'r') {
+                    emit_call(code, name[0] == 'f' ? RT_VAL_FLOOR : RT_VAL_CEIL);
+                } else if (nargs == 2) {
+                    emit_local_get(code, nv);
                     emit_call(code, USER_FUNC_BASE + funcs_find(ctx->funcs, "__xs_round_to"));
                 } else {
                     emit_call(code, USER_FUNC_BASE + funcs_find(ctx->funcs, "__xs_round"));
                 }
+                buf_byte(code, OP_ELSE);
+                emit_raise(code, ctx, "TypeError", name[0] == 'f' ? "floor(): expected a number"
+                                                 : name[0] == 'c' ? "ceil(): expected a number"
+                                                 : "round(): expected a number");
+                buf_byte(code, OP_END);
                 break;
             }
             if (strcmp(name, "abs") == 0 && nargs == 1) {
+                /* a number or a duration; anything else is a TypeError */
+                int av = locals_temp(locals, "__absv");
                 compile_expr(node->call.args.items[0], code, locals, ctx);
+                emit_local_set(code, av);
+                emit_i32(code, 1 << TAG_INT | 1 << TAG_FLOAT | 1 << TAG_BIGINT | 1 << TAG_DURATION);
+                emit_local_get(code, av);
+                emit_call(code, RT_VAL_TAG);
+                buf_byte(code, OP_I32_SHR_U);
+                emit_i32(code, 1);
+                buf_byte(code, OP_I32_AND);
+                buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+                emit_local_get(code, av);
                 emit_call(code, RT_VAL_ABS);
+                buf_byte(code, OP_ELSE);
+                emit_local_get(code, av);
+                emit_call_prelude(code, ctx, "__xs_w_abserr");
+                buf_byte(code, OP_END);
                 break;
             }
             if (strcmp(name, "float") == 0 && nargs >= 1) {
@@ -6266,6 +6334,14 @@ static void compile_builtin_method(Node *node, WasmBuf *code, LocalMap *locals, 
         emit_call(code, RT_VAL_I32);
         buf_byte(code, OP_I32_ADD);
         int rtmp = locals_temp(locals, "__rl");
+        emit_local_set(code, rtmp);
+        /* none when it ends before it starts */
+        emit_local_get(code, rtmp);
+        emit_i32(code, 0);
+        emit_local_get(code, rtmp);
+        emit_i32(code, 0);
+        buf_byte(code, OP_I32_GT_S);
+        buf_byte(code, OP_SELECT);
         emit_local_set(code, rtmp);
         emit_i32(code, TAG_INT);
         emit_local_get(code, rtmp);
@@ -14590,7 +14666,20 @@ static void emit_rt_map_has(WasmBuf *body) {
 static void emit_rt_val_abs(WasmBuf *body) {
     /* floats by their f64; ints (64-bit and bigints) as 0 - x when
        negative, through the same subtraction as `-`, so MIN and
-       bigints come out right */
+       bigints come out right; a duration by its ns */
+    emit_tag_check(body, 0, TAG_DURATION);
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_local_get(body, 0);
+    buf_byte(body, OP_I64_LOAD); buf_leb128_u(body, 3); buf_leb128_u(body, 8);
+    buf_byte(body, OP_I64_CONST); buf_leb128_s(body, 0);
+    buf_byte(body, 0x53); /* i64.lt_s */
+    buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
+    emit_local_get(body, 0);
+    emit_call(body, RT_VAL_NEG);
+    buf_byte(body, OP_ELSE);
+    emit_local_get(body, 0);
+    buf_byte(body, OP_END);
+    buf_byte(body, OP_ELSE);
     emit_tag_check(body, 0, TAG_FLOAT);
     buf_byte(body, OP_IF); buf_byte(body, WASM_TYPE_I32);
     emit_local_get(body, 0);
@@ -14608,6 +14697,7 @@ static void emit_rt_val_abs(WasmBuf *body) {
     emit_call(body, RT_VAL_SUB);
     buf_byte(body, OP_ELSE);
     emit_local_get(body, 0);
+    buf_byte(body, OP_END);
     buf_byte(body, OP_END);
     buf_byte(body, OP_END);
 }
@@ -17149,6 +17239,27 @@ static void wr_walk(Node **slot, void *ud) {
             break;
         }
         if ((!strcmp(nm, "Ok") || !strcmp(nm, "Err") || !strcmp(nm, "Some")) &&
+            n->call.args.len > 1 && !n->call.kwargs.len) {
+            /* Ok(a, b) is Ok(a); b is still worked out */
+            int spread = 0;
+            for (int k = 0; k < n->call.args.len; k++)
+                if (n->call.args.items[k] && VAL_TAG(n->call.args.items[k]) == NODE_SPREAD) spread = 1;
+            if (!spread) {
+                NodeList st = nodelist_new();
+                char t[32];
+                snprintf(t, sizeof t, "__xsok%d", g_wasm_res_ctr++);
+                nodelist_push(&st, mk_let(t, n->call.args.items[0], 0));
+                for (int k = 1; k < n->call.args.len; k++) {
+                    Node *es = node_new(NODE_EXPR_STMT, span_zero());
+                    es->expr_stmt.expr = n->call.args.items[k];
+                    nodelist_push(&st, es);
+                }
+                n->call.args.len = 1;
+                n->call.args.items[0] = mk_ident(t);
+                *slot = mk_block(st, n);
+            }
+        }
+        if ((!strcmp(nm, "Ok") || !strcmp(nm, "Err") || !strcmp(nm, "Some")) &&
             n->call.args.len <= 1) {
             Node *sc = node_new(NODE_SCOPE, span_zero());
             sc->scope.nparts = 1;
@@ -17224,6 +17335,56 @@ static void wr_walk(Node **slot, void *ud) {
 static void wasm_lower_results(Node *program) {
     for (int i = 0; i < program->program.stmts.len; i++)
         wr_walk(&program->program.stmts.items[i], NULL);
+}
+
+/* o.sum() and the like on the values they're builtin on: the prelude's
+   __xs_w_m_<name>, which checks what it's given the way the vm does.
+   { let o = obj; let a0 = ..; if __xs_w_plain(o, "m") { __xs_w_m_m(o, a0..) }
+     else { o.m(a0..) } } */
+static void wp_plain_walk(Node **slot, void *ud) {
+    static const struct { const char *name; int lo, hi; } plain[] = {
+        { "sum", 0, 0 }, { "product", 0, 0 }, { "avg", 0, 0 }, { "mean", 0, 0 }, { "sum_by", 1, 1 },
+        { "join", 1, 1 }, { "unwrap_or", 1, 1 }, { "is_some", 0, 0 }, { "is_none", 0, 0 },
+        /* strings, by character */
+        { "find", 1, 2 }, { "index_of", 1, 2 }, { "rfind", 1, 2 }, { "last_index_of", 1, 2 },
+        { "slice", 0, 2 }, { "substr", 0, 2 }, { "substring", 0, 2 }, { "split_at", 1, 1 },
+        { "split", 1, 1 }, { "to_chars", 0, 0 }, { "pad_left", 1, 2 }, { "pad_right", 1, 2 },
+        { "center", 1, 2 }, { "lpad", 0, 2 }, { "pad_start", 0, 2 }, { "rpad", 0, 2 },
+        { "pad_end", 0, 2 }, { "truncate", 1, 2 }, { "format", 0, 64 },
+    };
+    Node *n = *slot;
+    if (!n) return;
+    wv_children(n, wp_plain_walk, ud);
+    if (VAL_TAG(n) != NODE_METHOD_CALL || !n->method_call.method || !n->method_call.obj ||
+        n->method_call.optional || n->method_call.kwargs.len) return;
+    const char *m = n->method_call.method;
+    int an = n->method_call.args.len;
+    size_t k = 0;
+    while (k < sizeof plain / sizeof *plain &&
+           (strcmp(plain[k].name, m) != 0 || an < plain[k].lo || an > plain[k].hi)) k++;
+    if (k == sizeof plain / sizeof *plain) return;
+    for (int i = 0; i < an; i++)
+        if (n->method_call.args.items[i] && VAL_TAG(n->method_call.args.items[i]) == NODE_SPREAD) return;
+    int id = g_wasm_res_ctr++;
+    char o[32], fn[64];
+    snprintf(o, sizeof o, "__xspm%d", id);
+    snprintf(fn, sizeof fn, "__xs_w_m_%s", m);
+    NodeList st = nodelist_new();
+    nodelist_push(&st, mk_let(o, n->method_call.obj, 0));
+    Node **ca = xs_malloc((size_t)(an + 1) * sizeof(Node *)), **pa = ca + 1;
+    ca[0] = mk_ident(o);
+    for (int i = 0; i < an; i++) {
+        char a[40];
+        snprintf(a, sizeof a, "__xspa%d_%d", id, i);
+        nodelist_push(&st, mk_let(a, n->method_call.args.items[i], 0));
+        ca[1 + i] = mk_ident(a);
+    }
+    Node *ta[2] = { mk_ident(o), mk_str_lit(m) };
+    Node *call = mk_call_named(fn, ca, 1 + an);
+    for (int i = 0; i < an; i++) pa[i] = mk_ident(((Node *)ca[1 + i])->ident.name);
+    Node *ife = wr_if_expr(mk_call_named("__xs_w_plain", ta, 2), call, mk_method_call(mk_ident(o), m, pa, an));
+    free(ca);
+    *slot = mk_block(st, ife);
 }
 
 /* ---- generic child walk ----
@@ -17515,15 +17676,11 @@ static void sg_rewrite(Node **slot, void *ud) {
         Node *r = n->index.index;
         if (!r || VAL_TAG(r) != NODE_RANGE) return;
         Node *end = r->range.end;
-        if (end && r->range.inclusive) {
-            Node *b = node_new(NODE_BINOP, n->span);
-            memcpy(b->binop.op, "+", 2);
-            b->binop.left = end;
-            b->binop.right = mk_int_lit(1);
-            end = b;
-        }
-        Node *args[2] = { r->range.start ? r->range.start : mk_null_lit(), end ? end : mk_null_lit() };
-        Node *mc = mk_method_call(n->index.obj, "slice", args, 2);
+        Node *inc = node_new(NODE_LIT_BOOL, n->span);
+        inc->lit_bool.bval = r->range.inclusive ? 1 : 0;
+        Node *args[4] = { n->index.obj, r->range.start ? r->range.start : mk_null_lit(),
+                          end ? end : mk_null_lit(), inc };
+        Node *mc = mk_call_named("__xs_w_rslice", args, 4);
         r->range.start = r->range.end = NULL;
         n->index.obj = NULL;
         node_free(n);
@@ -19312,9 +19469,19 @@ static WNs *ns_std(const char *mod) {
             "gamma", "lgamma", "PI", "E", "TAU", "INF", "NAN", "pi", "e", "tau", "inf", "nan", NULL
         };
         ns = ns_new(mod, 1);
+        /* the ones that check what they're given go by the builtins */
+        static const char *const checked[] = { "sqrt", "log", "sin", "cos", "tan", "pow", NULL };
         for (int i = 0; names[i]; i++) {
             char real[80];
-            snprintf(real, sizeof real, "__xs_p_math_%s", names[i]);
+            int k = 0;
+            while (checked[k] && strcmp(checked[k], names[i]) != 0) k++;
+            if (checked[k]) snprintf(real, sizeof real, "__b_%s", names[i]);
+            else if (!strcmp(names[i], "floor") || !strcmp(names[i], "ceil") || !strcmp(names[i], "round") ||
+                     !strcmp(names[i], "abs"))
+                snprintf(real, sizeof real, "__xs_v_%s", names[i]);
+            else if (!strcmp(names[i], "sum") || !strcmp(names[i], "prod"))
+                snprintf(real, sizeof real, "__xs_w_math_%s", names[i]);
+            else snprintf(real, sizeof real, "__xs_p_math_%s", names[i]);
             ns_add(ns, names[i], real, 'f', NULL);
         }
         return ns;
@@ -19942,6 +20109,54 @@ static void wasm_local_binds(Node **slot, void *ud) {
     }
 }
 
+/* lower_methods leaves a builtin method alone when some type has one of
+   that name; here the call is guarded by what the receiver is, so a type's
+   own method mustn't keep arrays and strings from theirs. The members'
+   names go out of its sight while it runs. */
+static struct { char **slot; char *was; } *g_whid;
+static int g_whid_n, g_whid_cap;
+static void wasm_mark_name(char **nm, int hide) {
+    if (!hide || !*nm) return;
+    W_GROW(g_whid, g_whid_cap, g_whid_n);
+    g_whid[g_whid_n].slot = nm;
+    g_whid[g_whid_n++].was = *nm;
+    size_t l = strlen(*nm);
+    char *t = xs_malloc(l + 2);
+    t[0] = 1;
+    memcpy(t + 1, *nm, l + 1);
+    *nm = t;
+}
+static void wasm_unhide_methods(void) {
+    while (g_whid_n > 0) {
+        g_whid_n--;
+        free(*g_whid[g_whid_n].slot);
+        *g_whid[g_whid_n].slot = g_whid[g_whid_n].was;
+    }
+}
+static void wasm_mark_members(NodeList *l, int hide) {
+    for (int i = 0; i < l->len; i++)
+        if (l->items[i] && VAL_TAG(l->items[i]) == NODE_FN_DECL) wasm_mark_name(&l->items[i]->fn_decl.name, hide);
+}
+static void wasm_hide_methods(Node **slot, void *ud) {
+    Node *n = *slot;
+    int hide = ud != NULL;
+    if (!n) return;
+    switch (VAL_TAG(n)) {
+    case NODE_CLASS_DECL: wasm_mark_members(&n->class_decl.members, hide); break;
+    case NODE_IMPL_DECL:
+        /* the prelude's own types (__Set ...) are maps: theirs stay in view */
+        if (strncmp(n->impl_decl.type_name ? n->impl_decl.type_name : "", "__", 2) != 0)
+            wasm_mark_members(&n->impl_decl.members, hide);
+        break;
+    case NODE_TRAIT_DECL:
+        wasm_mark_members(&n->trait_decl.methods, hide);
+        for (int i = 0; i < n->trait_decl.n_methods; i++) wasm_mark_name(&n->trait_decl.method_names[i], hide);
+        break;
+    default: break;
+    }
+    wv_children(n, wasm_hide_methods, ud);
+}
+
 static void wasm_add_prelude(Node *program) {
     PreludeUse u;
     int n = g_wprelude->program.stmts.len;
@@ -19949,7 +20164,7 @@ static void wasm_add_prelude(Node *program) {
     static const char *const always[] = {
         "__xs_w_kwargs", "__xs_w_no_method", "__xs_w_not_callable", "__xs_w_iter",
         "__xs_w_index", "__xs_w_index_set", "__xs_w_operr", "__xs_w_unerr",
-        "__xs_w_rank", "__xs_w_mapcat", "__xs_w_pow", NULL
+        "__xs_w_rank", "__xs_w_mapcat", "__xs_w_pow", "__xs_w_rslice", "__xs_w_abserr", NULL
     };
     for (int i = 0; always[i]; i++) wp_use(&u, always[i]);
     if (g_wasm_tasks) wp_use(&u, "__xs_finish");
@@ -20971,6 +21186,7 @@ static const char *const g_wasm_prelude[] = {
     "fn __xs_v_int(v) { int(v) }\n"
     "fn __xs_v_float(v) { float(v) }\n"
     "fn __xs_v_floor(v) { floor(v) }\n"
+    "fn __xs_w_abserr(v) { throw #{\"kind\": \"TypeError\", \"message\": \"abs() expected a number, got \" + __xs_w_tname(v)} }\n"
     "fn __xs_v_ceil(v) { ceil(v) }\n"
     "fn __xs_v_round(v, n = null) { if n == null { round(v) } else { round(v, n) } }\n"
     "fn __xs_v_abs(v) { abs(v) }\n"
@@ -20979,7 +21195,15 @@ static const char *const g_wasm_prelude[] = {
     "fn __xs_v_exit(c = 0) { exit(c) }\n"
     "fn __xs_v_type(v) { return type(v) }\n"
     "fn __xs_v_typeof(v) { return type(v) }\n"
-    "fn __b_type_of(v) { return type(v) }\n"
+    "fn __b_type_of(v = null) {\n"
+    "    let t = type(v)\n"
+    "    if t == \"module\" { return \"Map\" }\n"
+    "    if t == \"re\" { return \"Re\" }\n"
+    "    for n in [\"int\", \"float\", \"str\", \"bool\", \"null\", \"array\", \"tuple\", \"map\", \"fn\", \"range\", \"duration\", \"char\"] {\n"
+    "        if t == n { return n[0].upper() + n[1..] }\n"
+    "    }\n"
+    "    return t\n"
+    "}\n"
     "fn __xs_v_input(p = \"\") { input(p) }\n"
     "fn __xs_v_Ok(v) { Ok(v) }\n"
     "fn __xs_v_Err(v) { Err(v) }\n"
@@ -21016,11 +21240,230 @@ static const char *const g_wasm_prelude[] = {
     "    if a.len() > 0 { a[a.len() - 1] } else { null }\n"
     "}\n"
     "fn __b_bool(v) { if v { true } else { false } }\n"
-    "fn __b_chr(n) { n.chr() }\n"
-    "fn __b_ord(v = 0) {\n"
-    "    if type(v) == \"int\" { return v }\n"
-    "    if type(v) != \"str\" or v == \"\" { return 0 }\n"
-    "    return v.bytes()[0]\n"
+    "fn __b_chr(n = null) {\n"
+    "    if !__xs_w_i64(n) {\n"
+    "        throw #{\"kind\": \"TypeError\", \"message\": \"chr() expected a code point from 0 to 0x10FFFF, got \" + __xs_w_tname(n)}\n"
+    "    }\n"
+    "    if n < 0 or n > 1114111 {\n"
+    "        throw #{\"kind\": \"ValueError\", \"message\": \"chr() expected a code point from 0 to 0x10FFFF, got int\"}\n"
+    "    }\n"
+    "    if n < 128 { return __xs_b2s([n]) }\n"
+    "    if n < 2048 { return __xs_b2s([192 + n // 64, 128 + n % 64]) }\n"
+    "    if n < 65536 { return __xs_b2s([224 + n // 4096, 128 + n // 64 % 64, 128 + n % 64]) }\n"
+    "    return __xs_b2s([240 + n // 262144, 128 + n // 4096 % 64, 128 + n // 64 % 64, 128 + n % 64])\n"
+    "}\n"
+    "fn __b_ord(v = null) {\n"
+    "    let t = type(v)\n"
+    "    if (t != \"str\" and t != \"char\") or str(v) == \"\" {\n"
+    "        throw #{\"kind\": \"TypeError\", \"message\": \"ord() expected a character, got \" + __xs_w_tname(v)}\n"
+    "    }\n"
+    "    let b = str(v).bytes()\n"
+    "    let c = b[0]\n"
+    "    if c < 192 or b.len() < 2 { return c }\n"
+    "    if c < 224 { return (c % 32) * 64 + b[1] % 64 }\n"
+    "    if c < 240 or b.len() < 4 { return ((c % 16) * 64 + b[1] % 64) * 64 + b[2] % 64 }\n"
+    "    return (((c % 8) * 64 + b[1] % 64) * 64 + b[2] % 64) * 64 + b[3] % 64\n"
+    "}\n"
+    "fn __xs_w_i64(v) { type(v) == \"int\" and v <= 9223372036854775807 and v >= -9223372036854775807 - 1 }\n"
+    "fn __xs_w_num(v) { type(v) == \"int\" or type(v) == \"float\" }\n"
+    "fn __xs_w_numarg(v, who) {\n"
+    "    if !__xs_w_num(v) {\n"
+    "        throw #{\"kind\": \"TypeError\", \"message\": who + \"() expected a number, got \" + __xs_w_tname(v)}\n"
+    "    }\n"
+    "    return v\n"
+    "}\n"
+    "-- the sum or product of numbers: past 64 bits stays exact, a float makes a float\n"
+    "fn __xs_w_fold(a, mul, who) {\n"
+    "    var t = if mul { 1 } else { 0 }\n"
+    "    for x in a {\n"
+    "        if !__xs_w_num(x) {\n"
+    "            throw #{\"kind\": \"TypeError\", \"message\": who + \" expected numbers, got \" + __xs_w_tname(x)}\n"
+    "        }\n"
+    "        t = if mul { t * x } else { t + x }\n"
+    "    }\n"
+    "    return t\n"
+    "}\n"
+    "fn __xs_w_seq(o) { if type(o) == \"range\" { [x for x in o] } else { o } }\n"
+    "fn __xs_w_math_fold(a, mul, who) {\n"
+    "    if a.len() == 1 and (type(a[0]) == \"array\" or type(a[0]) == \"tuple\") { return __xs_w_fold(a[0], mul, who) }\n"
+    "    return __xs_w_fold(a, mul, who)\n"
+    "}\n"
+    "fn __xs_w_math_sum(...a) { __xs_w_math_fold(a, false, \"math.sum()\") }\n"
+    "fn __xs_w_math_prod(...a) { __xs_w_math_fold(a, true, \"math.prod()\") }\n"
+    "-- the builtin methods whose answer this target works out here, for the\n"
+    "-- values they're builtin on (lower_plain_methods sends them)\n"
+    "fn __xs_w_plain(o, m) {\n"
+    "    let t = type(o)\n"
+    "    if m == \"unwrap_or\" or m == \"is_some\" or m == \"is_none\" {\n"
+    "        if t == \"map\" { return !(o.has(m) and type(o[m]) == \"fn\") }\n"
+    "        return t == \"int\" or t == \"float\" or t == \"str\" or t == \"bool\" or t == \"array\" or\n"
+    "               t == \"tuple\" or t == \"range\" or t == \"char\" or t == \"duration\"\n"
+    "    }\n"
+    "    if m == \"join\" or __xs_w_strm(m) { return t == \"str\" }\n"
+    "    return t == \"array\" or t == \"tuple\" or t == \"range\"\n"
+    "}\n"
+    "fn __xs_w_m_sum(o) { __xs_w_fold(__xs_w_seq(o), false, \".sum()\") }\n"
+    "fn __xs_w_m_product(o) { __xs_w_fold(__xs_w_seq(o), true, \".product()\") }\n"
+    "fn __xs_w_m_sum_by(o, f) {\n"
+    "    var got = []\n"
+    "    for x in __xs_w_seq(o) { got.push(f(x)) }\n"
+    "    return __xs_w_fold(got, false, \".sum_by()\")\n"
+    "}\n"
+    "fn __xs_w_m_avg(o) {\n"
+    "    let a = __xs_w_seq(o)\n"
+    "    if a.len() == 0 { return 0.0 }\n"
+    "    return float(__xs_w_fold(a, false, \".avg()\")) / float(a.len())\n"
+    "}\n"
+    "fn __xs_w_m_mean(o) { __xs_w_m_avg(o) }\n"
+    "fn __xs_w_m_join(o, a) {\n"
+    "    let t = type(a)\n"
+    "    var xs = a\n"
+    "    if t == \"str\" or t == \"char\" {\n"
+    "        xs = str(a).chars()\n"
+    "    } else if t != \"array\" and t != \"tuple\" {\n"
+    "        throw #{\"kind\": \"TypeError\", \"message\": \"join() expected an array, got \" + __xs_w_tname(a)}\n"
+    "    }\n"
+    "    var out = \"\"\n"
+    "    var first = true\n"
+    "    for x in xs {\n"
+    "        if !first { out = out + o }\n"
+    "        out = out + str(x)\n"
+    "        first = false\n"
+    "    }\n"
+    "    return out\n"
+    "}\n"
+    "-- a map with a _tag is a result the old way\n"
+    "fn __xs_w_m_unwrap_or(o, d) {\n"
+    "    if type(o) != \"map\" or !o.has(\"_tag\") { return o }\n"
+    "    if o[\"_tag\"] == \"Err\" or o[\"_tag\"] == \"None\" { return d }\n"
+    "    return if o.has(\"_val\") { o[\"_val\"] } else { null }\n"
+    "}\n"
+    "fn __xs_w_m_is_some(o) { if type(o) == \"map\" and o.has(\"_tag\") { o[\"_tag\"] == \"Some\" } else { true } }\n"
+    "fn __xs_w_m_is_none(o) { if type(o) == \"map\" and o.has(\"_tag\") { o[\"_tag\"] == \"None\" } else { false } }\n"
+    "fn __xs_w_strm(m) {\n"
+    "    for x in [\"find\", \"index_of\", \"rfind\", \"last_index_of\", \"slice\", \"substr\", \"substring\", \"split_at\", \"split\",\n"
+    "              \"to_chars\", \"pad_left\", \"pad_right\", \"center\", \"lpad\", \"pad_start\", \"rpad\", \"pad_end\", \"truncate\",\n"
+    "              \"format\"] {\n"
+    "        if m == x { return true }\n"
+    "    }\n"
+    "    return false\n"
+    "}\n"
+    "-- strings count by character everywhere but s[i] and .bytes()\n"
+    "fn __xs_w_cpos(s, b) {\n"
+    "    if b < 0 { return b }\n"
+    "    let bs = s.bytes()\n"
+    "    var n = 0\n"
+    "    var i = 0\n"
+    "    while i < b {\n"
+    "        if bs[i] < 128 or bs[i] >= 192 { n = n + 1 }\n"
+    "        i = i + 1\n"
+    "    }\n"
+    "    return n\n"
+    "}\n"
+    "fn __xs_w_cjoin(cs, i, j) {\n"
+    "    var out = []\n"
+    "    var k = i\n"
+    "    while k < j { out.push(cs[k]); k = k + 1 }\n"
+    "    return out.join(\"\")\n"
+    "}\n"
+    "fn __xs_w_cslice(s, a, b) {\n"
+    "    let cs = s.chars()\n"
+    "    let n = cs.len()\n"
+    "    var i = if a == null { 0 } else { a }\n"
+    "    var j = if b == null { n } else { b }\n"
+    "    if i < 0 { i = i + n }\n"
+    "    if j < 0 { j = j + n }\n"
+    "    if i < 0 { i = 0 }\n"
+    "    if j > n { j = n }\n"
+    "    if i >= j { return \"\" }\n"
+    "    return __xs_w_cjoin(cs, i, j)\n"
+    "}\n"
+    "-- s[a..b] and s[a..=b]: on a string the bounds wrap first, then ..= takes one more\n"
+    "fn __xs_w_rslice(o, a, b, inc) {\n"
+    "    if type(o) != \"str\" { return o.slice(a, if inc and b != null { b + 1 } else { b }) }\n"
+    "    let n = o.chars().len()\n"
+    "    var i = if a == null { 0 } else { a }\n"
+    "    var j = if b == null { n } else { b }\n"
+    "    if i < 0 { i = i + n }\n"
+    "    if j < 0 { j = j + n }\n"
+    "    if inc and b != null { j = j + 1 }\n"
+    "    return __xs_w_cslice(o, if i < 0 { 0 } else { i }, if j < 0 { 0 } else { j })\n"
+    "}\n"
+    "fn __xs_w_m_find(o, x = null, s = null) { if type(x) != \"str\" { -1 } else { __xs_w_cpos(o, o.find(x)) } }\n"
+    "fn __xs_w_m_index_of(o, x = null, s = null) { __xs_w_m_find(o, x) }\n"
+    "fn __xs_w_m_rfind(o, x = null, s = null) { if type(x) != \"str\" or x == \"\" { -1 } else { __xs_w_cpos(o, o.rfind(x)) } }\n"
+    "fn __xs_w_m_last_index_of(o, x = null, s = null) { __xs_w_m_rfind(o, x) }\n"
+    "fn __xs_w_m_slice(o, a = null, b = null) {\n"
+    "    __xs_w_cslice(o, if type(a) == \"int\" { a } else { 0 }, if type(b) == \"int\" { b } else { null })\n"
+    "}\n"
+    "fn __xs_w_m_substr(o, a = null, b = null) { __xs_w_m_slice(o, a, b) }\n"
+    "fn __xs_w_m_substring(o, a = null, b = null) { __xs_w_m_slice(o, a, b) }\n"
+    "fn __xs_w_m_split_at(o, i) {\n"
+    "    if type(i) != \"int\" { return o.split_at(i) }\n"
+    "    var k = if i < 0 { i + o.chars().len() } else { i }\n"
+    "    if k < 0 { k = 0 }\n"
+    "    return (__xs_w_cslice(o, 0, k), __xs_w_cslice(o, k, null))\n"
+    "}\n"
+    "fn __xs_w_m_split(o, sep) { if type(sep) == \"str\" and sep == \"\" { o.chars() } else { o.split(sep) } }\n"
+    "fn __xs_w_m_to_chars(o) { o.chars() }\n"
+    "fn __xs_w_m_format(o, ...a) { __b_format(o, ...a) }\n"
+    "-- padded to w characters with the first character of fill (a blank when there's none)\n"
+    "fn __xs_w_pad(s, w, fill, where) {\n"
+    "    let f = if (type(fill) == \"str\" or type(fill) == \"char\") and str(fill) != \"\" { str(fill).chars()[0] } else { \" \" }\n"
+    "    let n = s.chars().len()\n"
+    "    if type(w) != \"int\" or w <= n { return s }\n"
+    "    let pad = w - n\n"
+    "    let left = if where == 0 { pad } else if where == 2 { pad // 2 } else { 0 }\n"
+    "    return f * left + s + f * (pad - left)\n"
+    "}\n"
+    "fn __xs_w_m_pad_left(o, w = null, f = null) { __xs_w_pad(o, w, f, 0) }\n"
+    "fn __xs_w_m_lpad(o, w = null, f = null) { __xs_w_pad(o, w, f, 0) }\n"
+    "fn __xs_w_m_pad_start(o, w = null, f = null) { __xs_w_pad(o, w, f, 0) }\n"
+    "fn __xs_w_m_pad_right(o, w = null, f = null) { __xs_w_pad(o, w, f, 1) }\n"
+    "fn __xs_w_m_rpad(o, w = null, f = null) { __xs_w_pad(o, w, f, 1) }\n"
+    "fn __xs_w_m_pad_end(o, w = null, f = null) { __xs_w_pad(o, w, f, 1) }\n"
+    "fn __xs_w_m_center(o, w = null, f = null) { __xs_w_pad(o, w, f, 2) }\n"
+    "-- at most m characters, the end given up for the suffix\n"
+    "fn __xs_w_m_truncate(o, m = null, suf = null) {\n"
+    "    if type(m) != \"int\" { return o }\n"
+    "    let sx = if type(suf) == \"str\" { suf } else { \"...\" }\n"
+    "    let mx = if m < 0 { 0 } else { m }\n"
+    "    let cs = o.chars()\n"
+    "    if cs.len() <= mx { return o }\n"
+    "    let sc = sx.chars()\n"
+    "    let cut = if mx > sc.len() { mx - sc.len() } else { 0 }\n"
+    "    let keep = if mx - cut < sc.len() { mx - cut } else { sc.len() }\n"
+    "    return __xs_w_cjoin(cs, 0, cut) + __xs_w_cjoin(sc, 0, keep)\n"
+    "}\n"
+    "-- sorted(a, f): f(x, y) below 0 (or true) puts x first; stable\n"
+    "fn __xs_w_less(f, a, b) {\n"
+    "    let r = f(a, b)\n"
+    "    let t = type(r)\n"
+    "    if t == \"int\" or t == \"float\" { return r < 0 }\n"
+    "    if t == \"bool\" { return r }\n"
+    "    return false\n"
+    "}\n"
+    "fn __xs_w_msort(a, f) {\n"
+    "    let n = a.len()\n"
+    "    if n < 2 { return a }\n"
+    "    let h = n // 2\n"
+    "    let l = __xs_w_msort(__xs_w_cjoin_arr(a, 0, h), f)\n"
+    "    let r = __xs_w_msort(__xs_w_cjoin_arr(a, h, n), f)\n"
+    "    var out = []\n"
+    "    var x = 0\n"
+    "    var y = 0\n"
+    "    while x < l.len() and y < r.len() {\n"
+    "        if __xs_w_less(f, r[y], l[x]) { out.push(r[y]); y = y + 1 } else { out.push(l[x]); x = x + 1 }\n"
+    "    }\n"
+    "    while x < l.len() { out.push(l[x]); x = x + 1 }\n"
+    "    while y < r.len() { out.push(r[y]); y = y + 1 }\n"
+    "    return out\n"
+    "}\n"
+    "fn __xs_w_cjoin_arr(a, i, j) {\n"
+    "    var out = []\n"
+    "    var k = i\n"
+    "    while k < j { out.push(a[k]); k = k + 1 }\n"
+    "    return out\n"
     "}\n",
     "fn __b_i64(v = 0) { int(v) }\n"
     "fn __b_f64(v = 0.0) { float(v) }\n"
@@ -21066,7 +21509,10 @@ static const char *const g_wasm_prelude[] = {
     "    }\n"
     "    return out.join(\"\")\n"
     "}\n"
-    "fn __b_char(n) { if type(n) == \"int\" { n.chr() } else { n } }\n"
+    "fn __b_char(n = null) {\n"
+    "    if (type(n) == \"str\" or type(n) == \"char\") and str(n) != \"\" { return str(n).chars()[0] }\n"
+    "    return __b_chr(n)\n"
+    "}\n"
     "fn __b_is_int(v) { return type(v) == \"int\" }\n"
     "fn __b_is_float(v) { return type(v) == \"float\" }\n"
     "fn __b_is_str(v) { return type(v) == \"str\" }\n"
@@ -21074,9 +21520,19 @@ static const char *const g_wasm_prelude[] = {
     "fn __b_is_array(v) { return type(v) == \"array\" }\n"
     "fn __b_is_fn(v) { return type(v) == \"fn\" }\n"
     "fn __b_is_null(v) { v == null }\n"
-    "fn __b_range(a, b = null, s = null) {\n"
-    "    if b == null { return 0..a }\n"
-    "    if s == null or s == 1 { return a..b }\n"
+    "fn __b_range(...v) {\n"
+    "    if v.len() < 1 or v.len() > 3 {\n"
+    "        throw #{\"kind\": \"TypeError\", \"message\": \"range() takes 1 to 3 ints, got \" + str(v.len()) + \" arguments\"}\n"
+    "    }\n"
+    "    for x in v {\n"
+    "        if !__xs_w_i64(x) { throw #{\"kind\": \"TypeError\", \"message\": \"range() expected ints, got \" + __xs_w_tname(x)} }\n"
+    "    }\n"
+    "    if v.len() == 1 { return 0..v[0] }\n"
+    "    let a = v[0]\n"
+    "    let b = v[1]\n"
+    "    let s = if v.len() > 2 { v[2] } else { 1 }\n"
+    "    if s == 0 { throw #{\"kind\": \"ValueError\", \"message\": \"range() step cannot be zero\"} }\n"
+    "    if s == 1 { return a..b }\n"
     "    var out = []\n"
     "    var i = a\n"
     "    while (s > 0 and i < b) or (s < 0 and i > b) {\n"
@@ -21092,11 +21548,21 @@ static const char *const g_wasm_prelude[] = {
     "fn __xs_w_list(v) { [x for x in v] }\n"
     "fn __b_array(...a) { if a.len() == 1 { __xs_w_list(a[0]) } else { a } }\n"
     "fn __b_vec(...a) { a }\n"
-    "fn __b_sorted(v, f = null) { if f == null { __xs_w_list(v).sorted() } else { __xs_w_list(v).sorted(f) } }\n"
+    "fn __xs_w_seqarg(v, who) {\n"
+    "    if type(v) != \"array\" and type(v) != \"tuple\" {\n"
+    "        throw #{\"kind\": \"TypeError\", \"message\": who + \"() expected an array, got \" + __xs_w_tname(v)}\n"
+    "    }\n"
+    "    return v\n"
+    "}\n"
+    "fn __b_sorted(v = null, f = null) {\n"
+    "    let a = if type(v) == \"str\" { v.chars() } else { __xs_w_list(__xs_w_seqarg(v, \"sorted\")) }\n"
+    "    if f == null or !__xs_w_callable(f) { a.sorted() } else { __xs_w_msort(a, f) }\n"
+    "}\n"
     "fn __b_reversed(v) { __xs_w_list(v).reversed() }\n"
-    "fn __b_enumerate(v, s = 0) {\n"
+    "fn __b_enumerate(v = null, s = 0) {\n"
     "    var out = []\n"
-    "    var i = s\n"
+    "    var i = if type(s) == \"int\" { s } else if type(s) == \"float\" { int(s) } else { 0 }\n"
+    "    __xs_w_seqarg(v, \"enumerate\")\n"
     "    for x in v {\n"
     "        out.push((i, x))\n"
     "        i = i + 1\n"
@@ -21104,19 +21570,65 @@ static const char *const g_wasm_prelude[] = {
     "    return out\n"
     "}\n"
     "fn __b_zip(a, b) { __xs_w_list(a).zip(__xs_w_list(b)) }\n"
-    "fn __b_map(a, b) { if type(a) == \"fn\" { __xs_w_list(b).map(a) } else { __xs_w_list(a).map(b) } }\n"
-    "fn __b_filter(a, b) { if type(a) == \"fn\" { __xs_w_list(b).filter(a) } else { __xs_w_list(a).filter(b) } }\n"
-    "fn __b_reduce(a, b, c = null) { if type(a) == \"fn\" { __xs_w_list(b).reduce(a, c) } else { __xs_w_list(a).reduce(b, c) } }\n"
+    "fn __xs_w_callable(v) {\n"
+    "    let t = type(v)\n"
+    "    return !(t == \"int\" or t == \"float\" or t == \"str\" or t == \"bool\" or t == \"null\" or t == \"array\" or\n"
+    "             t == \"tuple\" or t == \"map\" or t == \"range\" or t == \"char\" or t == \"duration\")\n"
+    "}\n"
+    "-- map(arr, f) and the like take the two either way round\n"
+    "fn __xs_w_colfn(a, who) {\n"
+    "    if a.len() < 2 { throw #{\"kind\": \"TypeError\", \"message\": who + \"() takes an array and a function\"} }\n"
+    "    var col = a[0]\n"
+    "    var f = a[1]\n"
+    "    if __xs_w_callable(col) and !__xs_w_callable(f) { col = a[1]; f = a[0] }\n"
+    "    __xs_w_seqarg(col, who)\n"
+    "    if !__xs_w_callable(f) and type(f) != \"map\" {\n"
+    "        throw #{\"kind\": \"TypeError\", \"message\": who + \"() expected a function, got \" + __xs_w_tname(f)}\n"
+    "    }\n"
+    "    return (col, f)\n"
+    "}\n"
+    "fn __b_map(...a) {\n"
+    "    if a.len() == 0 { return #{} }\n"
+    "    let (col, f) = __xs_w_colfn(a, \"map\")\n"
+    "    var out = []\n"
+    "    for x in col { out.push(f(x)) }\n"
+    "    return out\n"
+    "}\n"
+    "fn __b_filter(...a) {\n"
+    "    let (col, f) = __xs_w_colfn(a, \"filter\")\n"
+    "    var out = []\n"
+    "    for x in col { if f(x) { out.push(x) } }\n"
+    "    return out\n"
+    "}\n"
+    "fn __b_reduce(...a) {\n"
+    "    let (col, f) = __xs_w_colfn(a, \"reduce\")\n"
+    "    var acc = if a.len() > 2 { a[2] } else if col.len() > 0 { col[0] } else { null }\n"
+    "    var i = if a.len() > 2 { 0 } else { 1 }\n"
+    "    while i < col.len() {\n"
+    "        acc = f(acc, col[i])\n"
+    "        i = i + 1\n"
+    "    }\n"
+    "    return acc\n"
+    "}\n"
     "fn __b_flatten(a) { a.flatten() }\n"
     "fn __b_keys(m) { m.keys() }\n"
     "fn __b_values(m) { m.values() }\n"
     "fn __b_entries(m) { m.entries() }\n"
-    "fn __b_contains(c, x) { x in c }\n"
+    "fn __b_contains(c = null, x = null) {\n"
+    "    let t = type(c)\n"
+    "    if t == \"array\" or t == \"tuple\" {\n"
+    "        for e in c { if e == x { return true } }\n"
+    "        return false\n"
+    "    }\n"
+    "    if t == \"str\" { return (type(x) == \"str\" or type(x) == \"char\") and str(x) in c }\n"
+    "    if t == \"map\" { return type(x) == \"str\" and c.has(x) }\n"
+    "    return false\n"
+    "}\n"
     "fn __b_chars(s) { s.chars() }\n"
     "fn __b_bytes(s) { s.bytes() }\n"
     "fn __b_copy(v) { v.copy() }\n"
     "fn __b_clone(v) { v.clone() }\n"
-    "fn __b_sum(a) { __xs_w_list(a).sum() }\n"
+    "fn __b_sum(a = null) { __xs_w_fold(__xs_w_seqarg(a, \"sum\"), false, \"sum()\") }\n"
     "fn __b_min(...a) { if a.len() == 1 { __xs_w_list(a[0]).min() } else { a.min() } }\n"
     "fn __b_max(...a) { if a.len() == 1 { __xs_w_list(a[0]).max() } else { a.max() } }\n"
     "let __b_PI = 3.141592653589793\n"
@@ -21145,7 +21657,7 @@ static const char *const g_wasm_prelude[] = {
     "            if i < 0 or i >= n { return null }\n"
     "            return __xs_mkstr(__xs_w_bytes_at(col, i, 1), 1)\n"
     "        }\n"
-    "        if k == \"range\" { return col.slice(idx.start(), idx.start() + idx.len()) }\n"
+    "        if k == \"range\" { return __xs_w_rslice(col, idx.start(), idx.end(), __xs_rinc(idx) != 0) }\n"
     "        return null\n"
     "    }\n"
     "    if t == \"array\" or t == \"tuple\" {\n"
@@ -21336,12 +21848,16 @@ static const char *const g_wasm_prelude[] = {
     "    }\n"
     "    throw #{\"kind\": kind, \"message\": msg}\n"
     "}\n",
-    "fn __b_sqrt(x) { __xs_p_math_sqrt(x) }\n"
-    "fn __b_log(x, b = null) { __xs_p_math_log(x, b) }\n"
-    "fn __b_sin(x) { __xs_p_math_sin(x) }\n"
-    "fn __b_cos(x) { __xs_p_math_cos(x) }\n"
-    "fn __b_tan(x) { __xs_p_math_tan(x) }\n"
-    "fn __b_pow(a, b) { __xs_p_math_pow(a, b) }\n"
+    "fn __b_sqrt(x = null) { __xs_p_math_sqrt(__xs_w_numarg(x, \"sqrt\")) }\n"
+    "fn __b_log(x = null, ...b) {\n"
+    "    __xs_w_numarg(x, \"log\")\n"
+    "    if b.len() == 0 { return __xs_p_math_log(x) }\n"
+    "    return __xs_p_math_log(x, __xs_w_numarg(b[0], \"log\"))\n"
+    "}\n"
+    "fn __b_sin(x = null) { __xs_p_math_sin(__xs_w_numarg(x, \"sin\")) }\n"
+    "fn __b_cos(x = null) { __xs_p_math_cos(__xs_w_numarg(x, \"cos\")) }\n"
+    "fn __b_tan(x = null) { __xs_p_math_tan(__xs_w_numarg(x, \"tan\")) }\n"
+    "fn __b_pow(a = null, b = null) { __xs_p_math_pow(__xs_w_numarg(a, \"pow\"), __xs_w_numarg(b, \"pow\")) }\n"
     "fn __b_repr(v) { str(v) }\n"
     "fn __xs_w_public(v) {\n"
     "    if v.has(\"_data\") and type(v[\"_data\"]) == \"array\" { return v[\"_data\"] }\n"
@@ -21457,7 +21973,6 @@ static const char *const g_wasm_prelude[] = {
     "    let s = __xs_p_bsub(b, from, i)\n"
     "    if isf { return float(s) }\n"
     "    let v = __xs_p_parse_int(s, 10, 0)\n"
-    "    if v > 9223372036854775807 or v < -9223372036854775808 { return float(v) }\n"
     "    return v\n"
     "}\n"
     "fn __xs_json_word(p, w, v) {\n"
@@ -21549,7 +22064,7 @@ static const char *const g_wasm_prelude[] = {
     "    if t == \"bool\" or t == \"int\" { return str(v) }\n"
     "    if t == \"float\" {\n"
     "        if v != v or v - v != 0.0 { return \"null\" }\n"
-    "        return __xs_p_fmt(v, \"g\")\n"
+    "        return str(v)\n"
     "    }\n"
     "    if t == \"str\" { return __xs_json_esc(v) }\n"
     "    var parts = []\n"
@@ -22115,8 +22630,15 @@ static const char *const g_wasm_prelude[] = {
     "    }\n"
     "    if __xs_re_peek(p) != 93 { p[\"bad\"] = true }\n"
     "    p[\"i\"] = p[\"i\"] + 1\n"
-    "    return [1, set, neg]\n"
+    "    return __xs_re_cls(set, neg)\n"
     "}\n",
+    "-- a class takes a whole character when it can take a byte that starts one\n"
+    "fn __xs_re_cls(set, neg) {\n"
+    "    var multi = false\n"
+    "    var c = 192\n"
+    "    while c < 256 and !multi { multi = set[c] != neg; c = c + 1 }\n"
+    "    return [1, set, neg, multi]\n"
+    "}\n"
     "fn __xs_re_atom(p) {\n"
     "    let c = __xs_re_peek(p)\n"
     "    if c == -1 or c == 41 or c == 124 { return null }\n"
@@ -22158,7 +22680,7 @@ static const char *const g_wasm_prelude[] = {
     "            p[\"i\"] = p[\"i\"] + 1\n"
     "            let set = __xs_re_set()\n"
     "            let neg = __xs_re_short(set, e)\n"
-    "            return [1, set, neg]\n"
+    "            return __xs_re_cls(set, neg)\n"
     "        }\n"
     "        if e == 98 { p[\"i\"] = p[\"i\"] + 1; return [8, null, null] }\n"
     "        if e == 66 { p[\"i\"] = p[\"i\"] + 1; return [9, null, null] }\n"
@@ -22370,9 +22892,23 @@ static const char *const g_wasm_prelude[] = {
     "                }\n"
     "            } else if c >= 0 {\n"
     "                if k == 0 { take = c == s[1] }\n"
-    "                else if k == 1 { take = s[1][c] != s[2] }\n"
-    "                else if k == 2 { take = !s[2] or c != 10 }\n"
+    "                else if k == 1 or k == 2 {\n"
+    "                    if c >= 128 and c < 192 { take = false }\n"
+    "                    else if k == 1 { take = s[1][c] != s[2] }\n"
+    "                    else { take = !s[2] or c != 10 }\n"
+    "                    -- a whole character: its continuation bytes go with it\n"
+    "                    if take and c >= 192 and (k == 2 or s[3]) {\n"
+    "                        var to = i + 1\n"
+    "                        while to < n and b[to] >= 128 and b[to] < 192 { to = to + 1 }\n"
+    "                        if to > i + 1 {\n"
+    "                            take = false\n"
+    "                            if !later.has(to) { later[to] = [] }\n"
+    "                            later[to].push([pc + 1, t[1]])\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
     "            }\n"
+
     "            if take { __xs_re_add(r, nxt, seen, pc + 1, b, i + 1, t[1]) }\n"
     "        }\n"
     "        if i > n { break }\n"
@@ -22796,13 +23332,17 @@ static const char *const g_wasm_prelude[] = {
     "    }\n"
     "    return r[0]\n"
     "}\n"
-    "fn __xs_w_part(i) { __xs_w_civil(__xs_w_wall() / 1000000000)[i] }\n"
-    "fn __m_time_year() { __xs_w_part(0) }\n"
-    "fn __m_time_month() { __xs_w_part(1) }\n"
-    "fn __m_time_day() { __xs_w_part(2) }\n"
-    "fn __m_time_hour() { __xs_w_part(3) }\n"
-    "fn __m_time_minute() { __xs_w_part(4) }\n"
-    "fn __m_time_second() { __xs_w_part(5) }\n"
+    "-- of the time t (seconds since 1970) as date(t) reads it, or of now\n"
+    "fn __xs_w_part(t, i) {\n"
+    "    let at = if type(t) == \"int\" or type(t) == \"float\" { int(t) } else { __xs_w_wall() / 1000000000 }\n"
+    "    return __xs_w_civil(at)[i]\n"
+    "}\n"
+    "fn __m_time_year(t = null) { __xs_w_part(t, 0) }\n"
+    "fn __m_time_month(t = null) { __xs_w_part(t, 1) }\n"
+    "fn __m_time_day(t = null) { __xs_w_part(t, 2) }\n"
+    "fn __m_time_hour(t = null) { __xs_w_part(t, 3) }\n"
+    "fn __m_time_minute(t = null) { __xs_w_part(t, 4) }\n"
+    "fn __m_time_second(t = null) { __xs_w_part(t, 5) }\n"
     "fn __m_time_date(t = null) {\n"
     "    let c = __xs_w_civil(if t == null { __xs_w_wall() / 1000000000 } else { int(t) })\n"
     "    return #{\"year\": c[0], \"month\": c[1], \"day\": c[2], \"hour\": c[3], \"minute\": c[4], \"second\": c[5]}\n"
@@ -23102,7 +23642,7 @@ static const char *const g_wasm_prelude[] = {
     "fn __m_fs_ext(p = null) {\n"
     "    let b = __m_fs_basename(p).bytes()\n"
     "    let i = __xs_w_last(b, 46, 46)\n"
-    "    return if i < 0 { \"\" } else { __xs_p_bsub(b, i, b.len()) }\n"
+    "    return if i <= 0 { \"\" } else { __xs_p_bsub(b, i, b.len()) }\n"
     "}\n"
     "fn __m_fs_temp_dir() { __m_os_tempdir() }\n"
     "fn __m_fs_temp_file() {\n"
@@ -23518,24 +24058,20 @@ static const char *const g_wasm_prelude[] = {
     "fn __xs_w_s(v) { if type(v) == \"str\" { v } else { \"\" } }\n"
     "fn __xs_w_fill(ch) { if type(ch) == \"str\" and ch != \"\" { ch } else { \" \" } }\n"
     "fn __m_string_pad_left(s = null, w = null, ch = null) {\n"
-    "    if type(s) != \"str\" or w == null { return s }\n"
-    "    return __xs_p_pad(s, w, __xs_w_fill(ch), true, false)\n"
+    "    if type(s) != \"str\" or type(w) != \"int\" { return s }\n"
+    "    return __xs_w_pad(s, w, ch, 0)\n"
     "}\n"
     "fn __m_string_pad_right(s = null, w = null, ch = null) {\n"
-    "    if type(s) != \"str\" or w == null { return s }\n"
-    "    return __xs_p_pad(s, w, __xs_w_fill(ch), false, true)\n"
+    "    if type(s) != \"str\" or type(w) != \"int\" { return s }\n"
+    "    return __xs_w_pad(s, w, ch, 1)\n"
     "}\n"
     "fn __m_string_center(s = null, w = null, ch = null) {\n"
-    "    if type(s) != \"str\" or w == null { return s }\n"
-    "    return __xs_p_pad(s, w, __xs_w_fill(ch), true, true)\n"
+    "    if type(s) != \"str\" or type(w) != \"int\" { return s }\n"
+    "    return __xs_w_pad(s, w, ch, 2)\n"
     "}\n"
     "fn __m_string_truncate(s = null, w = null, suf = null) {\n"
-    "    if type(s) != \"str\" or w == null { return s }\n"
-    "    let end = if type(suf) == \"str\" { suf } else { \"...\" }\n"
-    "    let b = s.bytes()\n"
-    "    if b.len() <= w { return s }\n"
-    "    let keep = w - end.bytes().len()\n"
-    "    return __xs_p_bsub(b, 0, if keep < 0 { 0 } else { keep }) + end\n"
+    "    if type(s) != \"str\" or type(w) != \"int\" { return s }\n"
+    "    return __xs_w_m_truncate(s, w, suf)\n"
     "}\n"
     "fn __m_string_camel_to_snake(s = null) {\n"
     "    if type(s) != \"str\" { return null }\n"
@@ -23596,8 +24132,8 @@ static const char *const g_wasm_prelude[] = {
     "}\n"
     "fn __m_string_levenshtein(a = null, b = null) {\n"
     "    if type(a) != \"str\" or type(b) != \"str\" { return 0 }\n"
-    "    let x = a.bytes()\n"
-    "    let y = b.bytes()\n"
+    "    let x = a.chars()\n"
+    "    let y = b.chars()\n"
     "    var dp = [j for j in 0..=y.len()]\n"
     "    for i in 1..=x.len() {\n"
     "        var prev = dp[0]\n"
@@ -23618,8 +24154,8 @@ static const char *const g_wasm_prelude[] = {
     "}\n"
     "fn __m_string_similarity(a = null, b = null) {\n"
     "    if type(a) != \"str\" or type(b) != \"str\" { return 0.0 }\n"
-    "    let x = a.bytes().len()\n"
-    "    let y = b.bytes().len()\n"
+    "    let x = a.chars().len()\n"
+    "    let y = b.chars().len()\n"
     "    let m = if x > y { x } else { y }\n"
     "    if m == 0 { return 1.0 }\n"
     "    return 1.0 - float(__m_string_levenshtein(a, b)) / m\n"
@@ -23632,7 +24168,7 @@ static const char *const g_wasm_prelude[] = {
     "}\n"
     "fn __m_string_chars(s = null) {\n"
     "    if type(s) != \"str\" { return null }\n"
-    "    return [__xs_b2s([c]) for c in s.bytes()]\n"
+    "    return s.chars()\n"
     "}\n"
     "fn __m_string_bytes(s = null) { if type(s) != \"str\" { null } else { s.bytes() } }\n"
     "fn __m_fmt_number(v = 0, dec = 2) { __xs_p_fmt(float(v), \".\" + str(dec) + \"f\") }\n"
@@ -23654,13 +24190,20 @@ static const char *const g_wasm_prelude[] = {
     "fn __m_fmt_pad_right(s = null, w = 0, ch = null) { __xs_p_pad(__xs_w_s(s), w, __xs_w_fill(ch), false, true) }\n"
     "fn __m_fmt_center(s = null, w = 0, ch = null) { __xs_p_pad(__xs_w_s(s), w, __xs_w_fill(ch), true, true) }\n"
     "fn __m_fmt_comma(v = 0) {\n"
-    "    let s = if type(v) == \"int\" { str(v) } else { __xs_p_fmt(float(v), \".0f\") }\n"
-    "    let b = s.bytes()\n"
+    "    if type(v) != \"int\" and type(v) != \"float\" {\n"
+    "        throw #{\"kind\": \"TypeError\", \"message\": \"fmt.comma() expected a number, got \" + __xs_w_tname(v)}\n"
+    "    }\n"
+    "    -- the digits before the point in threes, the rest as str() shows it\n"
+    "    let b = str(v).bytes()\n"
+    "    let start = if b.len() > 0 and b[0] == 45 { 1 } else { 0 }\n"
+    "    var end = start\n"
+    "    while end < b.len() and __xs_p_digit(b[end]) { end = end + 1 }\n"
     "    var out = []\n"
-    "    for i in 0..b.len() {\n"
-    "        out.push(b[i])\n"
-    "        let left = b.len() - i - 1\n"
-    "        if b[i] != 45 and left > 0 and left % 3 == 0 { out.push(44) }\n"
+    "    var j = 0\n"
+    "    while j < b.len() {\n"
+    "        if j > start and j < end and (end - j) % 3 == 0 { out.push(44) }\n"
+    "        out.push(b[j])\n"
+    "        j = j + 1\n"
     "    }\n"
     "    return __xs_b2s(out)\n"
     "}\n",
@@ -23744,14 +24287,15 @@ static const char *const g_wasm_prelude[] = {
     "    if type(p) != \"str\" { return \"\" }\n"
     "    let b = __m_path_basename(p).bytes()\n"
     "    let i = __xs_w_last(b, 46, 46)\n"
-    "    if i < 0 { return \"\" }\n"
+    "    -- .bashrc is a name with no extension\n"
+    "    if i <= 0 { return \"\" }\n"
     "    return __xs_p_bsub(b, i, b.len())\n"
     "}\n"
     "fn __m_path_stem(p = null) {\n"
     "    if type(p) != \"str\" { return \"\" }\n"
     "    let b = __m_path_basename(p).bytes()\n"
     "    let i = __xs_w_last(b, 46, 46)\n"
-    "    return __xs_p_bsub(b, 0, if i < 0 { b.len() } else { i })\n"
+    "    return __xs_p_bsub(b, 0, if i <= 0 { b.len() } else { i })\n"
     "}\n"
     "fn __m_path_join(...a) {\n"
     "    var out = []\n"
@@ -23874,6 +24418,41 @@ static const char *const g_wasm_prelude[] = {
     "    }\n"
     "    return out\n"
     "}\n"
+    "fn __m_url_parse(u = null) {\n"
+    "    var m = #{}\n"
+    "    if type(u) != \"str\" { return m }\n"
+    "    let b = u.bytes()\n"
+    "    let n = b.len()\n"
+    "    var at = 0\n"
+    "    var k = 0\n"
+    "    while k + 2 < n and !(b[k] == 58 and b[k + 1] == 47 and b[k + 2] == 47) { k = k + 1 }\n"
+    "    if k + 2 < n {\n"
+    "        m[\"scheme\"] = __xs_p_bsub(b, 0, k)\n"
+    "        at = k + 3\n"
+    "    } else {\n"
+    "        m[\"scheme\"] = \"\"\n"
+    "    }\n"
+    "    -- the host ends at the first of / ? #\n"
+    "    var e = at\n"
+    "    while e < n and b[e] != 47 and b[e] != 63 and b[e] != 35 { e = e + 1 }\n"
+    "    m[\"host\"] = __xs_p_bsub(b, at, e)\n"
+    "    at = e\n"
+    "    var qm = at\n"
+    "    while qm < n and b[qm] != 63 { qm = qm + 1 }\n"
+    "    var hs = at\n"
+    "    while hs < n and b[hs] != 35 { hs = hs + 1 }\n"
+    "    m[\"path\"] = __xs_p_bsub(b, at, if qm < n { qm } else { hs })\n"
+    "    if qm < n {\n"
+    "        var f = qm + 1\n"
+    "        while f < n and b[f] != 35 { f = f + 1 }\n"
+    "        m[\"query\"] = __xs_p_bsub(b, qm + 1, f)\n"
+    "        m[\"fragment\"] = if f < n { __xs_p_bsub(b, f + 1, n) } else { \"\" }\n"
+    "    } else {\n"
+    "        m[\"query\"] = \"\"\n"
+    "        m[\"fragment\"] = if hs < n { __xs_p_bsub(b, hs + 1, n) } else { \"\" }\n"
+    "    }\n"
+    "    return m\n"
+    "}\n"
     "fn __xs_b64_enc(b) {\n"
     "    let t = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\".bytes()\n"
     "    let n = b.len()\n"
@@ -23927,7 +24506,35 @@ static const char *const g_wasm_prelude[] = {
     "    if type(v) == \"array\" { return __xs_b64_enc(v) }\n"
     "    return null\n"
     "}\n"
-    "fn __m_base64_decode(s = null) { if type(s) != \"str\" { null } else { __xs_b64_dec(s) } }\n"
+    "fn __m_base64_decode(s = null) {\n"
+    "    if type(s) != \"str\" { return null }\n"
+    "    -- blanks and line breaks are skipped, the = padding may be left out\n"
+    "    let b = s.bytes()\n"
+    "    var out = []\n"
+    "    var q = []\n"
+    "    var pad = 0\n"
+    "    var j = 0\n"
+    "    while j <= b.len() {\n"
+    "        let c = if j < b.len() { b[j] } else { 0 }\n"
+    "        if j < b.len() and (c == 32 or c == 10 or c == 13 or c == 9) { j = j + 1; continue }\n"
+    "        if j < b.len() and c == 61 { pad = pad + 1; j = j + 1; continue }\n"
+    "        if j < b.len() and (__xs_b64_val(c) < 0 or pad > 0) {\n"
+    "            throw #{\"kind\": \"ValueError\", \"message\": \"base64.decode: not base64 at offset \" + str(j)}\n"
+    "        }\n"
+    "        if j < b.len() { q.push(__xs_b64_val(c)) }\n"
+    "        if q.len() == 4 or (j == b.len() and q.len() > 0) {\n"
+    "            if q.len() == 1 {\n"
+    "                throw #{\"kind\": \"ValueError\", \"message\": \"base64.decode: the input ends in the middle of a byte\"}\n"
+    "            }\n"
+    "            out.push((q[0] * 4 + q[1] // 16) % 256)\n"
+    "            if q.len() > 2 { out.push((q[1] * 16 + q[2] // 4) % 256) }\n"
+    "            if q.len() > 3 { out.push((q[2] * 64 + q[3]) % 256) }\n"
+    "            q = []\n"
+    "        }\n"
+    "        j = j + 1\n"
+    "    }\n"
+    "    return __xs_w_cstr(out)\n"
+    "}\n"
     "fn __m_encode_base64_encode(s = null) { if type(s) != \"str\" { \"\" } else { __xs_b64_enc(s.bytes()) } }\n"
     "fn __m_encode_base64_decode(s = null) {\n"
     "    if type(s) != \"str\" or s.bytes().len() % 4 != 0 { return \"\" }\n"
@@ -24146,10 +24753,14 @@ static const char *wasm_lower(Node *program, const char *filename) {
     wasm_inherit_impls(program);
     wasm_class_ctors(program);
     wasm_overloads(program);
+    for (int i = 0; i < program->program.stmts.len; i++)
+        wp_plain_walk(&program->program.stmts.items[i], NULL);
     wasm_add_prelude(program);
     wasm_lower_sugar(program);
     lower_operators(program);
+    wv_children(program, wasm_hide_methods, program);
     lower_methods(program, g_wasm_native_methods, g_wasm_libm);
+    wasm_unhide_methods();
     lower_finally(program);
     wasm_put_first(program, wasm_build_result_helpers());
     wasm_lower_results(program);

@@ -698,6 +698,26 @@ static void fn_pop(void) {
 
 /* ---- text ---- */
 
+/* how many bytes of UTF-8 start at p, as a strict decoder takes them; 0
+   for a byte that isn't, which the runtime keeps as U+DC00 + the byte */
+static int utf8_seq(const unsigned char *p) {
+    int n = p[0] >= 0xc2 && p[0] < 0xe0 ? 2 : p[0] >= 0xe0 && p[0] < 0xf0 ? 3 : p[0] >= 0xf0 && p[0] < 0xf5 ? 4 : 0;
+    for (int k = 1; k < n; k++) if ((p[k] & 0xc0) != 0x80) return 0;
+    if ((p[0] == 0xe0 && p[1] < 0xa0) || (p[0] == 0xed && p[1] >= 0xa0) ||
+        (p[0] == 0xf0 && p[1] < 0x90) || (p[0] == 0xf4 && p[1] >= 0x90)) return 0;
+    return n;
+}
+
+/* a byte from 0x80 up: copied when it starts a character, escaped when not */
+static const unsigned char *high_byte(SB *s, const unsigned char *p) {
+    int n = utf8_seq(p);
+    if (n) { sb_addn(s, (const char *)p, n); return p + n - 1; }
+    char b[8];
+    snprintf(b, sizeof b, "\\udc%02x", *p);
+    sb_add(s, b);
+    return p;
+}
+
 static char *str_lit(const char *v) {
     SB s;
     sb_init(&s);
@@ -708,6 +728,7 @@ static char *str_lit(const char *v) {
         else if (*p == '\t') sb_add(&s, "\\t");
         else if (*p == '\r') sb_add(&s, "\\r");
         else if (*p < 32 || *p == 127) { char b[8]; snprintf(b, sizeof b, "\\x%02x", *p); sb_add(&s, b); }
+        else if (*p >= 0x80) p = high_byte(&s, p);
         else sb_addc(&s, (char)*p);
     }
     sb_addc(&s, '"');
@@ -1610,6 +1631,7 @@ static char *interp(Node *n) {
             if (*c == '`' || *c == '\\' || *c == '$') sb_addc(&s, '\\');
             if (*c == '\r') sb_add(&s, "\\r");
             else if ((unsigned char)*c < 32 && *c != '\n' && *c != '\t') { char b[8]; snprintf(b, sizeof b, "\\x%02x", *c); sb_add(&s, b); }
+            else if ((unsigned char)*c >= 0x80) c = (const char *)high_byte(&s, (const unsigned char *)c);
             else sb_addc(&s, *c);
         }
     }

@@ -1235,7 +1235,7 @@ static void put_op(Em *e, int nursery) {
             op == OP_BAND ? "&" : op == OP_BOR ? "|" : op == OP_BXOR ? "^" : op == OP_SHL ? "<" : ">", d - 2, d - 1);
         check(e);
         break;
-    case OP_IN: out(e, "%S = XS_BOOL(xs_in(%S, %S));", d - 2, d - 2, d - 1); break;
+    case OP_IN: out(e, "%S = xs_in_op(%S, %S);", d - 2, d - 2, d - 1); check(e); break;
     case OP_IS: out(e, "%S = XS_BOOL(%S.tag == XT_STR && xs_is(%S, %S.s));", d - 2, d - 1, d - 2, d - 1); break;
     case OP_IN_RANGE: out(e, "%S = XS_BOOL(xs_in_range(%S, %S, %S, %d));", d - 3, d - 3, d - 2, d - 1, a); break;
     case OP_MAKE_RANGE: out(e, "%S = xs_mkrange(%S, %S, %d);", d - 2, d - 2, d - 1, a); break;
