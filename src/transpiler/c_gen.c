@@ -459,8 +459,8 @@ static const char *const_str(XSProto *p, Instruction in) {
 }
 
 static int builtin_index(const char *name) {
-    for (int i = 0; g_c_builtins[i].name; i++)
-        if (strcmp(g_c_builtins[i].name, name) == 0) return i;
+    for (int i = 0; c_builtins()[i].name; i++)
+        if (strcmp(c_builtins()[i].name, name) == 0) return i;
     return -1;
 }
 
@@ -771,7 +771,7 @@ static void add_fn(XSProto *p, CFn *up, int mod) {
         if (op == OP_LOAD_GLOBAL) {
             CGlobal *g = global_of(mod, const_str(p, in));
             int b = builtin_index(g->name);
-            if (b >= 0 && strstr(g_c_builtins[b].parts, "task")) G.need_task = 1;
+            if (b >= 0 && strstr(c_builtins()[b].parts, "task")) G.need_task = 1;
         }
         if (op == OP_STORE_GLOBAL) {
             CGlobal *g = global_of(mod, const_str(p, in));
@@ -1792,8 +1792,9 @@ static void mark(Chunk *c, int n, const char *t) {
 static char *runtime_for(const char *program) {
     Chunk *c = NULL;
     int n = 0, cap = 0;
-    for (int p = 0; g_c_runtime[p].part; p++) {
-        const char *part = g_c_runtime[p].part;
+    const CRuntimePart *parts = c_runtime_parts();
+    for (int p = 0; parts[p].part; p++) {
+        const char *part = parts[p].part;
         if (strcmp(part, "core") != 0) {
             int on = 0;
             if (strcmp(part, "co") == 0) on = G.need_eff || G.need_task;
@@ -1809,9 +1810,9 @@ static char *runtime_for(const char *program) {
         GROW(c, n, cap);
         Chunk *k = &c[n++];
         memset(k, 0, sizeof *k);
-        k->text = compact(g_c_runtime[p].text);
+        k->text = compact(parts[p].text);
         int nd = 0, cd = 0;
-        for (const char *d = g_c_runtime[p].defs; *d;) {
+        for (const char *d = parts[p].defs; *d;) {
             const char *e = strchr(d, ' ');
             size_t len = e ? (size_t)(e - d) : strlen(d);
             GROW(k->defs, nd, cd);
@@ -1845,11 +1846,11 @@ static void put_globals(SB *s) {
                 const char *k = xs_method_kinds(name + 7);
                 sb_add(s, k ? k : "");
                 sb_add(s, "\"} };\n");
-            } else if (b >= 0 && g_c_builtins[b].fn) sb_printf(s, " = {.tag = XT_NAT, .n = %s};\n", g_c_builtins[b].fn);
+            } else if (b >= 0 && c_builtins()[b].fn) sb_printf(s, " = {.tag = XT_NAT, .n = %s};\n", c_builtins()[b].fn);
             /* spelled out: the macros aren't constants to every compiler.
                What isn't a float is XS_NULL, all zeros */
-            else if (b >= 0 && strncmp(g_c_builtins[b].parts, "XS_FLOAT", 8) == 0)
-                sb_printf(s, " = {.tag = XT_FLOAT, .f = %s};\n", g_c_builtins[b].parts + 8);
+            else if (b >= 0 && strncmp(c_builtins()[b].parts, "XS_FLOAT", 8) == 0)
+                sb_printf(s, " = {.tag = XT_FLOAT, .f = %s};\n", c_builtins()[b].parts + 8);
             else sb_add(s, ";\n");
         }
 }
@@ -1876,8 +1877,8 @@ static void put_module(SB *s, int m) {
         int b = builtin_index(md->globals[i].name);
         sb_printf(s, "    G%d_", m);
         put_id(s, md->globals[i].name);
-        if (b >= 0 && g_c_builtins[b].fn) sb_printf(s, " = XS_NAT(%s);\n", g_c_builtins[b].fn);
-        else if (b >= 0) sb_printf(s, " = %s;\n", g_c_builtins[b].parts);
+        if (b >= 0 && c_builtins()[b].fn) sb_printf(s, " = XS_NAT(%s);\n", c_builtins()[b].fn);
+        else if (b >= 0) sb_printf(s, " = %s;\n", c_builtins()[b].parts);
         else sb_add(s, " = XS_NULL;\n");
     }
     sb_add(s, "    ");
@@ -1984,13 +1985,14 @@ char *transpile_c(Node *program, const char *filename) {
     for (int i = 0; i < G.n_imports; i++) if (c_module_def(G.imports[i])) sb_printf(&s, "static xs_val xs_mod_%s(void);\n", G.imports[i]);
     put_globals(&s);
     /* numbers the runtime gives the methods it does itself */
+    const char *const *methods = c_names(g_c_methods);
     for (int i = 0; i < G.n_keys; i++) {
         uint32_t h = 5381;
         for (const unsigned char *c = (const unsigned char *)G.keys[i]; *c; c++) h = ((h << 5) + h) + *c;
         sb_printf(&s, "static xs_key K%d = { ", i);
         put_str(&s, G.keys[i]);
         int native = 0;
-        for (int k = 0; g_c_methods[k]; k++) if (strcmp(g_c_methods[k], G.keys[i]) == 0) native = 1;
+        for (int k = 0; methods[k]; k++) if (strcmp(methods[k], G.keys[i]) == 0) native = 1;
         sb_printf(&s, native ? ", %uu, XM_%s, 0, " : ", %uu, 0, 0, ", h, G.keys[i]);
         char fn[128];
         snprintf(fn, sizeof fn, "__xs_m_%s", G.keys[i]);

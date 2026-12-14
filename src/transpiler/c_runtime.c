@@ -1,4 +1,5 @@
 #include "transpiler/c_runtime.h"
+#include "core/xs.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -7,13 +8,26 @@
    the names it gives, and the part it belongs to; a part other than core
    only goes in when the program needs it. Comments stay here. */
 
-const CRuntimePart g_c_runtime[] = {
-    { "re", "", "#define XS_WITH_RE\n" },
-    { "task", "", "#define XS_WITH_TASK\n" },
-    { "collections", "", "#define XS_WITH_COLL\n" },
-    { "reactive", "", "#define XS_WITH_REACTIVE\n" },
+/* Calls instead of a table: every pointer in a table is one more for the
+   loader to fix up, each time xs starts. */
+static CRuntimePart *g_parts;
+static int g_n_parts, g_cap_parts;
+static void add_part(const char *part, const char *defs, const char *text) {
+    if (g_n_parts == g_cap_parts) {
+        g_cap_parts = g_cap_parts ? g_cap_parts * 2 : 1024;
+        g_parts = xs_realloc(g_parts, (size_t)g_cap_parts * sizeof *g_parts);
+    }
+    g_parts[g_n_parts++] = (CRuntimePart){ part, defs, text };
+}
+
+const CRuntimePart *c_runtime_parts(void) {
+    if (g_parts) return g_parts;
+    add_part("re", "", "#define XS_WITH_RE\n");
+    add_part("task", "", "#define XS_WITH_TASK\n");
+    add_part("collections", "", "#define XS_WITH_COLL\n");
+    add_part("reactive", "", "#define XS_WITH_REACTIVE\n");
     /* ---------------- core ---------------- */
-    { "core", "WIN32_LEAN_AND_MEAN _DARWIN_C_SOURCE _DEFAULT_SOURCE _POSIX_C_SOURCE _XOPEN_SOURCE __USE_MINGW_ANSI_STDIO",
+    add_part("core", "WIN32_LEAN_AND_MEAN _DARWIN_C_SOURCE _DEFAULT_SOURCE _POSIX_C_SOURCE _XOPEN_SOURCE __USE_MINGW_ANSI_STDIO",
       "#if defined(_WIN32)\n"
       "#  define __USE_MINGW_ANSI_STDIO 1\n"
       "#  define WIN32_LEAN_AND_MEAN\n"
@@ -25,30 +39,30 @@ const CRuntimePart g_c_runtime[] = {
       "#  define _XOPEN_SOURCE 700\n"
       "#  define _DEFAULT_SOURCE\n"
       "#  define _DARWIN_C_SOURCE\n"
-      "#endif\n" },
-    { "core", "",
-      "#include <stdio.h>\n" },
-    { "core", "",
-      "#include <stdlib.h>\n" },
-    { "core", "",
-      "#include <string.h>\n" },
-    { "core", "",
-      "#include <stdint.h>\n" },
-    { "core", "",
-      "#include <stdarg.h>\n" },
-    { "core", "",
-      "#include <ctype.h>\n" },
-    { "core", "",
-      "#include <math.h>\n" },
-    { "core", "",
-      "#include <time.h>\n" },
-    { "core", "",
-      "#include <errno.h>\n" },
-    { "core", "",
-      "#include <sys/stat.h>\n" },
-    { "core", "",
-      "#include <sys/types.h>\n" },
-    { "core", "",
+      "#endif\n");
+    add_part("core", "",
+      "#include <stdio.h>\n");
+    add_part("core", "",
+      "#include <stdlib.h>\n");
+    add_part("core", "",
+      "#include <string.h>\n");
+    add_part("core", "",
+      "#include <stdint.h>\n");
+    add_part("core", "",
+      "#include <stdarg.h>\n");
+    add_part("core", "",
+      "#include <ctype.h>\n");
+    add_part("core", "",
+      "#include <math.h>\n");
+    add_part("core", "",
+      "#include <time.h>\n");
+    add_part("core", "",
+      "#include <errno.h>\n");
+    add_part("core", "",
+      "#include <sys/stat.h>\n");
+    add_part("core", "",
+      "#include <sys/types.h>\n");
+    add_part("core", "",
       "#if defined(_WIN32)\n"
       "#  include <windows.h>\n"
       "#  include <direct.h>\n"
@@ -59,8 +73,8 @@ const CRuntimePart g_c_runtime[] = {
       "#  include <dirent.h>\n"
       "#  include <sys/time.h>\n"
       "#  include <sys/resource.h>\n"
-      "#endif\n" },
-    { "core", "",
+      "#endif\n");
+    add_part("core", "",
       "#if defined(_MSC_VER) && !defined(__clang__)\n"
       "#  include <intrin.h>\n"
       "#  define __builtin_expect(x, v) (x)\n"
@@ -84,64 +98,64 @@ const CRuntimePart g_c_runtime[] = {
       "#    define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)\n"
       "#    define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)\n"
       "#  endif\n"
-      "#endif\n" },
-    { "core", "XT_ARR XT_BIG XT_BOOL XT_CHAR XT_DEL XT_DUR XT_EXIT XT_FLOAT XT_FN XT_INT XT_MAP XT_MOD XT_NAT XT_NULL XT_OVL XT_RANGE XT_RE XT_RES XT_SIGNAL XT_STR XT_TUP XT_UNSET",
+      "#endif\n");
+    add_part("core", "XT_ARR XT_BIG XT_BOOL XT_CHAR XT_DEL XT_DUR XT_EXIT XT_FLOAT XT_FN XT_INT XT_MAP XT_MOD XT_NAT XT_NULL XT_OVL XT_RANGE XT_RE XT_RES XT_SIGNAL XT_STR XT_TUP XT_UNSET",
       "/* ---- values ---- */\n"
       "enum { XT_NULL, XT_BOOL, XT_INT, XT_BIG, XT_FLOAT, XT_STR, XT_CHAR, XT_ARR, XT_MAP, XT_TUP,\n"
       "       XT_NAT = 11, XT_RES = 13, XT_RANGE = 16, XT_SIGNAL = 17, XT_RE = 19, XT_MOD = 20,\n"
-      "       XT_OVL = 21, XT_DUR = 22, XT_FN = 23, XT_UNSET = 30, XT_DEL = 31, XT_EXIT = 32 };\n" },
-    { "core", "xs_val",
-      "typedef struct xs_val xs_val;\n" },
-    { "core", "xs_nat",
-      "typedef xs_val (*xs_nat)(xs_val *a, int n);\n" },
-    { "core", "xs_arr",
-      "typedef struct { xs_val *v; int n, cap; } xs_arr;\n" },
-    { "core", "xs_map",
-      "typedef struct xs_map { char **k; xs_val *v; uint32_t *h; int *ord; int len, cap; struct xs_map *proto; } xs_map;\n" },
-    { "core", "xs_rng",
-      "typedef struct { int64_t a, b, step; int incl; } xs_rng;\n" },
-    { "core", "xs_val",
+      "       XT_OVL = 21, XT_DUR = 22, XT_FN = 23, XT_UNSET = 30, XT_DEL = 31, XT_EXIT = 32 };\n");
+    add_part("core", "xs_val",
+      "typedef struct xs_val xs_val;\n");
+    add_part("core", "xs_nat",
+      "typedef xs_val (*xs_nat)(xs_val *a, int n);\n");
+    add_part("core", "xs_arr",
+      "typedef struct { xs_val *v; int n, cap; } xs_arr;\n");
+    add_part("core", "xs_map",
+      "typedef struct xs_map { char **k; xs_val *v; uint32_t *h; int *ord; int len, cap; struct xs_map *proto; } xs_map;\n");
+    add_part("core", "xs_rng",
+      "typedef struct { int64_t a, b, step; int incl; } xs_rng;\n");
+    add_part("core", "xs_val",
       "struct xs_val { int tag; union { int64_t i; double f; char *s; xs_arr *a; xs_map *m; xs_rng *r;\n"
-      "    struct xs_res *e; struct xs_sig *g; struct xs_clo *c; xs_nat n; void *p; }; };\n" },
-    { "core", "xs_res",
+      "    struct xs_res *e; struct xs_sig *g; struct xs_clo *c; xs_nat n; void *p; }; };\n");
+    add_part("core", "xs_res",
       "/* Ok(x), Err(x), Some(x) */\n"
-      "typedef struct xs_res { const char *var; xs_val v; } xs_res;\n" },
-    { "core", "xs_sig",
-      "typedef struct xs_sig { xs_val v, compute; xs_arr subs; int busy; } xs_sig;\n" },
-    { "core", "xs_proto",
+      "typedef struct xs_res { const char *var; xs_val v; } xs_res;\n");
+    add_part("core", "xs_sig",
+      "typedef struct xs_sig { xs_val v, compute; xs_arr subs; int busy; } xs_sig;\n");
+    add_part("core", "xs_proto",
       "typedef struct xs_proto {\n"
       "    const char *name;\n"
       "    xs_val (*fn)(struct xs_clo *c, xs_val *a, uint64_t given);\n"
       "    int arity;              /* parameters, the rest one not counted */\n"
       "    int np, rest, self, pure, min;\n"
       "    const char *const *pn;  /* parameter names */\n"
-      "} xs_proto;\n" },
-    { "core", "xs_clo",
-      "typedef struct xs_clo { const xs_proto *p; xs_val **up; } xs_clo;\n" },
-    { "core", "xs_key",
+      "} xs_proto;\n");
+    add_part("core", "xs_clo",
+      "typedef struct xs_clo { const xs_proto *p; xs_val **up; } xs_clo;\n");
+    add_part("core", "xs_key",
       "/* a name the program uses: a field, a method or a global */\n"
-      "typedef struct { const char *s; uint32_t h; int id; int at; xs_val *pre; } xs_key;\n" },
-    { "core", "XS_NULL",
-      "#define XS_NULL     ((xs_val){.tag = XT_NULL})\n" },
-    { "core", "XS_INT",
-      "#define XS_INT(x)   ((xs_val){.tag = XT_INT, .i = (x)})\n" },
-    { "core", "XS_FLOAT",
-      "#define XS_FLOAT(x) ((xs_val){.tag = XT_FLOAT, .f = (x)})\n" },
-    { "core", "XS_BOOL",
-      "#define XS_BOOL(x)  ((xs_val){.tag = XT_BOOL, .i = (x) ? 1 : 0})\n" },
-    { "core", "XS_STR",
-      "#define XS_STR(x)   ((xs_val){.tag = XT_STR, .s = (char *)(x)})\n" },
-    { "core", "XS_DUR",
-      "#define XS_DUR(x)   ((xs_val){.tag = XT_DUR, .i = (x)})\n" },
-    { "core", "XS_BIG",
-      "#define XS_BIG(x)   ((xs_val){.tag = XT_BIG, .s = (char *)(x)})\n" },
-    { "core", "XS_NAT",
-      "#define XS_NAT(x)   ((xs_val){.tag = XT_NAT, .n = (x)})\n" },
-    { "core", "XS_LIKELY",
-      "#define XS_LIKELY(x)   __builtin_expect(!!(x), 1)\n" },
-    { "core", "XS_UNLIKELY",
-      "#define XS_UNLIKELY(x) __builtin_expect(!!(x), 0)\n" },
-    { "core", "XS_UNUSED xs_blk xs_blk_end",
+      "typedef struct { const char *s; uint32_t h; int id; int at; xs_val *pre; } xs_key;\n");
+    add_part("core", "XS_NULL",
+      "#define XS_NULL     ((xs_val){.tag = XT_NULL})\n");
+    add_part("core", "XS_INT",
+      "#define XS_INT(x)   ((xs_val){.tag = XT_INT, .i = (x)})\n");
+    add_part("core", "XS_FLOAT",
+      "#define XS_FLOAT(x) ((xs_val){.tag = XT_FLOAT, .f = (x)})\n");
+    add_part("core", "XS_BOOL",
+      "#define XS_BOOL(x)  ((xs_val){.tag = XT_BOOL, .i = (x) ? 1 : 0})\n");
+    add_part("core", "XS_STR",
+      "#define XS_STR(x)   ((xs_val){.tag = XT_STR, .s = (char *)(x)})\n");
+    add_part("core", "XS_DUR",
+      "#define XS_DUR(x)   ((xs_val){.tag = XT_DUR, .i = (x)})\n");
+    add_part("core", "XS_BIG",
+      "#define XS_BIG(x)   ((xs_val){.tag = XT_BIG, .s = (char *)(x)})\n");
+    add_part("core", "XS_NAT",
+      "#define XS_NAT(x)   ((xs_val){.tag = XT_NAT, .n = (x)})\n");
+    add_part("core", "XS_LIKELY",
+      "#define XS_LIKELY(x)   __builtin_expect(!!(x), 1)\n");
+    add_part("core", "XS_UNLIKELY",
+      "#define XS_UNLIKELY(x) __builtin_expect(!!(x), 0)\n");
+    add_part("core", "XS_UNUSED xs_blk xs_blk_end",
       "#if defined(__GNUC__)\n"
       "#  define XS_UNUSED __attribute__((unused))\n"
       "#else\n"
@@ -149,10 +163,10 @@ const CRuntimePart g_c_runtime[] = {
       "#endif\n"
       "\n"
       "/* ---- memory: nothing is freed, so it comes from blocks ---- */\n"
-      "static char *xs_blk, *xs_blk_end;\n" },
-    { "core", "xs_oom",
-      "static void xs_oom(void) { fflush(stdout); fprintf(stderr, \"xs: out of memory\\n\"); exit(1); }\n" },
-    { "core", "xs_alloc",
+      "static char *xs_blk, *xs_blk_end;\n");
+    add_part("core", "xs_oom",
+      "static void xs_oom(void) { fflush(stdout); fprintf(stderr, \"xs: out of memory\\n\"); exit(1); }\n");
+    add_part("core", "xs_alloc",
       "static void *xs_alloc(size_t n) {\n"
       "    n = (n + 15) & ~(size_t)15;\n"
       "    if (XS_UNLIKELY((size_t)(xs_blk_end - xs_blk) < n)) {\n"
@@ -164,26 +178,26 @@ const CRuntimePart g_c_runtime[] = {
       "    void *p = xs_blk;\n"
       "    xs_blk += n;\n"
       "    return p;\n"
-      "}\n" },
-    { "core", "xs_realloc",
-      "static void *xs_realloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) xs_oom(); return p; }\n" },
-    { "core", "xs_sdupn",
+      "}\n");
+    add_part("core", "xs_realloc",
+      "static void *xs_realloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) xs_oom(); return p; }\n");
+    add_part("core", "xs_sdupn",
       "static char *xs_sdupn(const char *s, size_t n) {\n"
       "    char *r = xs_alloc(n + 1);\n"
       "    memcpy(r, s, n);\n"
       "    r[n] = 0;\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_sdup",
-      "static char *xs_sdup(const char *s) { return xs_sdupn(s, strlen(s)); }\n" },
-    { "core", "xs_strn",
-      "static xs_val xs_strn(const char *s, size_t n) { return XS_STR(xs_sdupn(s, n)); }\n" },
-    { "core", "xs_str",
-      "static xs_val xs_str(const char *s) { return XS_STR(xs_sdup(s)); }\n" },
-    { "core", "xs_sb",
+      "}\n");
+    add_part("core", "xs_sdup",
+      "static char *xs_sdup(const char *s) { return xs_sdupn(s, strlen(s)); }\n");
+    add_part("core", "xs_strn",
+      "static xs_val xs_strn(const char *s, size_t n) { return XS_STR(xs_sdupn(s, n)); }\n");
+    add_part("core", "xs_str",
+      "static xs_val xs_str(const char *s) { return XS_STR(xs_sdup(s)); }\n");
+    add_part("core", "xs_sb",
       "/* text being put together */\n"
-      "typedef struct { char *s; size_t n, cap; } xs_sb;\n" },
-    { "core", "xs_sbn",
+      "typedef struct { char *s; size_t n, cap; } xs_sb;\n");
+    add_part("core", "xs_sbn",
       "static void xs_sbn(xs_sb *b, const char *s, size_t n) {\n"
       "    if (b->n + n + 1 > b->cap) {\n"
       "        b->cap = b->cap ? b->cap : 32;\n"
@@ -193,63 +207,63 @@ const CRuntimePart g_c_runtime[] = {
       "    memcpy(b->s + b->n, s, n);\n"
       "    b->n += n;\n"
       "    b->s[b->n] = 0;\n"
-      "}\n" },
-    { "core", "xs_sbs",
-      "static void xs_sbs(xs_sb *b, const char *s) { xs_sbn(b, s, strlen(s)); }\n" },
-    { "core", "xs_sbc",
-      "static void xs_sbc(xs_sb *b, char c) { xs_sbn(b, &c, 1); }\n" },
-    { "core", "xs_sbz",
+      "}\n");
+    add_part("core", "xs_sbs",
+      "static void xs_sbs(xs_sb *b, const char *s) { xs_sbn(b, s, strlen(s)); }\n");
+    add_part("core", "xs_sbc",
+      "static void xs_sbc(xs_sb *b, char c) { xs_sbn(b, &c, 1); }\n");
+    add_part("core", "xs_sbz",
       "static char *xs_sbz(xs_sb *b) {\n"
       "    char *r = xs_sdupn(b->s ? b->s : \"\", b->n);\n"
       "    free(b->s);\n"
       "    b->s = NULL; b->n = b->cap = 0;\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_arr_new",
+      "}\n");
+    add_part("core", "xs_arr_new",
       "/* ---- arrays and maps ---- */\n"
       "static xs_val xs_arr_new(int cap) {\n"
       "    xs_arr *a = xs_alloc(sizeof *a);\n"
       "    if (cap > 0) { a->v = xs_realloc(NULL, (size_t)cap * sizeof(xs_val)); a->cap = cap; }\n"
       "    return (xs_val){.tag = XT_ARR, .a = a};\n"
-      "}\n" },
-    { "core", "xs_push",
+      "}\n");
+    add_part("core", "xs_push",
       "static void xs_push(xs_arr *a, xs_val v) {\n"
       "    if (a->n == a->cap) {\n"
       "        a->cap = a->cap ? a->cap * 2 : 4;\n"
       "        a->v = xs_realloc(a->v, (size_t)a->cap * sizeof(xs_val));\n"
       "    }\n"
       "    a->v[a->n++] = v;\n"
-      "}\n" },
-    { "core", "xs_arr_of",
+      "}\n");
+    add_part("core", "xs_arr_of",
       "static xs_val xs_arr_of(int tag, const xs_val *v, int n) {\n"
       "    xs_val r = xs_arr_new(n);\n"
       "    if (n) memcpy(r.a->v, v, (size_t)n * sizeof(xs_val));\n"
       "    r.a->n = n;\n"
       "    r.tag = tag;\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_pair",
-      "static xs_val xs_pair(xs_val x, xs_val y) { return xs_arr_of(XT_TUP, (xs_val[]){x, y}, 2); }\n" },
-    { "core", "xs_hash",
+      "}\n");
+    add_part("core", "xs_pair",
+      "static xs_val xs_pair(xs_val x, xs_val y) { return xs_arr_of(XT_TUP, (xs_val[]){x, y}, 2); }\n");
+    add_part("core", "xs_hash",
       "static uint32_t xs_hash(const char *s) {\n"
       "    uint32_t h = 5381;\n"
       "    unsigned char c;\n"
       "    while ((c = (unsigned char)*s++)) h = ((h << 5) + h) + c;\n"
       "    return h;\n"
-      "}\n" },
-    { "core", "xs_map_tables",
+      "}\n");
+    add_part("core", "xs_map_tables",
       "static void xs_map_tables(xs_map *m, int cap) {\n"
       "    m->cap = cap;\n"
       "    m->k = xs_alloc((size_t)cap * (sizeof(char *) + sizeof(xs_val) + sizeof(uint32_t) + sizeof(int)));\n"
       "    m->v = (xs_val *)(m->k + cap);\n"
       "    m->h = (uint32_t *)(m->v + cap);\n"
       "    m->ord = (int *)(m->h + cap);\n"
-      "}\n" },
-    { "core", "xs_mapm",
-      "static xs_map *xs_mapm(void) { xs_map *m = xs_alloc(sizeof *m); xs_map_tables(m, 8); return m; }\n" },
-    { "core", "xs_map_new",
-      "static xs_val xs_map_new(void) { return (xs_val){.tag = XT_MAP, .m = xs_mapm()}; }\n" },
-    { "core", "xs_find",
+      "}\n");
+    add_part("core", "xs_mapm",
+      "static xs_map *xs_mapm(void) { xs_map *m = xs_alloc(sizeof *m); xs_map_tables(m, 8); return m; }\n");
+    add_part("core", "xs_map_new",
+      "static xs_val xs_map_new(void) { return (xs_val){.tag = XT_MAP, .m = xs_mapm()}; }\n");
+    add_part("core", "xs_find",
       "static int xs_find(const xs_map *m, const char *k, uint32_t h) {\n"
       "    uint32_t mask = (uint32_t)m->cap - 1, i = h & mask;\n"
       "    for (int t = 0; t < m->cap; t++) {\n"
@@ -259,8 +273,8 @@ const CRuntimePart g_c_runtime[] = {
       "        i = (i + 1) & mask;\n"
       "    }\n"
       "    return -1;\n"
-      "}\n" },
-    { "core", "xs_map_grow",
+      "}\n");
+    add_part("core", "xs_map_grow",
       "static void xs_map_grow(xs_map *m) {\n"
       "    xs_map o = *m;\n"
       "    int n = 0;\n"
@@ -272,8 +286,8 @@ const CRuntimePart g_c_runtime[] = {
       "        m->k[i] = o.k[b]; m->v[i] = o.v[b]; m->h[i] = o.h[b];\n"
       "        m->ord[n++] = (int)i;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_seth",
+      "}\n");
+    add_part("core", "xs_seth",
       "/* strings never change, so the key is kept as it is */\n"
       "static void xs_seth(xs_map *m, const char *k, uint32_t h, xs_val v) {\n"
       "    if ((m->len + 1) * 10 > m->cap * 7) xs_map_grow(m);\n"
@@ -283,22 +297,22 @@ const CRuntimePart g_c_runtime[] = {
       "    while (m->k[i]) i = (i + 1) & mask;\n"
       "    m->k[i] = (char *)k; m->v[i] = v; m->h[i] = h;\n"
       "    m->ord[m->len++] = (int)i;\n"
-      "}\n" },
-    { "core", "xs_set",
-      "static void xs_set(xs_map *m, const char *k, xs_val v) { xs_seth(m, k, xs_hash(k), v); }\n" },
-    { "core", "xs_geth",
+      "}\n");
+    add_part("core", "xs_set",
+      "static void xs_set(xs_map *m, const char *k, xs_val v) { xs_seth(m, k, xs_hash(k), v); }\n");
+    add_part("core", "xs_geth",
       "static xs_val *xs_geth(const xs_map *m, const char *k, uint32_t h) {\n"
       "    int at = xs_find(m, k, h);\n"
       "    if (at >= 0) return &m->v[at];\n"
       "    if (m->proto && (at = xs_find(m->proto, k, h)) >= 0) return &m->proto->v[at];\n"
       "    return NULL;\n"
-      "}\n" },
-    { "core", "xs_get",
+      "}\n");
+    add_part("core", "xs_get",
       "static xs_val *xs_get(const xs_map *m, const char *k) {\n"
       "    if (!m->len && !m->proto) return NULL;\n"
       "    return xs_geth(m, k, xs_hash(k));\n"
-      "}\n" },
-    { "core", "xs_del",
+      "}\n");
+    add_part("core", "xs_del",
       "static void xs_del(xs_map *m, const char *k) {\n"
       "    int at = xs_find(m, k, xs_hash(k));\n"
       "    if (at < 0) return;\n"
@@ -320,39 +334,39 @@ const CRuntimePart g_c_runtime[] = {
       "        }\n"
       "        j = (j + 1) & mask;\n"
       "    }\n"
-      "}\n" },
-    { "core", "XS_EACH",
+      "}\n");
+    add_part("core", "XS_EACH",
       "/* for each entry of m, in the order they were added: key K, value V */\n"
       "#define XS_EACH(m, K, V) for (int q_ = 0; q_ < (m)->len; q_++) \\\n"
-      "    for (char *K = (m)->k[(m)->ord[q_]]; K; K = NULL) for (xs_val V = (m)->v[(m)->ord[q_]]; K; K = NULL)\n" },
-    { "core", "xs_is_map",
-      "static int xs_is_map(xs_val v) { return v.tag == XT_MAP || v.tag == XT_MOD; }\n" },
-    { "core", "xs_sget",
+      "    for (char *K = (m)->k[(m)->ord[q_]]; K; K = NULL) for (xs_val V = (m)->v[(m)->ord[q_]]; K; K = NULL)\n");
+    add_part("core", "xs_is_map",
+      "static int xs_is_map(xs_val v) { return v.tag == XT_MAP || v.tag == XT_MOD; }\n");
+    add_part("core", "xs_sget",
       "static const char *xs_sget(const xs_map *m, const char *k) {\n"
       "    xs_val *v = xs_get(m, k);\n"
       "    return v && v->tag == XT_STR ? v->s : NULL;\n"
-      "}\n" },
-    { "core", "xs_err",
+      "}\n");
+    add_part("core", "xs_err",
       "/* ---- errors: xs_err is set and everything returns until a handler;\n"
       "   2 is a handle leaving a body it won't go back to ---- */\n"
-      "static int xs_err;\n" },
-    { "core", "xs_exc",
-      "static xs_val xs_exc;\n" },
-    { "core", "xs_depth",
-      "static int xs_depth;\n" },
-    { "core", "xs_throw",
+      "static int xs_err;\n");
+    add_part("core", "xs_exc",
+      "static xs_val xs_exc;\n");
+    add_part("core", "xs_depth",
+      "static int xs_depth;\n");
+    add_part("core", "xs_throw",
       "static xs_val xs_throw(xs_val v) {\n"
       "    if (!xs_err) { xs_err = v.tag == XT_EXIT ? 2 : 1; xs_exc = v; }\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "core", "xs_error_new",
+      "}\n");
+    add_part("core", "xs_error_new",
       "static xs_val xs_error_new(const char *kind, const char *msg) {\n"
       "    xs_val e = xs_map_new();\n"
       "    xs_set(e.m, \"kind\", xs_str(kind));\n"
       "    xs_set(e.m, \"message\", xs_str(msg));\n"
       "    return e;\n"
-      "}\n" },
-    { "core", "xs_fail",
+      "}\n");
+    add_part("core", "xs_fail",
       "static xs_val xs_fail(const char *kind, const char *fmt, ...) {\n"
       "    char b[512];\n"
       "    va_list ap;\n"
@@ -360,28 +374,28 @@ const CRuntimePart g_c_runtime[] = {
       "    vsnprintf(b, sizeof b, fmt, ap);\n"
       "    va_end(ap);\n"
       "    return xs_throw(xs_error_new(kind, b));\n"
-      "}\n" },
-    { "core", "xs_catch",
-      "static xs_val xs_catch(void) { xs_val e = xs_exc; xs_err = 0; return e; }\n" },
-    { "core", "xs_call",
-      "static xs_val xs_call(xs_val f, xs_val *a, int n);\n" },
-    { "core", "xs_show",
-      "static char *xs_show(xs_val v);\n" },
-    { "core", "xs_text",
-      "static char *xs_text(xs_val v);\n" },
-    { "core", "xs_mcall",
-      "static xs_val xs_mcall(xs_val o, xs_key *k, xs_val *a, int n);\n" },
-    { "core", "",
-      "/* ---- integers past 64 bits: decimal strings, '-' in front ---- */\n" },
-    { "core", "xs_mdup",
-      "static char *xs_mdup(const char *s) { size_t n = strlen(s) + 1; return memcpy(xs_realloc(NULL, n), s, n); }\n" },
-    { "core", "xs_bi_from_i64",
+      "}\n");
+    add_part("core", "xs_catch",
+      "static xs_val xs_catch(void) { xs_val e = xs_exc; xs_err = 0; return e; }\n");
+    add_part("core", "xs_call",
+      "static xs_val xs_call(xs_val f, xs_val *a, int n);\n");
+    add_part("core", "xs_show",
+      "static char *xs_show(xs_val v);\n");
+    add_part("core", "xs_text",
+      "static char *xs_text(xs_val v);\n");
+    add_part("core", "xs_mcall",
+      "static xs_val xs_mcall(xs_val o, xs_key *k, xs_val *a, int n);\n");
+    add_part("core", "",
+      "/* ---- integers past 64 bits: decimal strings, '-' in front ---- */\n");
+    add_part("core", "xs_mdup",
+      "static char *xs_mdup(const char *s) { size_t n = strlen(s) + 1; return memcpy(xs_realloc(NULL, n), s, n); }\n");
+    add_part("core", "xs_bi_from_i64",
       "static char *xs_bi_from_i64(int64_t v) {\n"
       "    char buf[32];\n"
       "    snprintf(buf, sizeof buf, \"%lld\", (long long)v);\n"
       "    return xs_mdup(buf);\n"
-      "}\n" },
-    { "core", "xs_bi_str",
+      "}\n");
+    add_part("core", "xs_bi_str",
       "static const char *xs_bi_str(xs_val v) {\n"
       "    if (v.tag == XT_BIG) return v.s ? v.s : \"0\";\n"
       "    if (v.tag == XT_INT) {\n"
@@ -391,8 +405,8 @@ const CRuntimePart g_c_runtime[] = {
       "        return buf;\n"
       "    }\n"
       "    return \"0\";\n"
-      "}\n" },
-    { "core", "xs_bi_split",
+      "}\n");
+    add_part("core", "xs_bi_split",
       "static void xs_bi_split(const char *s, int *neg, const char **m, size_t *len) {\n"
       "    if (!s) s = \"0\";\n"
       "    *neg = (*s == '-');\n"
@@ -400,21 +414,21 @@ const CRuntimePart g_c_runtime[] = {
       "    while (*s == '0' && s[1]) s++;\n"
       "    *m = s; *len = strlen(s);\n"
       "    if (*len == 1 && *s == '0') *neg = 0;\n"
-      "}\n" },
-    { "core", "xs_bi_mag_cmp",
+      "}\n");
+    add_part("core", "xs_bi_mag_cmp",
       "static int xs_bi_mag_cmp(const char *a, size_t la, const char *b, size_t lb) {\n"
       "    if (la != lb) return la < lb ? -1 : 1;\n"
       "    int c = memcmp(a, b, la);\n"
       "    return (c > 0) - (c < 0);\n"
-      "}\n" },
-    { "core", "xs_bi_finish",
+      "}\n");
+    add_part("core", "xs_bi_finish",
       "static char *xs_bi_finish(char *out, size_t n) {\n"
       "    while (n > 1 && out[n - 1] == '0') n--;\n"
       "    out[n] = 0;\n"
       "    for (size_t i = 0, j = n - 1; i < j; i++, j--) { char t = out[i]; out[i] = out[j]; out[j] = t; }\n"
       "    return out;\n"
-      "}\n" },
-    { "core", "xs_bi_mag_add",
+      "}\n");
+    add_part("core", "xs_bi_mag_add",
       "static char *xs_bi_mag_add(const char *a, size_t la, const char *b, size_t lb) {\n"
       "    size_t lmax = la > lb ? la : lb;\n"
       "    char *out = malloc(lmax + 2);\n"
@@ -426,8 +440,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (carry) out[k++] = (char)('0' + carry);\n"
       "    return xs_bi_finish(out, k);\n"
-      "}\n" },
-    { "core", "xs_bi_mag_sub",
+      "}\n");
+    add_part("core", "xs_bi_mag_sub",
       "static char *xs_bi_mag_sub(const char *a, size_t la, const char *b, size_t lb) {\n"
       "    char *out = malloc(la + 1);\n"
       "    int borrow = 0;\n"
@@ -438,8 +452,8 @@ const CRuntimePart g_c_runtime[] = {
       "        out[i] = (char)('0' + d);\n"
       "    }\n"
       "    return xs_bi_finish(out, la);\n"
-      "}\n" },
-    { "core", "xs_bi_mag_mul",
+      "}\n");
+    add_part("core", "xs_bi_mag_mul",
       "static char *xs_bi_mag_mul(const char *a, size_t la, const char *b, size_t lb) {\n"
       "    size_t n = la + lb;\n"
       "    int *d = calloc(n + 1, sizeof(int));\n"
@@ -451,8 +465,8 @@ const CRuntimePart g_c_runtime[] = {
       "    for (size_t i = 0; i < n; i++) out[i] = (char)('0' + d[i]);\n"
       "    free(d);\n"
       "    return xs_bi_finish(out, n);\n"
-      "}\n" },
-    { "core", "xs_bi_mag_divmod",
+      "}\n");
+    add_part("core", "xs_bi_mag_divmod",
       "static void xs_bi_mag_divmod(const char *a, size_t la, const char *b, size_t lb,\n"
       "                             char **q_out, char **r_out) {\n"
       "    char *q = malloc(la + 2);\n"
@@ -482,8 +496,8 @@ const CRuntimePart g_c_runtime[] = {
       "    free(q);\n"
       "    *q_out = qq;\n"
       "    *r_out = r;\n"
-      "}\n" },
-    { "core", "xs_bi_join",
+      "}\n");
+    add_part("core", "xs_bi_join",
       "static char *xs_bi_join(int neg, char *mag) {\n"
       "    if (!neg || (mag[0] == '0' && !mag[1])) return mag;\n"
       "    size_t l = strlen(mag);\n"
@@ -492,8 +506,8 @@ const CRuntimePart g_c_runtime[] = {
       "    memcpy(out + 1, mag, l + 1);\n"
       "    free(mag);\n"
       "    return out;\n"
-      "}\n" },
-    { "core", "xs_bi_add_signed",
+      "}\n");
+    add_part("core", "xs_bi_add_signed",
       "static char *xs_bi_add_signed(const char *a, const char *b, int negate_b) {\n"
       "    int an, bn; const char *am, *bm; size_t la, lb;\n"
       "    xs_bi_split(a, &an, &am, &la);\n"
@@ -504,15 +518,15 @@ const CRuntimePart g_c_runtime[] = {
       "    if (c == 0) return xs_mdup(\"0\");\n"
       "    if (c > 0) return xs_bi_join(an, xs_bi_mag_sub(am, la, bm, lb));\n"
       "    return xs_bi_join(bn, xs_bi_mag_sub(bm, lb, am, la));\n"
-      "}\n" },
-    { "core", "xs_bi_mul_signed",
+      "}\n");
+    add_part("core", "xs_bi_mul_signed",
       "static char *xs_bi_mul_signed(const char *a, const char *b) {\n"
       "    int an, bn; const char *am, *bm; size_t la, lb;\n"
       "    xs_bi_split(a, &an, &am, &la);\n"
       "    xs_bi_split(b, &bn, &bm, &lb);\n"
       "    return xs_bi_join(an != bn, xs_bi_mag_mul(am, la, bm, lb));\n"
-      "}\n" },
-    { "core", "xs_bi_div_signed",
+      "}\n");
+    add_part("core", "xs_bi_div_signed",
       "static char *xs_bi_div_signed(const char *a, const char *b, int mode) {\n"
       "    int an, bn; const char *am, *bm; size_t la, lb;\n"
       "    xs_bi_split(a, &an, &am, &la);\n"
@@ -527,8 +541,8 @@ const CRuntimePart g_c_runtime[] = {
       "        free(q); q = t;\n"
       "    }\n"
       "    return xs_bi_join(an != bn, q);\n"
-      "}\n" },
-    { "core", "xs_bi_cmp_signed",
+      "}\n");
+    add_part("core", "xs_bi_cmp_signed",
       "static int xs_bi_cmp_signed(const char *a, const char *b) {\n"
       "    int an, bn; const char *am, *bm; size_t la, lb;\n"
       "    xs_bi_split(a, &an, &am, &la);\n"
@@ -536,8 +550,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (an != bn) return an ? -1 : 1;\n"
       "    int c = xs_bi_mag_cmp(am, la, bm, lb);\n"
       "    return an ? -c : c;\n"
-      "}\n" },
-    { "core", "xs_bi_val",
+      "}\n");
+    add_part("core", "xs_bi_val",
       "static xs_val xs_bi_val(char *s) {\n"
       "    int neg; const char *m; size_t l;\n"
       "    xs_bi_split(s, &neg, &m, &l);\n"
@@ -548,16 +562,16 @@ const CRuntimePart g_c_runtime[] = {
       "        return XS_INT(v);\n"
       "    }\n"
       "    return XS_BIG(s);\n"
-      "}\n" },
-    { "core", "xs_bi_is_int",
-      "static int xs_bi_is_int(xs_val v) { return v.tag == XT_INT || v.tag == XT_BIG; }\n" },
-    { "core", "xs_bi_divide",
+      "}\n");
+    add_part("core", "xs_bi_is_int",
+      "static int xs_bi_is_int(xs_val v) { return v.tag == XT_INT || v.tag == XT_BIG; }\n");
+    add_part("core", "xs_bi_divide",
       "static xs_val xs_bi_divide(xs_val a, xs_val b, int mode) {\n"
       "    return xs_bi_val(xs_bi_div_signed(xs_bi_str(a), xs_bi_str(b), mode));\n"
-      "}\n" },
-    { "core", "xs_pow",
-      "static xs_val xs_pow(xs_val a, xs_val b);\n" },
-    { "core", "xs_bi_twos",
+      "}\n");
+    add_part("core", "xs_pow",
+      "static xs_val xs_pow(xs_val a, xs_val b);\n");
+    add_part("core", "xs_bi_twos",
       "static uint32_t *xs_bi_twos(xs_val v, int n) {\n"
       "    uint32_t *w = calloc((size_t)n, sizeof(uint32_t));\n"
       "    int neg;\n"
@@ -578,8 +592,8 @@ const CRuntimePart g_c_runtime[] = {
       "        for (int i = 0; i < n; i++) { uint64_t t = (uint64_t)(uint32_t)~w[i] + carry; w[i] = (uint32_t)t; carry = t >> 32; }\n"
       "    }\n"
       "    return w;\n"
-      "}\n" },
-    { "core", "xs_bi_from_twos",
+      "}\n");
+    add_part("core", "xs_bi_from_twos",
       "static xs_val xs_bi_from_twos(uint32_t *w, int n) {\n"
       "    int neg = n > 0 && (w[n - 1] & 0x80000000u);\n"
       "    if (neg) {\n"
@@ -611,13 +625,13 @@ const CRuntimePart g_c_runtime[] = {
       "    s[p] = 0;\n"
       "    free(digits);\n"
       "    return xs_bi_val(s);\n"
-      "}\n" },
-    { "core", "xs_bi_limbs_for",
+      "}\n");
+    add_part("core", "xs_bi_limbs_for",
       "static int xs_bi_limbs_for(xs_val v) {\n"
       "    if (v.tag == XT_INT) return 3;\n"
       "    return (int)(strlen(v.s) * 10 / 96) + 3;\n"
-      "}\n" },
-    { "core", "xs_bi_bitop",
+      "}\n");
+    add_part("core", "xs_bi_bitop",
       "static xs_val xs_bi_bitop(int op, xs_val a, xs_val b) {\n"
       "    if (op == '<' || op == '>') {\n"
       "        xs_val p = xs_pow(XS_INT(2), b);\n"
@@ -633,16 +647,16 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_val r = xs_bi_from_twos(x, n);\n"
       "    free(x); free(y);\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_is_num",
+      "}\n");
+    add_part("core", "xs_is_num",
       "/* ---- numbers ---- */\n"
-      "static int xs_is_num(xs_val v) { return v.tag == XT_INT || v.tag == XT_FLOAT || v.tag == XT_BIG; }\n" },
-    { "core", "xs_d",
+      "static int xs_is_num(xs_val v) { return v.tag == XT_INT || v.tag == XT_FLOAT || v.tag == XT_BIG; }\n");
+    add_part("core", "xs_d",
       "static double xs_d(xs_val v) {\n"
       "    return v.tag == XT_FLOAT ? v.f : v.tag == XT_BIG ? strtod(v.s, NULL)\n"
       "         : v.tag == XT_INT || v.tag == XT_BOOL || v.tag == XT_DUR ? (double)v.i : 0.0;\n"
-      "}\n" },
-    { "core", "xs_from_double",
+      "}\n");
+    add_part("core", "xs_from_double",
       "static xs_val xs_from_double(double f) {\n"
       "    if (isnan(f) || isinf(f)) return XS_FLOAT(f);\n"
       "    f = trunc(f);\n"
@@ -650,10 +664,15 @@ const CRuntimePart g_c_runtime[] = {
       "    char b[400];\n"
       "    snprintf(b, sizeof b, \"%.0f\", f);\n"
       "    return xs_bi_val(xs_mdup(b));\n"
-      "}\n" },
-    { "core", "xs_round_away",
-      "static double xs_round_away(double x) { return round(x); }\n" },
-    { "core", "xs_typename",
+      "}\n");
+    add_part("core", "xs_round_away",
+      "/* not round(), which some C libraries have wrong just below a half */\n"
+      "static double xs_round_away(double x) {\n"
+      "    if (isnan(x) || isinf(x)) return x;\n"
+      "    double t = trunc(x), d = x - t;\n"
+      "    return d >= 0.5 ? t + 1.0 : d <= -0.5 ? t - 1.0 : t;\n"
+      "}\n");
+    add_part("core", "xs_typename",
       "/* what type() says */\n"
       "static const char *xs_typename(xs_val v) {\n"
       "    switch (v.tag) {\n"
@@ -680,11 +699,11 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    default: return \"unknown\";\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_show",
+      "}\n");
+    add_part("core", "xs_show",
       "/* the same with what's inside, for messages */\n"
-      "static char *xs_show(xs_val v);\n" },
-    { "core", "xs_tstr",
+      "static char *xs_show(xs_val v);\n");
+    add_part("core", "xs_tstr",
       "static const char *xs_tstr(xs_val v) {\n"
       "    xs_sb b = {0};\n"
       "    if (v.tag == XT_RE) return \"regex\";\n"
@@ -707,8 +726,8 @@ const CRuntimePart g_c_runtime[] = {
       "        return xs_sbz(&b);\n"
       "    }\n"
       "    return xs_typename(v);\n"
-      "}\n" },
-    { "core", "xs_truthy_slow",
+      "}\n");
+    add_part("core", "xs_truthy_slow",
       "static int xs_truthy_slow(xs_val v) {\n"
       "    switch (v.tag) {\n"
       "    case XT_NULL: return 0;\n"
@@ -719,10 +738,10 @@ const CRuntimePart g_c_runtime[] = {
       "    case XT_MAP: return v.m->len > 0;\n"
       "    default: return 1;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_truthy",
-      "static inline int xs_truthy(xs_val v) { return XS_LIKELY(v.tag == XT_BOOL) ? (int)v.i : xs_truthy_slow(v); }\n" },
-    { "core", "xs_eq",
+      "}\n");
+    add_part("core", "xs_truthy",
+      "static inline int xs_truthy(xs_val v) { return XS_LIKELY(v.tag == XT_BOOL) ? (int)v.i : xs_truthy_slow(v); }\n");
+    add_part("core", "xs_eq",
       "static int xs_eq(xs_val a, xs_val b) {\n"
       "    if (a.tag == XT_INT && b.tag == XT_INT) return a.i == b.i;\n"
       "    if (xs_is_num(a) && xs_is_num(b)) {\n"
@@ -754,8 +773,8 @@ const CRuntimePart g_c_runtime[] = {
       "    case XT_NAT: return a.n == b.n;\n"
       "    default: return a.p == b.p;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_cmp",
+      "}\n");
+    add_part("core", "xs_cmp",
       "static int xs_cmp(xs_val a, xs_val b) {\n"
       "    if (a.tag == XT_INT && b.tag == XT_INT) return (a.i > b.i) - (a.i < b.i);\n"
       "    if (a.tag == XT_DUR && b.tag == XT_DUR) return (a.i > b.i) - (a.i < b.i);\n"
@@ -775,14 +794,14 @@ const CRuntimePart g_c_runtime[] = {
       "        return (a.a->n > b.a->n) - (a.a->n < b.a->n);\n"
       "    }\n"
       "    return (a.tag > b.tag) - (a.tag < b.tag);\n"
-      "}\n" },
-    { "core", "xs_orderable",
+      "}\n");
+    add_part("core", "xs_orderable",
       "static int xs_orderable(xs_val a, xs_val b) {\n"
       "    if (xs_is_num(a) && xs_is_num(b)) return 1;\n"
       "    return a.tag == b.tag && (a.tag == XT_STR || a.tag == XT_CHAR || a.tag == XT_ARR ||\n"
       "                              a.tag == XT_TUP || a.tag == XT_DUR);\n"
-      "}\n" },
-    { "core", "xs_cat",
+      "}\n");
+    add_part("core", "xs_cat",
       "static xs_val xs_cat(xs_val a, xs_val b) {\n"
       "    const char *x = a.tag == XT_STR ? a.s : xs_show(a), *y = b.tag == XT_STR ? b.s : xs_show(b);\n"
       "    size_t l = strlen(x), m = strlen(y);\n"
@@ -790,18 +809,18 @@ const CRuntimePart g_c_runtime[] = {
       "    memcpy(r, x, l);\n"
       "    memcpy(r + l, y, m + 1);\n"
       "    return XS_STR(r);\n"
-      "}\n" },
-    { "core", "xs_arr_cat",
+      "}\n");
+    add_part("core", "xs_arr_cat",
       "static xs_val xs_arr_cat(xs_val a, xs_val b) {\n"
       "    xs_val r = xs_arr_new(a.a->n + b.a->n);\n"
       "    for (int i = 0; i < a.a->n; i++) r.a->v[r.a->n++] = a.a->v[i];\n"
       "    for (int i = 0; i < b.a->n; i++) r.a->v[r.a->n++] = b.a->v[i];\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_type_slot",
+      "}\n");
+    add_part("core", "xs_type_slot",
       "/* the operator a type defines itself: __add__ or an impl's + */\n"
-      "static xs_val *xs_type_slot(const char *name);\n" },
-    { "core", "xs_op_of",
+      "static xs_val *xs_type_slot(const char *name);\n");
+    add_part("core", "xs_op_of",
       "static int xs_op_of(xs_val o, const char *dunder, const char *op, xs_val *f) {\n"
       "    if (o.tag != XT_MAP) return 0;\n"
       "    xs_val *v = dunder ? xs_get(o.m, dunder) : NULL, *t;\n"
@@ -815,18 +834,18 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    *f = *v;\n"
       "    return 1;\n"
-      "}\n" },
-    { "core", "xs_overloaded",
+      "}\n");
+    add_part("core", "xs_overloaded",
       "/* a op b when a (or b, with a as the argument) defines it */\n"
       "static int xs_overloaded(xs_val a, xs_val b, const char *dunder, const char *op, int both, xs_val *r) {\n"
       "    xs_val f;\n"
       "    if (a.tag == XT_MAP && xs_op_of(a, dunder, op, &f)) { *r = xs_call(f, (xs_val[]){a, b}, 2); return 1; }\n"
       "    if (both && b.tag == XT_MAP && xs_op_of(b, NULL, op, &f)) { *r = xs_call(f, (xs_val[]){b, a}, 2); return 1; }\n"
       "    return 0;\n"
-      "}\n" },
-    { "core", "xs_div_zero",
-      "static xs_val xs_div_zero(void) { return xs_fail(\"division by zero\", \"cannot divide by zero\"); }\n" },
-    { "core", "xs_add_slow",
+      "}\n");
+    add_part("core", "xs_div_zero",
+      "static xs_val xs_div_zero(void) { return xs_fail(\"division by zero\", \"cannot divide by zero\"); }\n");
+    add_part("core", "xs_add_slow",
       "static xs_val xs_add_slow(xs_val a, xs_val b) {\n"
       "    xs_val r;\n"
       "    if (a.tag == XT_DUR && b.tag == XT_DUR) return XS_DUR(a.i + b.i);\n"
@@ -838,8 +857,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (xs_overloaded(a, b, \"__add__\", \"+\", 1, &r)) return r;\n"
       "    if (xs_is_num(a) && xs_is_num(b)) return XS_FLOAT(xs_d(a) + xs_d(b));\n"
       "    return xs_fail(\"type mismatch\", \"cannot add %s and %s\", xs_tstr(a), xs_tstr(b));\n"
-      "}\n" },
-    { "core", "xs_sub_slow",
+      "}\n");
+    add_part("core", "xs_sub_slow",
       "static xs_val xs_sub_slow(xs_val a, xs_val b) {\n"
       "    xs_val r;\n"
       "    if (a.tag == XT_DUR && b.tag == XT_DUR) return XS_DUR(a.i - b.i);\n"
@@ -849,8 +868,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (xs_overloaded(a, b, \"__sub__\", \"-\", 1, &r)) return r;\n"
       "    if (xs_is_num(a) && xs_is_num(b)) return XS_FLOAT(xs_d(a) - xs_d(b));\n"
       "    return xs_fail(\"type mismatch\", \"cannot subtract %s and %s\", xs_tstr(a), xs_tstr(b));\n"
-      "}\n" },
-    { "core", "xs_mul_slow",
+      "}\n");
+    add_part("core", "xs_mul_slow",
       "static xs_val xs_mul_slow(xs_val a, xs_val b) {\n"
       "    xs_val r;\n"
       "    if (a.tag == XT_FLOAT && b.tag == XT_FLOAT) return XS_FLOAT(a.f * b.f);\n"
@@ -872,26 +891,26 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (xs_is_num(a) && xs_is_num(b)) return XS_FLOAT(xs_d(a) * xs_d(b));\n"
       "    return xs_fail(\"type mismatch\", \"cannot multiply %s and %s\", xs_tstr(a), xs_tstr(b));\n"
-      "}\n" },
-    { "core", "xs_add",
+      "}\n");
+    add_part("core", "xs_add",
       "static inline xs_val xs_add(xs_val a, xs_val b) {\n"
       "    int64_t r;\n"
       "    if (XS_LIKELY(a.tag == XT_INT && b.tag == XT_INT && !__builtin_add_overflow(a.i, b.i, &r))) return XS_INT(r);\n"
       "    return xs_add_slow(a, b);\n"
-      "}\n" },
-    { "core", "xs_sub",
+      "}\n");
+    add_part("core", "xs_sub",
       "static inline xs_val xs_sub(xs_val a, xs_val b) {\n"
       "    int64_t r;\n"
       "    if (XS_LIKELY(a.tag == XT_INT && b.tag == XT_INT && !__builtin_sub_overflow(a.i, b.i, &r))) return XS_INT(r);\n"
       "    return xs_sub_slow(a, b);\n"
-      "}\n" },
-    { "core", "xs_mul",
+      "}\n");
+    add_part("core", "xs_mul",
       "static inline xs_val xs_mul(xs_val a, xs_val b) {\n"
       "    int64_t r;\n"
       "    if (XS_LIKELY(a.tag == XT_INT && b.tag == XT_INT && !__builtin_mul_overflow(a.i, b.i, &r))) return XS_INT(r);\n"
       "    return xs_mul_slow(a, b);\n"
-      "}\n" },
-    { "core", "xs_div",
+      "}\n");
+    add_part("core", "xs_div",
       "static xs_val xs_div(xs_val a, xs_val b) {\n"
       "    xs_val r;\n"
       "    if (a.tag == XT_INT && b.tag == XT_INT) {\n"
@@ -909,8 +928,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (xs_overloaded(a, b, \"__div__\", \"/\", 1, &r)) return r;\n"
       "    if (xs_is_num(a) && xs_is_num(b)) return XS_FLOAT(xs_d(a) / xs_d(b));\n"
       "    return xs_fail(\"type mismatch\", \"cannot divide %s and %s\", xs_tstr(a), xs_tstr(b));\n"
-      "}\n" },
-    { "core", "xs_mod",
+      "}\n");
+    add_part("core", "xs_mod",
       "static xs_val xs_mod(xs_val a, xs_val b) {\n"
       "    xs_val r;\n"
       "    if ((a.tag == XT_INT && b.tag == XT_INT) || (a.tag == XT_DUR && b.tag == XT_DUR)) {\n"
@@ -926,8 +945,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (xs_is_num(a) && xs_is_num(b)) return XS_FLOAT(fmod(xs_d(a), xs_d(b)));\n"
       "    return xs_fail(\"type mismatch\", \"operator '%%' is not defined for %s and %s\", xs_tstr(a), xs_tstr(b));\n"
-      "}\n" },
-    { "core", "xs_fdiv",
+      "}\n");
+    add_part("core", "xs_fdiv",
       "static xs_val xs_fdiv(xs_val a, xs_val b) {\n"
       "    if (xs_bi_is_int(a) && xs_bi_is_int(b)) {\n"
       "        if (b.tag == XT_INT && b.i == 0) return xs_div_zero();\n"
@@ -938,8 +957,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (xs_is_num(a) && xs_is_num(b)) return XS_FLOAT(floor(xs_d(a) / xs_d(b)));\n"
       "    return xs_fail(\"type mismatch\", \"operator '//' is not defined for these operands\");\n"
-      "}\n" },
-    { "core", "xs_pow",
+      "}\n");
+    add_part("core", "xs_pow",
       "static xs_val xs_pow(xs_val a, xs_val b) {\n"
       "    if (xs_bi_is_int(a) && b.tag == XT_INT) {\n"
       "        int64_t e = b.i;\n"
@@ -962,16 +981,16 @@ const CRuntimePart g_c_runtime[] = {
       "    if (xs_bi_is_int(a) && xs_bi_is_int(b)) return XS_INT(0);\n"
       "    if (xs_is_num(a) && xs_is_num(b)) return XS_FLOAT(pow(xs_d(a), xs_d(b)));\n"
       "    return xs_fail(\"type mismatch\", \"operator '**' is not defined for %s and %s\", xs_tstr(a), xs_tstr(b));\n"
-      "}\n" },
-    { "core", "xs_neg",
+      "}\n");
+    add_part("core", "xs_neg",
       "static xs_val xs_neg(xs_val a) {\n"
       "    if (a.tag == XT_INT) return xs_sub(XS_INT(0), a);\n"
       "    if (a.tag == XT_BIG) return xs_bi_val(xs_bi_add_signed(\"0\", a.s, 1));\n"
       "    if (a.tag == XT_FLOAT) return XS_FLOAT(-a.f);\n"
       "    if (a.tag == XT_DUR) return XS_DUR(-a.i);\n"
       "    return xs_fail(\"type mismatch\", \"operator '-' is not defined for %s\", xs_tstr(a));\n"
-      "}\n" },
-    { "core", "xs_bitop",
+      "}\n");
+    add_part("core", "xs_bitop",
       "static xs_val xs_bitop(int op, xs_val a, xs_val b) {\n"
       "    if (a.tag == XT_INT && b.tag == XT_INT) {\n"
       "        if (op == '&') return XS_INT(a.i & b.i);\n"
@@ -990,14 +1009,14 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    const char *os = op == '<' ? \"<<\" : op == '>' ? \">>\" : op == '&' ? \"&\" : op == '|' ? \"|\" : \"^\";\n"
       "    return xs_fail(\"type mismatch\", \"operator '%s' is not defined for %s and %s\", os, xs_tstr(a), xs_tstr(b));\n"
-      "}\n" },
-    { "core", "xs_bnot",
+      "}\n");
+    add_part("core", "xs_bnot",
       "static xs_val xs_bnot(xs_val a) {\n"
       "    if (a.tag == XT_INT) return XS_INT(~a.i);\n"
       "    if (a.tag == XT_BIG) return xs_sub(xs_neg(a), XS_INT(1));\n"
       "    return xs_fail(\"type mismatch\", \"operator '~' is not defined for %s\", xs_tstr(a));\n"
-      "}\n" },
-    { "core", "xs_equal",
+      "}\n");
+    add_part("core", "xs_equal",
       "static xs_val xs_equal(xs_val a, xs_val b, int want) {\n"
       "    xs_val r;\n"
       "    if (a.tag == XT_MAP) {\n"
@@ -1008,10 +1027,10 @@ const CRuntimePart g_c_runtime[] = {
       "        }\n"
       "    }\n"
       "    return XS_BOOL(xs_eq(a, b) == want);\n"
-      "}\n" },
-    { "core", "XO_GE XO_GT XO_LE XO_LT",
-      "enum { XO_LT, XO_GT, XO_LE, XO_GE };\n" },
-    { "core", "xs_order",
+      "}\n");
+    add_part("core", "XO_GE XO_GT XO_LE XO_LT",
+      "enum { XO_LT, XO_GT, XO_LE, XO_GE };\n");
+    add_part("core", "xs_order",
       "static xs_val xs_order(xs_val a, xs_val b, int op) {\n"
       "    static const char *const sym[] = { \"<\", \">\", \"<=\", \">=\" }, *const dn[] = { \"__lt__\", \"__gt__\", \"__le__\", \"__ge__\" };\n"
       "    xs_val r;\n"
@@ -1019,20 +1038,20 @@ const CRuntimePart g_c_runtime[] = {
       "    if (!xs_orderable(a, b)) return xs_fail(\"type mismatch\", \"operator '%s' is not defined for these operands\", sym[op]);\n"
       "    int c = xs_cmp(a, b);\n"
       "    return XS_BOOL(op == XO_LT ? c < 0 : op == XO_GT ? c > 0 : op == XO_LE ? c <= 0 : c >= 0);\n"
-      "}\n" },
-    { "core", "XS_ORD",
+      "}\n");
+    add_part("core", "XS_ORD",
       "#define XS_ORD(name, op, idx) static inline xs_val name(xs_val a, xs_val b) { \\\n"
       "    if (XS_LIKELY(a.tag == XT_INT && b.tag == XT_INT)) return XS_BOOL(a.i op b.i); \\\n"
-      "    return xs_order(a, b, idx); }\n" },
-    { "core", "xs_lt",
-      "XS_ORD(xs_lt, <, XO_LT)\n" },
-    { "core", "xs_gt",
-      "XS_ORD(xs_gt, >, XO_GT)\n" },
-    { "core", "xs_le",
-      "XS_ORD(xs_le, <=, XO_LE)\n" },
-    { "core", "xs_ge",
-      "XS_ORD(xs_ge, >=, XO_GE)\n" },
-    { "core", "xs_concat",
+      "    return xs_order(a, b, idx); }\n");
+    add_part("core", "xs_lt",
+      "XS_ORD(xs_lt, <, XO_LT)\n");
+    add_part("core", "xs_gt",
+      "XS_ORD(xs_gt, >, XO_GT)\n");
+    add_part("core", "xs_le",
+      "XS_ORD(xs_le, <=, XO_LE)\n");
+    add_part("core", "xs_ge",
+      "XS_ORD(xs_ge, >=, XO_GE)\n");
+    add_part("core", "xs_concat",
       "static xs_val xs_concat(xs_val a, xs_val b) {\n"
       "    if (a.tag == XT_ARR && b.tag == XT_ARR) return xs_arr_cat(a, b);\n"
       "    if (a.tag == XT_MAP && b.tag == XT_MAP && !xs_get(a.m, \"_type\") && !xs_get(b.m, \"_type\")) {\n"
@@ -1042,8 +1061,8 @@ const CRuntimePart g_c_runtime[] = {
       "        return r;\n"
       "    }\n"
       "    return xs_cat(a, b);\n"
-      "}\n" },
-    { "core", "xs_dur_text",
+      "}\n");
+    add_part("core", "xs_dur_text",
       "/* ---- text of a value ---- */\n"
       "static void xs_dur_text(xs_sb *b, int64_t ns) {\n"
       "    static const int64_t unit[] = { 86400000000000LL, 3600000000000LL, 60000000000LL };\n"
@@ -1067,8 +1086,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    xs_sbs(b, t);\n"
       "    xs_sbs(b, digits == 0 ? \"ns\" : digits == 3 ? \"us\" : digits == 6 ? \"ms\" : \"s\");\n"
-      "}\n" },
-    { "core", "xs_float_text",
+      "}\n");
+    add_part("core", "xs_float_text",
       "static void xs_float_text(xs_sb *b, double f) {\n"
       "    char t[64];\n"
       "    double a = fabs(f);\n"
@@ -1080,8 +1099,8 @@ const CRuntimePart g_c_runtime[] = {
       "    for (int p = 1; p <= 17 && !ok; p++) { snprintf(t, sizeof t, \"%.*g\", p, f); ok = strtod(t, NULL) == f; }\n"
       "    xs_sbs(b, t);\n"
       "    if (!strpbrk(t, \".eE\")) xs_sbs(b, \".0\");\n"
-      "}\n" },
-    { "core", "xs_put",
+      "}\n");
+    add_part("core", "xs_put",
       "static void xs_put(xs_sb *b, xs_val v, int depth) {\n"
       "    char t[128];\n"
       "    if (depth > 64) { xs_sbs(b, \"...\"); return; }\n"
@@ -1144,15 +1163,15 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (inst && !first) xs_sbc(b, ' ');\n"
       "    xs_sbc(b, '}');\n"
-      "}\n" },
-    { "core", "xs_show",
+      "}\n");
+    add_part("core", "xs_show",
       "static char *xs_show(xs_val v) {\n"
       "    if (v.tag == XT_STR || v.tag == XT_CHAR || v.tag == XT_BIG) return v.s;\n"
       "    xs_sb b = {0};\n"
       "    xs_put(&b, v, 0);\n"
       "    return xs_sbz(&b);\n"
-      "}\n" },
-    { "core", "xs_text",
+      "}\n");
+    add_part("core", "xs_text",
       "/* the same, with the __str__ an instance has */\n"
       "static char *xs_text(xs_val v) {\n"
       "    if (v.tag == XT_MAP && xs_get(v.m, \"__type\")) {\n"
@@ -1164,13 +1183,13 @@ const CRuntimePart g_c_runtime[] = {
       "        }\n"
       "    }\n"
       "    return xs_show(v);\n"
-      "}\n" },
-    { "core", "xs_callable",
+      "}\n");
+    add_part("core", "xs_callable",
       "/* ---- types ---- */\n"
       "static int xs_callable(xs_val v) {\n"
       "    return v.tag == XT_FN || v.tag == XT_NAT || v.tag == XT_OVL || (v.tag == XT_MAP && xs_get(v.m, \"_wrap_kind\"));\n"
-      "}\n" },
-    { "core", "xs_inst_is",
+      "}\n");
+    add_part("core", "xs_inst_is",
       "/* an instance is of its own type, one it inherits from, or a trait\n"
       "   either of them implements */\n"
       "static int xs_inst_is(xs_val v, const char *type) {\n"
@@ -1193,8 +1212,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (ms && ms->tag == XT_MAP && xs_get(ms->m, mark)) return 1;\n"
       "        bs = xs_get(b.m, \"__bases\");\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_is",
+      "}\n");
+    add_part("core", "xs_is",
       "static int xs_is(xs_val v, const char *t) {\n"
       "    static const struct { const char *name; int a, b; } ty[] = {\n"
       "        { \"int\", XT_INT, XT_BIG }, { \"i64\", XT_INT, XT_BIG }, { \"float\", XT_FLOAT, -1 }, { \"f64\", XT_FLOAT, -1 },\n"
@@ -1209,8 +1228,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (!strcmp(t, \"any\")) return 1;\n"
       "    if (v.tag == XT_RES) return strcmp(v.e->var, t) == 0;\n"
       "    return v.tag == XT_MAP && xs_inst_is(v, t);\n"
-      "}\n" },
-    { "core", "xs_coll_items",
+      "}\n");
+    add_part("core", "xs_coll_items",
       "/* where a Set, a Stack or a Deque keeps its values */\n"
       "static xs_val *xs_coll_items(xs_val v) {\n"
       "    if (v.tag != XT_MAP) return NULL;\n"
@@ -1218,20 +1237,20 @@ const CRuntimePart g_c_runtime[] = {
       "    if (!t || (strcmp(t, \"Set\") && strcmp(t, \"Stack\") && strcmp(t, \"Deque\"))) return NULL;\n"
       "    xs_val *d = xs_get(v.m, \"_data\");\n"
       "    return d && (d->tag == XT_MAP || d->tag == XT_ARR) ? d : NULL;\n"
-      "}\n" },
-    { "core", "xs_rng_has",
+      "}\n");
+    add_part("core", "xs_rng_has",
       "static int xs_rng_has(const xs_rng *r, int64_t v) {\n"
       "    if (r->step > 0) return v >= r->a && (r->incl ? v <= r->b : v < r->b) && (v - r->a) % r->step == 0;\n"
       "    return v <= r->a && (r->incl ? v >= r->b : v > r->b) && (r->a - v) % -r->step == 0;\n"
-      "}\n" },
-    { "core", "xs_rng_len",
+      "}\n");
+    add_part("core", "xs_rng_len",
       "static int64_t xs_rng_len(const xs_rng *r) {\n"
       "    int64_t n = r->b - r->a;\n"
       "    if (r->incl) n += n >= 0 ? 1 : -1;\n"
       "    if (r->step > 0) return n > 0 ? (n + r->step - 1) / r->step : 0;\n"
       "    return n < 0 ? (-n - r->step - 1) / -r->step : 0;\n"
-      "}\n" },
-    { "core", "xs_in",
+      "}\n");
+    add_part("core", "xs_in",
       "static int xs_in(xs_val x, xs_val c) {\n"
       "    switch (c.tag) {\n"
       "    case XT_ARR: case XT_TUP:\n"
@@ -1246,39 +1265,39 @@ const CRuntimePart g_c_runtime[] = {
       "    case XT_RANGE: return x.tag == XT_INT && xs_rng_has(c.r, x.i);\n"
       "    default: return 0;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_kind_of",
-      "static int xs_kind_of(xs_val v) { return xs_is_num(v) ? 1 : v.tag == XT_STR ? 2 : v.tag == XT_DUR ? 3 : 0; }\n" },
-    { "core", "xs_in_range",
+      "}\n");
+    add_part("core", "xs_kind_of",
+      "static int xs_kind_of(xs_val v) { return xs_is_num(v) ? 1 : v.tag == XT_STR ? 2 : v.tag == XT_DUR ? 3 : 0; }\n");
+    add_part("core", "xs_in_range",
       "static int xs_in_range(xs_val v, xs_val lo, xs_val hi, int incl) {\n"
       "    int k = xs_kind_of(v);\n"
       "    if (!k || (lo.tag != XT_NULL && xs_kind_of(lo) != k) || (hi.tag != XT_NULL && xs_kind_of(hi) != k)) return 0;\n"
       "    if (lo.tag != XT_NULL && xs_cmp(v, lo) < 0) return 0;\n"
       "    if (hi.tag != XT_NULL) { int c = xs_cmp(v, hi); if (incl ? c > 0 : c >= 0) return 0; }\n"
       "    return 1;\n"
-      "}\n" },
-    { "core", "xs_range",
+      "}\n");
+    add_part("core", "xs_range",
       "static xs_val xs_range(int64_t a, int64_t b, int incl, int64_t step) {\n"
       "    xs_rng *r = xs_alloc(sizeof *r);\n"
       "    r->a = a; r->b = b; r->incl = incl; r->step = step ? step : 1;\n"
       "    return (xs_val){.tag = XT_RANGE, .r = r};\n"
-      "}\n" },
-    { "core", "xs_mkrange",
+      "}\n");
+    add_part("core", "xs_mkrange",
       "static xs_val xs_mkrange(xs_val a, xs_val b, int incl) {\n"
       "    return xs_range(a.tag == XT_FLOAT ? (int64_t)a.f : a.i, b.tag == XT_FLOAT ? (int64_t)b.f : b.i, incl, 1);\n"
-      "}\n" },
-    { "core", "XS_MAXDEPTH",
+      "}\n");
+    add_part("core", "XS_MAXDEPTH",
       "/* ---- calls ---- */\n"
-      "#define XS_MAXDEPTH 2048\n" },
-    { "core", "xs_lo",
-      "static char *xs_lo;\n" },
-    { "core", "xs_tcn",
+      "#define XS_MAXDEPTH 2048\n");
+    add_part("core", "xs_lo",
+      "static char *xs_lo;\n");
+    add_part("core", "xs_tcn",
       "     /* how far down this stack may go */\n"
-      "static int xs_tcn;\n" },
-    { "core", "xs_tca xs_tcf",
+      "static int xs_tcn;\n");
+    add_part("core", "xs_tca xs_tcf",
       "      /* a tail call waits in xs_tcf / xs_tca */\n"
-      "static xs_val xs_tcf, xs_tca[64];\n" },
-    { "core", "XS_SP",
+      "static xs_val xs_tcf, xs_tca[64];\n");
+    add_part("core", "XS_SP",
       "#if defined(__GNUC__) || defined(__clang__)\n"
       "#  define XS_SP() ((char *)__builtin_frame_address(0))\n"
       "#elif defined(_MSC_VER)\n"
@@ -1286,23 +1305,23 @@ const CRuntimePart g_c_runtime[] = {
       "#else\n"
       "static char *xs_sp_here(void) { char c; char *volatile p = &c; return p; }\n"
       "#  define XS_SP() xs_sp_here()\n"
-      "#endif\n" },
-    { "core", "xs_overflow",
+      "#endif\n");
+    add_part("core", "xs_overflow",
       "static xs_val xs_overflow(const char *name) {\n"
       "    int d = xs_depth;\n"
       "    return xs_fail(\"StackOverflow\", \"stack overflow in '%s' (depth %d)\", name, d);\n"
-      "}\n" },
-    { "core", "XS_ENTER",
+      "}\n");
+    add_part("core", "XS_ENTER",
       "#define XS_ENTER(name) do { if (XS_UNLIKELY(++xs_depth > XS_MAXDEPTH || XS_SP() < xs_lo)) { \\\n"
-      "    xs_depth--; return xs_overflow(name); } } while (0)\n" },
-    { "core", "xs_tail",
+      "    xs_depth--; return xs_overflow(name); } } while (0)\n");
+    add_part("core", "xs_tail",
       "static xs_val xs_tail(xs_val f, const xs_val *a, int n) {\n"
       "    memcpy(xs_tca, a, (size_t)n * sizeof(xs_val));\n"
       "    xs_tcf = f;\n"
       "    xs_tcn = n + 1;\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "core", "xs_invoke",
+      "}\n");
+    add_part("core", "xs_invoke",
       "/* the arguments as p takes them: what's missing null, the rest in an array */\n"
       "static xs_val xs_invoke(xs_clo *c, xs_val *a, int n, uint64_t given) {\n"
       "    const xs_proto *p = c->p;\n"
@@ -1313,8 +1332,8 @@ const CRuntimePart g_c_runtime[] = {
       "    for (; k < p->arity; k++) t[k] = XS_NULL;\n"
       "    if (p->rest) t[p->arity] = n > p->arity ? xs_arr_of(XT_ARR, a + p->arity, n - p->arity) : xs_arr_new(0);\n"
       "    return p->fn(c, t, given);\n"
-      "}\n" },
-    { "core", "xs_tail_run",
+      "}\n");
+    add_part("core", "xs_tail_run",
       "static xs_val xs_tail_run(void) {\n"
       "    xs_val r, t[64];\n"
       "    do {\n"
@@ -1325,17 +1344,17 @@ const CRuntimePart g_c_runtime[] = {
       "        r = f.tag == XT_FN ? xs_invoke(f.c, t, n, (uint64_t)n) : xs_call(f, t, n);\n"
       "    } while (xs_tcn);\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_construct",
-      "static xs_val xs_construct(xs_val cls, xs_val *a, int n, uint64_t given);\n" },
-    { "core", "xs_wrapped",
-      "static xs_val xs_wrapped(xs_map *w, xs_val *a, int n);\n" },
-    { "core", "xs_not_callable",
+      "}\n");
+    add_part("core", "xs_construct",
+      "static xs_val xs_construct(xs_val cls, xs_val *a, int n, uint64_t given);\n");
+    add_part("core", "xs_wrapped",
+      "static xs_val xs_wrapped(xs_map *w, xs_val *a, int n);\n");
+    add_part("core", "xs_not_callable",
       "static xs_val xs_not_callable(xs_val f) {\n"
       "    return xs_fail(\"not a function: cannot call this\", \"value of type '%s' is not callable (got %s)\",\n"
       "                   xs_tstr(f), xs_show(f));\n"
-      "}\n" },
-    { "core", "xs_call_given",
+      "}\n");
+    add_part("core", "xs_call_given",
       "static xs_val xs_call_given(xs_val f, xs_val *a, int n, uint64_t given) {\n"
       "    xs_val r;\n"
       "    switch (f.tag) {\n"
@@ -1358,28 +1377,28 @@ const CRuntimePart g_c_runtime[] = {
       "        return XS_NULL;\n"
       "    default: return xs_not_callable(f);\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_call",
-      "static xs_val xs_call(xs_val f, xs_val *a, int n) { return xs_call_given(f, a, n, (uint64_t)n); }\n" },
-    { "core", "xs_cb",
+      "}\n");
+    add_part("core", "xs_call",
+      "static xs_val xs_call(xs_val f, xs_val *a, int n) { return xs_call_given(f, a, n, (uint64_t)n); }\n");
+    add_part("core", "xs_cb",
       "/* from a builtin that takes a function: nothing more runs after an error,\n"
       "   and something that isn't a function gives null */\n"
       "static xs_val xs_cb(xs_val f, xs_val *a, int n) {\n"
       "    if (xs_err || (f.tag != XT_FN && f.tag != XT_NAT && f.tag != XT_OVL && f.tag != XT_MAP && f.tag != XT_MOD)) return XS_NULL;\n"
       "    return xs_call(f, a, n);\n"
-      "}\n" },
-    { "core", "XS_GIVEN",
-      "#define XS_GIVEN(i) (!(given >> 63) ? (uint64_t)(i) < given : (i) < 63 ? (int)((given >> (i)) & 1) : a[i].tag != XT_NULL)\n" },
-    { "core", "xs_mkfn",
+      "}\n");
+    add_part("core", "XS_GIVEN",
+      "#define XS_GIVEN(i) (!(given >> 63) ? (uint64_t)(i) < given : (i) < 63 ? (int)((given >> (i)) & 1) : a[i].tag != XT_NULL)\n");
+    add_part("core", "xs_mkfn",
       "static xs_val xs_mkfn(const xs_proto *p, xs_val **up) {\n"
       "    xs_clo *c = xs_alloc(sizeof *c);\n"
       "    c->p = p;\n"
       "    c->up = up;\n"
       "    return (xs_val){.tag = XT_FN, .c = c};\n"
-      "}\n" },
-    { "core", "xs_box",
-      "static xs_val *xs_box(xs_val v) { xs_val *b = xs_alloc(sizeof *b); *b = v; return b; }\n" },
-    { "core", "xs_bind",
+      "}\n");
+    add_part("core", "xs_box",
+      "static xs_val *xs_box(xs_val v) { xs_val *b = xs_alloc(sizeof *b); *b = v; return b; }\n");
+    add_part("core", "xs_bind",
       "/* f(a, b: 2): pos in order, then kw's name/value pairs, lined up with p's\n"
       "   parameters (skip of them, self, being someone else's business) */\n"
       "static xs_val *xs_bind(const xs_proto *p, int skip, xs_val *pos, int np, xs_val *kw, int nkw, int *n, uint64_t *given) {\n"
@@ -1399,8 +1418,8 @@ const CRuntimePart g_c_runtime[] = {
       "    *n = fixed + extra;\n"
       "    *given = g;\n"
       "    return o;\n"
-      "}\n" },
-    { "core", "xs_instance",
+      "}\n");
+    add_part("core", "xs_instance",
       "/* ---- classes and structs ---- */\n"
       "static xs_val xs_instance(xs_val cls) {\n"
       "    xs_val o = xs_map_new(), *f = xs_get(cls.m, \"__fields\"), *m = xs_get(cls.m, \"__methods\");\n"
@@ -1412,8 +1431,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    o.m->proto = m && m->tag == XT_MAP ? m->m : NULL;\n"
       "    return o;\n"
-      "}\n" },
-    { "core", "xs_construct",
+      "}\n");
+    add_part("core", "xs_construct",
       "static xs_val xs_construct(xs_val cls, xs_val *a, int n, uint64_t given) {\n"
       "    xs_val o = xs_instance(cls), *v;\n"
       "    if ((v = xs_get(cls.m, \"__name\"))) xs_set(o.m, \"__type\", *v);\n"
@@ -1437,8 +1456,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (n) memcpy(t + 1, a, (size_t)n * sizeof(xs_val));\n"
       "    xs_call_given(fn, t, n + 1, given ? (given << 1) | 1 | (1ULL << 63) : (uint64_t)n + 1);\n"
       "    return o;\n"
-      "}\n" },
-    { "core", "xs_construct_kw",
+      "}\n");
+    add_part("core", "xs_construct_kw",
       "static xs_val xs_construct_kw(xs_val cls, xs_val *pos, int np, xs_val *kw, int nkw) {\n"
       "    xs_val *ms = xs_get(cls.m, \"__methods\"), *init = ms && ms->tag == XT_MAP ? xs_get(ms->m, \"init\") : NULL;\n"
       "    if (init && init->tag == XT_FN) {\n"
@@ -1450,8 +1469,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_val o = xs_construct(cls, pos, np, 0);\n"
       "    for (int k = 0; !init && k < nkw && o.tag == XT_MAP; k++) xs_set(o.m, kw[k * 2].s, kw[k * 2 + 1]);\n"
       "    return o;\n"
-      "}\n" },
-    { "core", "xs_call_kw",
+      "}\n");
+    add_part("core", "xs_call_kw",
       "static xs_val xs_call_kw(xs_val f, xs_val *pos, int np, xs_val *kw, int nkw) {\n"
       "    xs_val *w = f.tag == XT_MAP && xs_get(f.m, \"_wrap_kind\") ? xs_get(f.m, \"_wrap_fn\") : &f;\n"
       "    if (w && w->tag == XT_FN) {\n"
@@ -1462,8 +1481,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (f.tag == XT_MAP && xs_get(f.m, \"__fields\")) return xs_construct_kw(f, pos, np, kw, nkw);\n"
       "    return xs_call(f, pos, np);\n"
-      "}\n" },
-    { "core", "xs_mkclass",
+      "}\n");
+    add_part("core", "xs_mkclass",
       "static xs_val xs_mkclass(const char *name, const xs_val *kv, int n) {\n"
       "    xs_val c = xs_map_new(), f = xs_map_new();\n"
       "    xs_set(c.m, \"__name\", XS_STR(name));\n"
@@ -1472,8 +1491,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(c.m, \"__fields\", f);\n"
       "    xs_set(c.m, \"__methods\", xs_map_new());\n"
       "    return c;\n"
-      "}\n" },
-    { "core", "xs_mkinst",
+      "}\n");
+    add_part("core", "xs_mkinst",
       "static xs_val xs_mkinst(xs_val cls, const char *name) {\n"
       "    xs_val o, t = XS_STR(name);\n"
       "    if (xs_is_map(cls)) {\n"
@@ -1484,8 +1503,8 @@ const CRuntimePart g_c_runtime[] = {
       "    } else o = xs_map_new();\n"
       "    xs_set(o.m, \"__type\", t);\n"
       "    return o;\n"
-      "}\n" },
-    { "core", "xs_impl",
+      "}\n");
+    add_part("core", "xs_impl",
       "static void xs_impl(xs_val t, xs_val name, xs_val f) {\n"
       "    if (!xs_is_map(t)) return;\n"
       "    xs_val *m = xs_get(t.m, \"__methods\");\n"
@@ -1494,8 +1513,8 @@ const CRuntimePart g_c_runtime[] = {
       "        m = xs_get(t.m, \"__impl__\");\n"
       "    }\n"
       "    xs_set(m->m, name.s, f);\n"
-      "}\n" },
-    { "core", "xs_trait_apply",
+      "}\n");
+    add_part("core", "xs_trait_apply",
       "static void xs_trait_apply(xs_val cls, xs_val tr) {\n"
       "    if (!xs_is_map(cls) || !xs_is_map(tr)) return;\n"
       "    xs_val *m = xs_get(cls.m, \"__methods\"), *d = xs_get(tr.m, \"__defaults\");\n"
@@ -1507,8 +1526,8 @@ const CRuntimePart g_c_runtime[] = {
       "        xs_set(m->m, xs_sdup(mark), XS_BOOL(1));\n"
       "    }\n"
       "    if (d && d->tag == XT_MAP) XS_EACH(d->m, k, v) if (!xs_get(m->m, k)) xs_set(m->m, k, v);\n"
-      "}\n" },
-    { "core", "xs_inherit",
+      "}\n");
+    add_part("core", "xs_inherit",
       "static xs_val xs_inherit(xs_val child, xs_val base) {\n"
       "    if (!xs_is_map(base) || !xs_is_map(child)) return child;\n"
       "    xs_val *bf = xs_get(base.m, \"__fields\"), *cf = xs_get(child.m, \"__fields\");\n"
@@ -1522,8 +1541,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (bm && bm->tag == XT_MAP && cm && cm->tag == XT_MAP)\n"
       "        XS_EACH(bm->m, k, v) if (!xs_get(cm->m, k)) xs_set(cm->m, k, v);\n"
       "    return child;\n"
-      "}\n" },
-    { "core", "xs_keytext",
+      "}\n");
+    add_part("core", "xs_keytext",
       "/* ---- fields and indexes ---- */\n"
       "static const char *xs_keytext(xs_val k, char *b, size_t n) {\n"
       "    switch (k.tag) {\n"
@@ -1534,13 +1553,13 @@ const CRuntimePart g_c_runtime[] = {
       "    case XT_FLOAT: snprintf(b, n, \"%g\", k.f); return b;\n"
       "    default: return NULL;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_chan_key",
+      "}\n");
+    add_part("core", "xs_chan_key",
       "static int xs_chan_key(const xs_map *m, const char *k) {\n"
       "    return k[0] == '_' && (!strcmp(k, \"_buf\") || !strcmp(k, \"_cap\") || !strcmp(k, \"_chan_id\") ||\n"
       "                           !strcmp(k, \"_type\") || !strcmp(k, \"__type\")) && xs_get(m, \"_chan_id\");\n"
-      "}\n" },
-    { "core", "xs_field",
+      "}\n");
+    add_part("core", "xs_field",
       "static xs_val xs_field(xs_val o, xs_key *k) {\n"
       "    if (o.tag == XT_MAP || o.tag == XT_MOD) {\n"
       "        xs_map *m = o.m;\n"
@@ -1572,15 +1591,15 @@ const CRuntimePart g_c_runtime[] = {
       "        for (int i = 0; i < 6; i++) if (!strcmp(k->s, u[i].n)) return XS_FLOAT((double)o.i / u[i].d);\n"
       "    }\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "core", "xs_setfield",
+      "}\n");
+    add_part("core", "xs_setfield",
       "static void xs_setfield(xs_val o, xs_key *k, xs_val v) {\n"
       "    if (o.tag == XT_MAP || o.tag == XT_MOD) {\n"
       "        if (XS_LIKELY(k->at < o.m->cap && o.m->k[k->at] == k->s)) o.m->v[k->at] = v;\n"
       "        else { xs_seth(o.m, k->s, k->h, v); k->at = xs_find(o.m, k->s, k->h); }\n"
       "    } else if (o.tag == XT_TUP) xs_fail(\"TypeError\", \"tuples are immutable; cannot assign field '%s'\", k->s);\n"
-      "}\n" },
-    { "core", "xs_index_slow",
+      "}\n");
+    add_part("core", "xs_index_slow",
       "static xs_val xs_index_slow(xs_val c, xs_val i) {\n"
       "    if ((c.tag == XT_ARR || c.tag == XT_TUP) && i.tag == XT_INT) {\n"
       "        int64_t k = i.i < 0 ? i.i + c.a->n : i.i;\n"
@@ -1615,13 +1634,13 @@ const CRuntimePart g_c_runtime[] = {
       "    if (xs_is_num(c) || c.tag == XT_BOOL)\n"
       "        return xs_fail(\"not indexable\", \"cannot index a value of tag %d (only arrays, tuples, maps, strings, ranges)\", c.tag);\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "core", "xs_index",
+      "}\n");
+    add_part("core", "xs_index",
       "static inline xs_val xs_index(xs_val c, xs_val i) {\n"
       "    if (XS_LIKELY(c.tag == XT_ARR && i.tag == XT_INT && (uint64_t)i.i < (uint64_t)c.a->n)) return c.a->v[i.i];\n"
       "    return xs_index_slow(c, i);\n"
-      "}\n" },
-    { "core", "xs_setindex",
+      "}\n");
+    add_part("core", "xs_setindex",
       "static void xs_setindex(xs_val c, xs_val i, xs_val v) {\n"
       "    if (c.tag == XT_ARR && i.tag == XT_INT) {\n"
       "        int64_t k = i.i < 0 ? i.i + c.a->n : i.i;\n"
@@ -1633,32 +1652,32 @@ const CRuntimePart g_c_runtime[] = {
       "        if (k) xs_set(c.m, k == b ? xs_sdup(k) : k, v);\n"
       "    } else if (c.tag == XT_STR || c.tag == XT_TUP)\n"
       "        xs_fail(\"TypeError\", \"%s are immutable; cannot assign by index\", c.tag == XT_STR ? \"strings\" : \"tuples\");\n"
-      "}\n" },
-    { "core", "xs_mkmap",
+      "}\n");
+    add_part("core", "xs_mkmap",
       "static xs_val xs_mkmap(const xs_val *kv, int n) {\n"
       "    xs_val m = xs_map_new();\n"
       "    for (int i = 0; i < n; i++) xs_set(m.m, xs_show(kv[i * 2]), kv[i * 2 + 1]);\n"
       "    return m;\n"
-      "}\n" },
-    { "core", "xs_merge",
+      "}\n");
+    add_part("core", "xs_merge",
       "static void xs_merge(xs_val d, xs_val s) {\n"
       "    if (d.tag != XT_MAP || s.tag != XT_MAP) return;\n"
       "    XS_EACH(s.m, k, v) xs_set(d.m, k, v);\n"
       "    if (s.m->proto && !d.m->proto) d.m->proto = s.m->proto;\n"
-      "}\n" },
-    { "core", "xs_setglobal",
+      "}\n");
+    add_part("core", "xs_setglobal",
       "/* a second fn of the same name joins the first; a builtin gives way */\n"
       "static void xs_setglobal(xs_val *g, xs_val v) {\n"
       "    if (v.tag == XT_FN && g->tag == XT_OVL) { xs_push(g->a, v); return; }\n"
       "    if (v.tag == XT_FN && g->tag == XT_FN) { *g = xs_arr_of(XT_OVL, (xs_val[]){*g, v}, 2); return; }\n"
       "    *g = v;\n"
-      "}\n" },
-    { "core", "xs_unset",
+      "}\n");
+    add_part("core", "xs_unset",
       "static xs_val xs_unset(xs_val v) {\n"
       "    if (v.tag == XT_DEL) return xs_fail(\"NameError\", \"variable was deleted from this scope\");\n"
       "    return xs_fail(\"not found in this scope\", \"name is not defined: used before its declaration ran\");\n"
-      "}\n" },
-    { "core", "xs_u8",
+      "}\n");
+    add_part("core", "xs_u8",
       "/* ---- text by codepoints ---- */\n"
       "static int xs_u8(const char *s, int *cp) {\n"
       "    const unsigned char *p = (const unsigned char *)s;\n"
@@ -1671,29 +1690,29 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    *cp = c;\n"
       "    return n;\n"
-      "}\n" },
-    { "core", "xs_u8len",
-      "static int64_t xs_u8len(const char *s) { int64_t n = 0; int cp; for (; *s; n++) s += xs_u8(s, &cp); return n; }\n" },
-    { "core", "xs_ascii",
-      "static int xs_ascii(const char *s) { for (; *s; s++) if ((unsigned char)*s >= 0x80) return 0; return 1; }\n" },
-    { "core", "xs_frame",
+      "}\n");
+    add_part("core", "xs_u8len",
+      "static int64_t xs_u8len(const char *s) { int64_t n = 0; int cp; for (; *s; n++) s += xs_u8(s, &cp); return n; }\n");
+    add_part("core", "xs_ascii",
+      "static int xs_ascii(const char *s) { for (; *s; s++) if ((unsigned char)*s >= 0x80) return 0; return 1; }\n");
+    add_part("core", "xs_frame",
       "/* ---- loops ---- */\n"
-      "typedef struct xs_frame xs_frame;\n" },
-    { "core", "xs_gen_next",
-      "static int xs_gen_next(xs_val g, xs_val *out);\n" },
-    { "core", "xs_is_gen",
+      "typedef struct xs_frame xs_frame;\n");
+    add_part("core", "xs_gen_next",
+      "static int xs_gen_next(xs_val g, xs_val *out);\n");
+    add_part("core", "xs_is_gen",
       "static int xs_is_gen(xs_val v) {\n"
       "    const char *t = v.tag == XT_MAP ? xs_sget(v.m, \"__type\") : NULL;\n"
       "    return t && strcmp(t, \"generator\") == 0;\n"
-      "}\n" },
-    { "core", "xs_chan_recv",
-      "static xs_val xs_chan_recv(xs_val c);\n" },
-    { "core", "xs_is_chan",
+      "}\n");
+    add_part("core", "xs_chan_recv",
+      "static xs_val xs_chan_recv(xs_val c);\n");
+    add_part("core", "xs_is_chan",
       "static int xs_is_chan(xs_val v) {\n"
       "    xs_val *c = xs_is_map(v) ? xs_get(v.m, \"_chan_id\") : NULL;\n"
       "    return c && c->tag == XT_INT;\n"
-      "}\n" },
-    { "core", "xs_iter_len",
+      "}\n");
+    add_part("core", "xs_iter_len",
       "static xs_val xs_iter_len(xs_val v) {\n"
       "    if (v.tag == XT_ARR || v.tag == XT_TUP) return XS_INT(v.a->n);\n"
       "    if (v.tag == XT_RANGE) return XS_INT(xs_rng_len(v.r));\n"
@@ -1705,8 +1724,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    xs_fail(\"TypeError\", \"for-in expected an iterable, got %s\", xs_show(v));\n"
       "    return XS_INT(0);\n"
-      "}\n" },
-    { "core", "xs_iter_get",
+      "}\n");
+    add_part("core", "xs_iter_get",
       "/* 0 when a generator or a channel has no more */\n"
       "static int xs_iter_get(xs_val v, xs_val idx, int pairs, xs_val *out) {\n"
       "    int64_t i = idx.i;\n"
@@ -1734,16 +1753,16 @@ const CRuntimePart g_c_runtime[] = {
       "    int b = v.m->ord[i];\n"
       "    *out = pairs ? xs_pair(XS_STR(v.m->k[b]), v.m->v[b]) : XS_STR(v.m->k[b]);\n"
       "    return 1;\n"
-      "}\n" },
-    { "core", "xs_rng_arr",
+      "}\n");
+    add_part("core", "xs_rng_arr",
       "static xs_val xs_rng_arr(const xs_rng *r) {\n"
       "    int64_t n = xs_rng_len(r);\n"
       "    xs_val a = xs_arr_new((int)n);\n"
       "    for (int64_t i = 0; i < n; i++) a.a->v[i] = XS_INT(r->a + i * r->step);\n"
       "    a.a->n = (int)n;\n"
       "    return a;\n"
-      "}\n" },
-    { "core", "xs_copy",
+      "}\n");
+    add_part("core", "xs_copy",
       "static xs_val xs_copy(xs_val v) {\n"
       "    if (v.tag == XT_ARR || v.tag == XT_TUP) return xs_arr_of(v.tag, v.a->v, v.a->n);\n"
       "    if (v.tag == XT_MAP) {\n"
@@ -1753,28 +1772,28 @@ const CRuntimePart g_c_runtime[] = {
       "        return r;\n"
       "    }\n"
       "    return v;\n"
-      "}\n" },
-    { "core", "xs_mkres",
+      "}\n");
+    add_part("core", "xs_mkres",
       "/* ---- Ok / Err / Some ---- */\n"
       "static xs_val xs_mkres(const char *var, xs_val v) {\n"
       "    xs_res *e = xs_alloc(sizeof *e);\n"
       "    e->var = var; e->v = v;\n"
       "    return (xs_val){.tag = XT_RES, .e = e};\n"
-      "}\n" },
-    { "core", "xs_res_is_err",
+      "}\n");
+    add_part("core", "xs_res_is_err",
       "static int xs_res_is_err(xs_val v) {\n"
       "    if (v.tag == XT_RES) return strcmp(v.e->var, \"Err\") == 0;\n"
       "    const char *t = v.tag == XT_MAP ? xs_sget(v.m, \"_tag\") : NULL;\n"
       "    return t && strcmp(t, \"Err\") == 0;\n"
-      "}\n" },
-    { "core", "xs_res_unwrap",
+      "}\n");
+    add_part("core", "xs_res_unwrap",
       "static xs_val xs_res_unwrap(xs_val v) {\n"
       "    if (v.tag == XT_RES) return strcmp(v.e->var, \"Ok\") == 0 ? v.e->v : v;\n"
       "    const char *t = v.tag == XT_MAP ? xs_sget(v.m, \"_tag\") : NULL;\n"
       "    if (t && strcmp(t, \"Ok\") == 0) { xs_val *p = xs_get(v.m, \"_val\"); return p ? *p : XS_NULL; }\n"
       "    return v;\n"
-      "}\n" },
-    { "core", "xs_res_method",
+      "}\n");
+    add_part("core", "xs_res_method",
       "static int xs_res_method(xs_val o, const char *m, xs_val *a, int n, xs_val *r) {\n"
       "    static const char *const names[] = { \"is_ok\", \"is_err\", \"is_some\", \"is_none\", \"unwrap\", \"expect\", \"unwrap_or\",\n"
       "        \"unwrap_or_else\", \"unwrap_err\", \"map\", \"map_err\", \"and_then\", \"or_else\", \"ok\", \"err\" };\n"
@@ -1805,8 +1824,8 @@ const CRuntimePart g_c_runtime[] = {
       "    default: *r = err ? xs_mkres(\"Some\", in) : XS_NULL; break;\n"
       "    }\n"
       "    return 1;\n"
-      "}\n" },
-    { "core", "xs_frame",
+      "}\n");
+    add_part("core", "xs_frame",
       "/* ---- generators: a frame on the heap, picked up where it yielded ---- */\n"
       "struct xs_frame {\n"
       "    xs_val *l, *s, **b;     /* locals, operands, captured locals */\n"
@@ -1816,16 +1835,16 @@ const CRuntimePart g_c_runtime[] = {
       "    int pc, kind, lev, jpc, jd; /* where to start, and how it stopped */\n"
       "    xs_arr *d;              /* defers */\n"
       "    struct xs_hnd *h;\n"
-      "};\n" },
-    { "core", "XK_DONE XK_GONE XK_JUMP XK_RET XK_TAIL XK_THROW XK_YIELD",
-      "enum { XK_RET, XK_YIELD, XK_THROW, XK_JUMP, XK_DONE, XK_TAIL, XK_GONE };\n" },
-    { "core", "xs_gen",
-      "typedef struct { xs_frame *f; xs_val (*run)(xs_frame *); int busy; const char *name; } xs_gen;\n" },
-    { "core", "xs_gens",
-      "static xs_gen *xs_gens;\n" },
-    { "core", "xs_cgens xs_ngens",
-      "static int xs_ngens, xs_cgens;\n" },
-    { "core", "xs_gen_new",
+      "};\n");
+    add_part("core", "XK_DONE XK_GONE XK_JUMP XK_RET XK_TAIL XK_THROW XK_YIELD",
+      "enum { XK_RET, XK_YIELD, XK_THROW, XK_JUMP, XK_DONE, XK_TAIL, XK_GONE };\n");
+    add_part("core", "xs_gen",
+      "typedef struct { xs_frame *f; xs_val (*run)(xs_frame *); int busy; const char *name; } xs_gen;\n");
+    add_part("core", "xs_gens",
+      "static xs_gen *xs_gens;\n");
+    add_part("core", "xs_cgens xs_ngens",
+      "static int xs_ngens, xs_cgens;\n");
+    add_part("core", "xs_gen_new",
       "static xs_val xs_gen_new(const xs_proto *p, xs_val (*run)(xs_frame *), int nl, int ns, int nb, xs_clo *c, xs_val *a, uint64_t given) {\n"
       "    xs_frame *f = xs_alloc(sizeof *f);\n"
       "    int np = p->arity + p->rest;\n"
@@ -1842,8 +1861,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(g.m, \"__type\", XS_STR(\"generator\"));\n"
       "    xs_set(g.m, \"_gen\", XS_INT(xs_ngens++));\n"
       "    return g;\n"
-      "}\n" },
-    { "core", "xs_gen_next",
+      "}\n");
+    add_part("core", "xs_gen_next",
       "/* 1: *out is the next value, 0: no more, or it threw */\n"
       "static int xs_gen_next(xs_val g, xs_val *out) {\n"
       "    xs_val *id = xs_get(g.m, \"_gen\");\n"
@@ -1861,14 +1880,14 @@ const CRuntimePart g_c_runtime[] = {
       "    if (q.f->kind == XK_YIELD && !xs_err) return 1;\n"
       "    xs_gens[k].f = NULL;\n"
       "    return 0;\n"
-      "}\n" },
-    { "core", "xs_gen_drain",
+      "}\n");
+    add_part("core", "xs_gen_drain",
       "static xs_val xs_gen_drain(xs_val g) {\n"
       "    xs_val r = xs_arr_new(0), v;\n"
       "    while (xs_gen_next(g, &v)) xs_push(r.a, v);\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_defers",
+      "}\n");
+    add_part("core", "xs_defers",
       "/* what's left to do when a function ends, however it does */\n"
       "static void xs_defers(xs_arr *d) {\n"
       "    while (d->n > 0) {\n"
@@ -1878,8 +1897,8 @@ const CRuntimePart g_c_runtime[] = {
       "        xs_call(d->v[--d->n], NULL, 0);\n"
       "        if (!xs_err && e) { xs_err = e; xs_exc = x; }\n"
       "    }\n"
-      "}\n" },
-    { "core", "XS_METHODS",
+      "}\n");
+    add_part("core", "XS_METHODS",
       "/* ---- methods of the built-in types ---- */\n"
       "#define XS_METHODS(X) \\\n"
       "    X(push) X(append) X(push_back) X(add) X(pop) X(pop_back) X(shift) X(pop_front) X(unshift) X(push_front) X(prepend) \\\n"
@@ -1896,17 +1915,17 @@ const CRuntimePart g_c_runtime[] = {
       "    X(replace_one) X(repeat) X(rfind) X(last_index_of) X(substr) X(substring) X(to_int) X(as_int) X(to_float) X(as_float) \\\n"
       "    X(to_str) X(to_string) X(as_str) X(abs) X(floor) X(ceil) X(round) X(trunc) X(is_a) X(is_some) X(is_none) X(unwrap_or) \\\n"
       "    X(send) X(recv) X(try_recv) X(recv_pair) X(close) X(is_closed) X(cap) X(is_full) X(test) X(is_match) X(match) \\\n"
-      "    X(source) X(pattern) X(subscribe) X(update) X(value) X(elapsed) X(elapsed_ms) X(reset) X(peek) X(intersperse)\n" },
-    { "core", "XM_END XM_NONE XM_abs XM_add XM_all XM_any XM_append XM_as_float XM_as_int XM_as_str XM_avg XM_byte_len XM_bytes XM_bytes_len XM_cap XM_ceil XM_char_len XM_chars XM_chunks XM_clear XM_clone XM_close XM_collect XM_concat XM_contains XM_contains_key XM_copy XM_count XM_count_by XM_cycle XM_delete XM_difference XM_each XM_elapsed XM_elapsed_ms XM_end XM_ends_with XM_endswith XM_entries XM_enumerate XM_extend XM_filter XM_find XM_find_index XM_first XM_flat XM_flatten XM_floor XM_fold XM_for_each XM_from_chars XM_get XM_get_or XM_graphemes XM_has XM_has_key XM_head XM_includes XM_index_of XM_init XM_insert XM_intersection XM_intersperse XM_is_a XM_is_closed XM_is_empty XM_is_full XM_is_match XM_is_none XM_is_some XM_items XM_join XM_keys XM_last XM_last_index_of XM_len XM_length XM_lower XM_ltrim XM_map XM_match XM_max XM_mean XM_merge XM_min XM_most_common XM_next XM_pairwise XM_pattern XM_peek XM_pop XM_pop_back XM_pop_front XM_prepend XM_push XM_push_back XM_push_front XM_recv XM_recv_pair XM_reduce XM_remove XM_repeat XM_replace XM_replace_all XM_replace_first XM_replace_one XM_reset XM_reverse XM_rfind XM_round XM_rtrim XM_sample XM_send XM_set XM_shift XM_shuffle XM_size XM_skip XM_slice XM_sort XM_source XM_split XM_start XM_starts_with XM_startswith XM_step XM_stride XM_subscribe XM_substr XM_substring XM_sum XM_sum_by XM_tail XM_take XM_test XM_to_array XM_to_bytes XM_to_chars XM_to_float XM_to_int XM_to_list XM_to_lower XM_to_map XM_to_pairs XM_to_str XM_to_string XM_to_upper XM_total XM_trim XM_trim_end XM_trim_left XM_trim_right XM_trim_start XM_trunc XM_try_recv XM_union XM_unique XM_unshift XM_unwrap_or XM_update XM_upper XM_value XM_values XM_windows XS_ENUM",
+      "    X(source) X(pattern) X(subscribe) X(update) X(value) X(elapsed) X(elapsed_ms) X(reset) X(peek) X(intersperse)\n");
+    add_part("core", "XM_END XM_NONE XM_abs XM_add XM_all XM_any XM_append XM_as_float XM_as_int XM_as_str XM_avg XM_byte_len XM_bytes XM_bytes_len XM_cap XM_ceil XM_char_len XM_chars XM_chunks XM_clear XM_clone XM_close XM_collect XM_concat XM_contains XM_contains_key XM_copy XM_count XM_count_by XM_cycle XM_delete XM_difference XM_each XM_elapsed XM_elapsed_ms XM_end XM_ends_with XM_endswith XM_entries XM_enumerate XM_extend XM_filter XM_find XM_find_index XM_first XM_flat XM_flatten XM_floor XM_fold XM_for_each XM_from_chars XM_get XM_get_or XM_graphemes XM_has XM_has_key XM_head XM_includes XM_index_of XM_init XM_insert XM_intersection XM_intersperse XM_is_a XM_is_closed XM_is_empty XM_is_full XM_is_match XM_is_none XM_is_some XM_items XM_join XM_keys XM_last XM_last_index_of XM_len XM_length XM_lower XM_ltrim XM_map XM_match XM_max XM_mean XM_merge XM_min XM_most_common XM_next XM_pairwise XM_pattern XM_peek XM_pop XM_pop_back XM_pop_front XM_prepend XM_push XM_push_back XM_push_front XM_recv XM_recv_pair XM_reduce XM_remove XM_repeat XM_replace XM_replace_all XM_replace_first XM_replace_one XM_reset XM_reverse XM_rfind XM_round XM_rtrim XM_sample XM_send XM_set XM_shift XM_shuffle XM_size XM_skip XM_slice XM_sort XM_source XM_split XM_start XM_starts_with XM_startswith XM_step XM_stride XM_subscribe XM_substr XM_substring XM_sum XM_sum_by XM_tail XM_take XM_test XM_to_array XM_to_bytes XM_to_chars XM_to_float XM_to_int XM_to_list XM_to_lower XM_to_map XM_to_pairs XM_to_str XM_to_string XM_to_upper XM_total XM_trim XM_trim_end XM_trim_left XM_trim_right XM_trim_start XM_trunc XM_try_recv XM_union XM_unique XM_unshift XM_unwrap_or XM_update XM_upper XM_value XM_values XM_windows XS_ENUM",
       "enum { XM_NONE,\n"
       "#define XS_ENUM(n) XM_##n,\n"
       "    XS_METHODS(XS_ENUM)\n"
-      "    XM_END };\n" },
-    { "core", "xs_argi",
+      "    XM_END };\n");
+    add_part("core", "xs_argi",
       "static int64_t xs_argi(xs_val *a, int n, int i, int64_t d) {\n"
       "    return i >= n ? d : a[i].tag == XT_INT ? a[i].i : a[i].tag == XT_FLOAT ? (int64_t)a[i].f : d;\n"
-      "}\n" },
-    { "core", "xs_sum_of",
+      "}\n");
+    add_part("core", "xs_sum_of",
       "static xs_val xs_sum_of(xs_arr *a) {\n"
       "    int64_t s = 0;\n"
       "    double f = 0;\n"
@@ -1916,8 +1935,8 @@ const CRuntimePart g_c_runtime[] = {
       "        else if (a->v[i].tag == XT_FLOAT) { f += a->v[i].f; fl = 1; }\n"
       "    }\n"
       "    return fl ? XS_FLOAT(f + (double)s) : XS_INT(s);\n"
-      "}\n" },
-    { "core", "xs_sort",
+      "}\n");
+    add_part("core", "xs_sort",
       "static void xs_sort(xs_arr *a, xs_val f) {\n"
       "    int n = a->n, own = f.tag == XT_FN || f.tag == XT_NAT;\n"
       "    xs_val *b = n > 1 ? xs_realloc(NULL, (size_t)n * sizeof *b) : NULL;\n"
@@ -1937,34 +1956,34 @@ const CRuntimePart g_c_runtime[] = {
       "            memcpy(a->v + s, b + s, (size_t)(hi - s) * sizeof *b);\n"
       "        }\n"
       "    free(b);\n"
-      "}\n" },
-    { "core", "xs_joined",
+      "}\n");
+    add_part("core", "xs_joined",
       "static char *xs_joined(xs_arr *a, const char *sep) {\n"
       "    xs_sb b = {0};\n"
       "    for (int i = 0; i < a->n; i++) { if (i) xs_sbs(&b, sep); xs_sbs(&b, xs_show(a->v[i])); }\n"
       "    return xs_sbz(&b);\n"
-      "}\n" },
-    { "core", "xs_insert",
+      "}\n");
+    add_part("core", "xs_insert",
       "static void xs_insert(xs_arr *a, int64_t at, xs_val v) {\n"
       "    if (at < 0) at = 0;\n"
       "    if (at > a->n) at = a->n;\n"
       "    xs_push(a, v);\n"
       "    memmove(a->v + at + 1, a->v + at, (size_t)(a->n - 1 - at) * sizeof(xs_val));\n"
       "    a->v[at] = v;\n"
-      "}\n" },
-    { "core", "xs_take_at",
+      "}\n");
+    add_part("core", "xs_take_at",
       "static xs_val xs_take_at(xs_arr *a, int64_t at) {\n"
       "    if (at < 0 || at >= a->n) return XS_NULL;\n"
       "    xs_val v = a->v[at];\n"
       "    a->n--;\n"
       "    memmove(a->v + at, a->v + at + 1, (size_t)(a->n - at) * sizeof(xs_val));\n"
       "    return v;\n"
-      "}\n" },
-    { "core", "xs_isfn",
-      "static int xs_isfn(xs_val v) { return v.tag == XT_FN || v.tag == XT_NAT; }\n" },
-    { "core", "xs_one",
-      "static const char *xs_one(const char *t, const char *a, const char *b) { return strcmp(t, a) == 0 || strcmp(t, b) == 0 ? t : NULL; }\n" },
-    { "core", "xs_arr_method",
+      "}\n");
+    add_part("core", "xs_isfn",
+      "static int xs_isfn(xs_val v) { return v.tag == XT_FN || v.tag == XT_NAT; }\n");
+    add_part("core", "xs_one",
+      "static const char *xs_one(const char *t, const char *a, const char *b) { return strcmp(t, a) == 0 || strcmp(t, b) == 0 ? t : NULL; }\n");
+    add_part("core", "xs_arr_method",
       "/* 1: done, 0: no such method here */\n"
       "static int xs_arr_method(xs_val o, int id, xs_val *v, int n, xs_val *r) {\n"
       "    xs_arr *a = o.a;\n"
@@ -2145,8 +2164,8 @@ const CRuntimePart g_c_runtime[] = {
       "    case XM_is_a: if (x.tag != XT_STR) return 0; *r = XS_BOOL(xs_one(x.s, \"array\", \"Array\") || !strcmp(x.s, \"List\")); return 1;\n"
       "    default: return 0;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_split",
+      "}\n");
+    add_part("core", "xs_split",
       "static xs_val xs_split(const char *s, const char *sep) {\n"
       "    xs_val r = xs_arr_new(0);\n"
       "    size_t l = strlen(sep);\n"
@@ -2154,8 +2173,8 @@ const CRuntimePart g_c_runtime[] = {
       "    for (const char *f; (f = strstr(s, sep)); s = f + l) xs_push(r.a, xs_strn(s, (size_t)(f - s)));\n"
       "    xs_push(r.a, xs_str(s));\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_replace",
+      "}\n");
+    add_part("core", "xs_replace",
       "static xs_val xs_replace(const char *s, const char *from, const char *to, int64_t max) {\n"
       "    xs_sb b = {0};\n"
       "    size_t l = strlen(from);\n"
@@ -2163,8 +2182,8 @@ const CRuntimePart g_c_runtime[] = {
       "    for (const char *f; max != 0 && (f = strstr(s, from)); s = f + l, max--) { xs_sbn(&b, s, (size_t)(f - s)); xs_sbs(&b, to); }\n"
       "    xs_sbs(&b, s);\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "core", "xs_parse_int",
+      "}\n");
+    add_part("core", "xs_parse_int",
       "/* 0: a number, 1: nothing there, 2: not one, 3: more after it */\n"
       "static int xs_parse_int(const char *s, xs_val *out) {\n"
       "    while (*s == ' ' || (*s >= 9 && *s <= 13)) s++;\n"
@@ -2184,8 +2203,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (*s) return 3;\n"
       "    *out = neg ? xs_neg(r) : r;\n"
       "    return 0;\n"
-      "}\n" },
-    { "core", "xs_str_method",
+      "}\n");
+    add_part("core", "xs_str_method",
       "static int xs_str_method(xs_val o, int id, xs_val *v, int n, xs_val *r) {\n"
       "    const char *s = o.s, *f;\n"
       "    size_t l = strlen(s);\n"
@@ -2253,8 +2272,8 @@ const CRuntimePart g_c_runtime[] = {
       "    case XM_to_str: case XM_as_str: case XM_clone: case XM_copy: if (id > XM_copy || id < XM_clone) { *r = o; return 1; } return 0;\n"
       "    default: return 0;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_num_method",
+      "}\n");
+    add_part("core", "xs_num_method",
       "static int xs_num_method(xs_val o, int id, xs_val *v, int n, xs_val *r) {\n"
       "    double d = xs_d(o);\n"
       "    int whole = o.tag != XT_FLOAT;\n"
@@ -2281,8 +2300,8 @@ const CRuntimePart g_c_runtime[] = {
       "        return 1;\n"
       "    default: return 0;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_map_method",
+      "}\n");
+    add_part("core", "xs_map_method",
       "static int xs_map_method(xs_val o, int id, xs_val *v, int n, xs_val *r) {\n"
       "    xs_map *m = o.m;\n"
       "    xs_val x = n > 0 ? v[0] : XS_NULL, *p;\n"
@@ -2348,20 +2367,20 @@ const CRuntimePart g_c_runtime[] = {
       "    case XM_is_a: if (x.tag != XT_STR) return 0; *r = XS_BOOL(xs_inst_is(o, x.s)); return 1;\n"
       "    default: return 0;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_coll_method",
+      "}\n");
+    add_part("core", "xs_coll_method",
       "/* Method tables that only go in with the module that needs them. Each\n"
       "   gives 1 when it did the call. */\n"
-      "static int xs_coll_method(xs_val o, const char *type, const char *m, xs_val *a, int n, xs_val *r);\n" },
-    { "core", "xs_chan_method",
-      "static int xs_chan_method(xs_val o, int id, xs_val *a, int n, xs_val *r);\n" },
-    { "core", "xs_re_method",
-      "static int xs_re_method(xs_val o, int id, xs_val *a, int n, xs_val *r);\n" },
-    { "core", "xs_sig_method",
-      "static int xs_sig_method(xs_val o, int id, xs_val *a, int n, xs_val *r);\n" },
-    { "core", "xs_now",
-      "static double xs_now(void);\n" },
-    { "core", "xs_call_self",
+      "static int xs_coll_method(xs_val o, const char *type, const char *m, xs_val *a, int n, xs_val *r);\n");
+    add_part("core", "xs_chan_method",
+      "static int xs_chan_method(xs_val o, int id, xs_val *a, int n, xs_val *r);\n");
+    add_part("core", "xs_re_method",
+      "static int xs_re_method(xs_val o, int id, xs_val *a, int n, xs_val *r);\n");
+    add_part("core", "xs_sig_method",
+      "static int xs_sig_method(xs_val o, int id, xs_val *a, int n, xs_val *r);\n");
+    add_part("core", "xs_now",
+      "static double xs_now(void);\n");
+    add_part("core", "xs_call_self",
       "/* calls f for o.name(a...), with o (or what a `super` stands for) in\n"
       "   front when f takes self */\n"
       "static xs_val xs_call_self(xs_val o, xs_val f, xs_val *a, int n, int as_is) {\n"
@@ -2372,26 +2391,26 @@ const CRuntimePart g_c_runtime[] = {
       "    t[0] = me && f.tag == XT_FN ? *me : o;\n"
       "    if (n) memcpy(t + 1, a, (size_t)n * sizeof(xs_val));\n"
       "    return xs_call(f, t, n + 1);\n"
-      "}\n" },
-    { "core", "xs_no_method",
+      "}\n");
+    add_part("core", "xs_no_method",
       "static xs_val xs_no_method(xs_val o, const char *name) {\n"
       "    char label[160];\n"
       "    snprintf(label, sizeof label, \"no method '%s' on type '%s'\", name, xs_tstr(o));\n"
       "    return xs_fail(label, \"value of type '%s' has no method '%s'\", xs_tstr(o), name);\n"
-      "}\n" },
-    { "core", "xs_find_method",
+      "}\n");
+    add_part("core", "xs_find_method",
       "static xs_val *xs_find_method(xs_val o, const char *s, uint32_t h) {\n"
       "    xs_val *f = xs_geth(o.m, s, h), *t;\n"
       "    if (!f && (t = xs_get(o.m, \"__methods\")) && t->tag == XT_MAP) f = xs_geth(t->m, s, h);\n"
       "    if (!f && (t = xs_get(o.m, \"__impl__\")) && t->tag == XT_MAP) f = xs_geth(t->m, s, h);\n"
       "    return f;\n"
-      "}\n" },
-    { "core", "xs_is_module_call",
+      "}\n");
+    add_part("core", "xs_is_module_call",
       "static int xs_is_module_call(xs_val o) {\n"
       "    if (o.tag == XT_MOD) return !xs_get(o.m, \"_chan_id\");\n"
       "    return !o.m->proto && !xs_get(o.m, \"__type\") && !xs_get(o.m, \"__methods\") && !xs_get(o.m, \"__fields\") && !xs_get(o.m, \"__self\");\n"
-      "}\n" },
-    { "core", "xs_mcall",
+      "}\n");
+    add_part("core", "xs_mcall",
       "static xs_val xs_mcall(xs_val o, xs_key *k, xs_val *a, int n) {\n"
       "    xs_val r;\n"
       "    if (o.tag == XT_ARR && xs_arr_method(o, k->id, a, n, &r)) return r;\n"
@@ -2479,13 +2498,13 @@ const CRuntimePart g_c_runtime[] = {
       "    n++;\n"
       "    if (!p->rest && n > p->arity) n = p->arity;\n"
       "    return xs_call(*k->pre, t, n);\n"
-      "}\n" },
-    { "core", "XS_A",
+      "}\n");
+    add_part("core", "XS_A",
       "/* ---- builtin functions ---- */\n"
-      "#define XS_A(i) (n > (i) ? a[i] : XS_NULL)\n" },
-    { "core", "XS_FN",
-      "#define XS_FN(name) static XS_UNUSED xs_val name(xs_val *a, int n)\n" },
-    { "core", "xs_now",
+      "#define XS_A(i) (n > (i) ? a[i] : XS_NULL)\n");
+    add_part("core", "XS_FN",
+      "#define XS_FN(name) static XS_UNUSED xs_val name(xs_val *a, int n)\n");
+    add_part("core", "xs_now",
       "static double xs_now(void) {\n"
       "#if defined(_WIN32)\n"
       "    FILETIME f;\n"
@@ -2496,8 +2515,8 @@ const CRuntimePart g_c_runtime[] = {
       "    clock_gettime(CLOCK_REALTIME, &t);\n"
       "    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;\n"
       "#endif\n"
-      "}\n" },
-    { "core", "xs_out",
+      "}\n");
+    add_part("core", "xs_out",
       "static void xs_out(FILE *f, xs_val *a, int n, int own) {\n"
       "    for (int i = 0; i < n; i++) {\n"
       "        char *s = own ? xs_text(a[i]) : xs_show(a[i]);\n"
@@ -2505,30 +2524,30 @@ const CRuntimePart g_c_runtime[] = {
       "        if (i) fputc(' ', f);\n"
       "        fputs(s, f);\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_b_println",
-      "XS_FN(xs_b_println) { xs_out(stdout, a, n, 1); if (!xs_err) putchar('\\n'); return XS_NULL; }\n" },
-    { "core", "xs_b_print",
-      "XS_FN(xs_b_print) { xs_out(stdout, a, n, 1); return XS_NULL; }\n" },
-    { "core", "xs_b_print_no_nl",
-      "XS_FN(xs_b_print_no_nl) { xs_out(stdout, a, n, 0); fflush(stdout); return XS_NULL; }\n" },
-    { "core", "xs_b_eprint",
-      "XS_FN(xs_b_eprint) { fflush(stdout); xs_out(stderr, a, n, 0); return XS_NULL; }\n" },
-    { "core", "xs_b_eprintln",
-      "XS_FN(xs_b_eprintln) { fflush(stdout); xs_out(stderr, a, n, 0); fputc('\\n', stderr); return XS_NULL; }\n" },
-    { "core", "xs_b_pprint",
-      "XS_FN(xs_b_pprint) { puts(n ? xs_show(a[0]) : \"null\"); return XS_NULL; }\n" },
-    { "core", "xs_b_clear",
-      "XS_FN(xs_b_clear) { (void)a; (void)n; fputs(\"\\033[2J\\033[H\", stdout); fflush(stdout); return XS_NULL; }\n" },
-    { "core", "xs_b_len",
+      "}\n");
+    add_part("core", "xs_b_println",
+      "XS_FN(xs_b_println) { xs_out(stdout, a, n, 1); if (!xs_err) putchar('\\n'); return XS_NULL; }\n");
+    add_part("core", "xs_b_print",
+      "XS_FN(xs_b_print) { xs_out(stdout, a, n, 1); return XS_NULL; }\n");
+    add_part("core", "xs_b_print_no_nl",
+      "XS_FN(xs_b_print_no_nl) { xs_out(stdout, a, n, 0); fflush(stdout); return XS_NULL; }\n");
+    add_part("core", "xs_b_eprint",
+      "XS_FN(xs_b_eprint) { fflush(stdout); xs_out(stderr, a, n, 0); return XS_NULL; }\n");
+    add_part("core", "xs_b_eprintln",
+      "XS_FN(xs_b_eprintln) { fflush(stdout); xs_out(stderr, a, n, 0); fputc('\\n', stderr); return XS_NULL; }\n");
+    add_part("core", "xs_b_pprint",
+      "XS_FN(xs_b_pprint) { puts(n ? xs_show(a[0]) : \"null\"); return XS_NULL; }\n");
+    add_part("core", "xs_b_clear",
+      "XS_FN(xs_b_clear) { (void)a; (void)n; fputs(\"\\033[2J\\033[H\", stdout); fflush(stdout); return XS_NULL; }\n");
+    add_part("core", "xs_b_len",
       "XS_FN(xs_b_len) {\n"
       "    xs_val v = XS_A(0);\n"
       "    return XS_INT(v.tag == XT_ARR || v.tag == XT_TUP ? v.a->n : v.tag == XT_MAP || v.tag == XT_MOD ? v.m->len : v.tag == XT_STR ? xs_u8len(v.s)\n"
       "                  : v.tag == XT_RANGE ? (v.r->b - v.r->a + v.r->incl > 0 ? v.r->b - v.r->a + v.r->incl : 0) : 0);\n"
-      "}\n" },
-    { "core", "xs_b_str",
-      "XS_FN(xs_b_str) { return n ? XS_STR(xs_text(a[0])) : XS_STR(\"\"); }\n" },
-    { "core", "xs_b_repr",
+      "}\n");
+    add_part("core", "xs_b_str",
+      "XS_FN(xs_b_str) { return n ? XS_STR(xs_text(a[0])) : XS_STR(\"\"); }\n");
+    add_part("core", "xs_b_repr",
       "XS_FN(xs_b_repr) {\n"
       "    if (!n) return XS_STR(\"\");\n"
       "    if (a[0].tag == XT_MAP && xs_get(a[0].m, \"__type\")) {\n"
@@ -2536,8 +2555,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (f && xs_isfn(*f)) { xs_val r = xs_call(*f, a, 1); if (r.tag == XT_STR) return r; }\n"
       "    }\n"
       "    return XS_STR(xs_show(a[0]));\n"
-      "}\n" },
-    { "core", "xs_b_int",
+      "}\n");
+    add_part("core", "xs_b_int",
       "XS_FN(xs_b_int) {\n"
       "    xs_val v = XS_A(0), r = XS_NULL;\n"
       "    if (!n) return XS_INT(0);\n"
@@ -2554,8 +2573,8 @@ const CRuntimePart g_c_runtime[] = {
       "    case 2: return xs_fail(\"ValueError\", \"int(): invalid literal: '%s'\", v.s);\n"
       "    default: return xs_fail(\"ValueError\", \"int(): trailing characters in '%s'\", v.s);\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_b_float",
+      "}\n");
+    add_part("core", "xs_b_float",
       "XS_FN(xs_b_float) {\n"
       "    xs_val v = XS_A(0);\n"
       "    if (!n) return XS_FLOAT(0.0);\n"
@@ -2570,12 +2589,12 @@ const CRuntimePart g_c_runtime[] = {
       "    while (*e == ' ' || *e == '\\t') e++;\n"
       "    if (*e) return xs_fail(\"ValueError\", \"float(): trailing characters in '%s'\", v.s);\n"
       "    return XS_FLOAT(d);\n"
-      "}\n" },
-    { "core", "xs_b_bool",
-      "XS_FN(xs_b_bool) { return XS_BOOL(n && xs_truthy(a[0])); }\n" },
-    { "core", "xs_b_type",
-      "XS_FN(xs_b_type) { return xs_str(n ? xs_typename(a[0]) : \"null\"); }\n" },
-    { "core", "xs_b_range",
+      "}\n");
+    add_part("core", "xs_b_bool",
+      "XS_FN(xs_b_bool) { return XS_BOOL(n && xs_truthy(a[0])); }\n");
+    add_part("core", "xs_b_type",
+      "XS_FN(xs_b_type) { return xs_str(n ? xs_typename(a[0]) : \"null\"); }\n");
+    add_part("core", "xs_b_range",
       "XS_FN(xs_b_range) {\n"
       "    int64_t s = 0, e = 0, st = 1;\n"
       "    if (!n) return xs_arr_new(0);\n"
@@ -2584,57 +2603,57 @@ const CRuntimePart g_c_runtime[] = {
       "    if (n > 2 && a[2].tag == XT_INT) st = a[2].i;\n"
       "    if (!st) { fprintf(stderr, \"range: step cannot be zero\\n\"); return xs_range(0, 0, 0, 1); }\n"
       "    return xs_range(s, e, 0, st);\n"
-      "}\n" },
-    { "core", "xs_b_abs",
-      "XS_FN(xs_b_abs) { xs_val r; return !n ? XS_INT(0) : xs_is_num(a[0]) && xs_num_method(a[0], XM_abs, a, 0, &r) ? r : a[0]; }\n" },
-    { "core", "xs_minmax",
+      "}\n");
+    add_part("core", "xs_b_abs",
+      "XS_FN(xs_b_abs) { xs_val r; return !n ? XS_INT(0) : xs_is_num(a[0]) && xs_num_method(a[0], XM_abs, a, 0, &r) ? r : a[0]; }\n");
+    add_part("core", "xs_minmax",
       "static xs_val xs_minmax(xs_val *a, int n, int sign) {\n"
       "    if (n == 1 && a[0].tag == XT_ARR) { n = a[0].a->n; a = a[0].a->v; }\n"
       "    if (!n) return XS_NULL;\n"
       "    xs_val m = a[0];\n"
       "    for (int i = 1; i < n; i++) if (xs_cmp(a[i], m) * sign > 0) m = a[i];\n"
       "    return m;\n"
-      "}\n" },
-    { "core", "xs_b_min",
-      "XS_FN(xs_b_min) { return xs_minmax(a, n, -1); }\n" },
-    { "core", "xs_b_max",
-      "XS_FN(xs_b_max) { return xs_minmax(a, n, 1); }\n" },
-    { "core", "xs_f0",
-      "static double xs_f0(xs_val *a, int n) { return n ? xs_d(a[0]) : 0.0; }\n" },
-    { "core", "XS_MATH1",
-      "#define XS_MATH1(name, fn) XS_FN(name) { return XS_FLOAT(n ? fn(xs_d(a[0])) : 0.0); }\n" },
-    { "core", "xs_b_sqrt",
-      "XS_MATH1(xs_b_sqrt, sqrt)\n" },
-    { "core", "xs_b_sin",
-      "XS_MATH1(xs_b_sin, sin)\n" },
-    { "core", "xs_b_cos",
-      "XS_MATH1(xs_b_cos, cos)\n" },
-    { "core", "xs_b_tan",
-      "XS_MATH1(xs_b_tan, tan)\n" },
-    { "core", "xs_b_pow",
-      "XS_FN(xs_b_pow) { return XS_FLOAT(n < 2 ? 0.0 : pow(xs_d(a[0]), xs_d(a[1]))); }\n" },
-    { "core", "xs_b_log",
-      "XS_FN(xs_b_log) { return XS_FLOAT(!n ? 0.0 : n > 1 ? log(xs_f0(a, n)) / log(xs_d(a[1])) : log(xs_f0(a, n))); }\n" },
-    { "core", "xs_whole",
+      "}\n");
+    add_part("core", "xs_b_min",
+      "XS_FN(xs_b_min) { return xs_minmax(a, n, -1); }\n");
+    add_part("core", "xs_b_max",
+      "XS_FN(xs_b_max) { return xs_minmax(a, n, 1); }\n");
+    add_part("core", "xs_f0",
+      "static double xs_f0(xs_val *a, int n) { return n ? xs_d(a[0]) : 0.0; }\n");
+    add_part("core", "XS_MATH1",
+      "#define XS_MATH1(name, fn) XS_FN(name) { return XS_FLOAT(n ? fn(xs_d(a[0])) : 0.0); }\n");
+    add_part("core", "xs_b_sqrt",
+      "XS_MATH1(xs_b_sqrt, sqrt)\n");
+    add_part("core", "xs_b_sin",
+      "XS_MATH1(xs_b_sin, sin)\n");
+    add_part("core", "xs_b_cos",
+      "XS_MATH1(xs_b_cos, cos)\n");
+    add_part("core", "xs_b_tan",
+      "XS_MATH1(xs_b_tan, tan)\n");
+    add_part("core", "xs_b_pow",
+      "XS_FN(xs_b_pow) { return XS_FLOAT(n < 2 ? 0.0 : pow(xs_d(a[0]), xs_d(a[1]))); }\n");
+    add_part("core", "xs_b_log",
+      "XS_FN(xs_b_log) { return XS_FLOAT(!n ? 0.0 : n > 1 ? log(xs_f0(a, n)) / log(xs_d(a[1])) : log(xs_f0(a, n))); }\n");
+    add_part("core", "xs_whole",
       "static xs_val xs_whole(xs_val *a, int n, int id, const char *name) {\n"
       "    xs_val r;\n"
       "    if (!n) return XS_INT(0);\n"
       "    if (!xs_is_num(a[0])) return xs_fail(\"TypeError\", \"%s(): expected a number\", name);\n"
       "    xs_num_method(a[0], id, a + 1, n - 1, &r);\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_b_floor",
-      "XS_FN(xs_b_floor) { return xs_whole(a, n, XM_floor, \"floor\"); }\n" },
-    { "core", "xs_b_ceil",
-      "XS_FN(xs_b_ceil) { return xs_whole(a, n, XM_ceil, \"ceil\"); }\n" },
-    { "core", "xs_b_round",
-      "XS_FN(xs_b_round) { return xs_whole(a, n, XM_round, \"round\"); }\n" },
-    { "core", "xs_b_assert",
+      "}\n");
+    add_part("core", "xs_b_floor",
+      "XS_FN(xs_b_floor) { return xs_whole(a, n, XM_floor, \"floor\"); }\n");
+    add_part("core", "xs_b_ceil",
+      "XS_FN(xs_b_ceil) { return xs_whole(a, n, XM_ceil, \"ceil\"); }\n");
+    add_part("core", "xs_b_round",
+      "XS_FN(xs_b_round) { return xs_whole(a, n, XM_round, \"round\"); }\n");
+    add_part("core", "xs_b_assert",
       "XS_FN(xs_b_assert) {\n"
       "    if (n && xs_truthy(a[0])) return XS_NULL;\n"
       "    return xs_fail(\"AssertionError\", \"%s\", n > 1 && a[1].tag == XT_STR ? a[1].s : \"assertion failed\");\n"
-      "}\n" },
-    { "core", "xs_b_assert_eq",
+      "}\n");
+    add_part("core", "xs_b_assert_eq",
       "XS_FN(xs_b_assert_eq) {\n"
       "    if (n < 2) { fprintf(stderr, \"xs: assert_eq requires 2 arguments\\n\"); exit(1); }\n"
       "    if (xs_eq(a[0], a[1])) return XS_NULL;\n"
@@ -2645,23 +2664,23 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    const char *m = n > 2 && a[2].tag == XT_STR ? a[2].s : \"\";\n"
       "    return xs_fail(\"AssertionError\", \"assertion failed: assert_eq(%s, %s)%s%s\", xs_show(a[0]), xs_show(a[1]), m[0] ? \": \" : \"\", m);\n"
-      "}\n" },
-    { "core", "xs_quit",
+      "}\n");
+    add_part("core", "xs_quit",
       "static xs_val xs_quit(const char *what, const char *msg) {\n"
       "    fflush(stdout);\n"
       "    fprintf(stderr, \"xs: %s%s\\n\", what, msg);\n"
       "    exit(1);\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "core", "xs_b_panic",
-      "XS_FN(xs_b_panic) { return xs_quit(\"panic: \", n && a[0].tag == XT_STR ? a[0].s : \"panic\"); }\n" },
-    { "core", "xs_b_todo",
-      "XS_FN(xs_b_todo) { return xs_quit(\"TODO: \", n && a[0].tag == XT_STR ? a[0].s : \"not yet implemented\"); }\n" },
-    { "core", "xs_b_unreachable",
-      "XS_FN(xs_b_unreachable) { (void)a; (void)n; return xs_quit(\"Reached unreachable code\", \"\"); }\n" },
-    { "core", "xs_b_exit",
-      "XS_FN(xs_b_exit) { exit(n && a[0].tag == XT_INT ? (int)a[0].i : 0); return XS_NULL; }\n" },
-    { "core", "xs_readline",
+      "}\n");
+    add_part("core", "xs_b_panic",
+      "XS_FN(xs_b_panic) { return xs_quit(\"panic: \", n && a[0].tag == XT_STR ? a[0].s : \"panic\"); }\n");
+    add_part("core", "xs_b_todo",
+      "XS_FN(xs_b_todo) { return xs_quit(\"TODO: \", n && a[0].tag == XT_STR ? a[0].s : \"not yet implemented\"); }\n");
+    add_part("core", "xs_b_unreachable",
+      "XS_FN(xs_b_unreachable) { (void)a; (void)n; return xs_quit(\"Reached unreachable code\", \"\"); }\n");
+    add_part("core", "xs_b_exit",
+      "XS_FN(xs_b_exit) { exit(n && a[0].tag == XT_INT ? (int)a[0].i : 0); return XS_NULL; }\n");
+    add_part("core", "xs_readline",
       "static char *xs_readline(FILE *f) {\n"
       "    xs_sb b = {0};\n"
       "    int c, any = 0;\n"
@@ -2669,39 +2688,39 @@ const CRuntimePart g_c_runtime[] = {
       "    if (!any) return NULL;\n"
       "    if (b.n && b.s[b.n - 1] == '\\r') b.s[--b.n] = 0;\n"
       "    return xs_sbz(&b);\n"
-      "}\n" },
-    { "core", "xs_b_input",
+      "}\n");
+    add_part("core", "xs_b_input",
       "XS_FN(xs_b_input) {\n"
       "    if (n && a[0].tag == XT_STR) fputs(a[0].s, stdout);\n"
       "    fflush(stdout);\n"
       "    char *s = xs_readline(stdin);\n"
       "    return s ? XS_STR(s) : XS_NULL;\n"
-      "}\n" },
-    { "core", "xs_b_contains",
+      "}\n");
+    add_part("core", "xs_b_contains",
       "XS_FN(xs_b_contains) {\n"
       "    xs_val c = XS_A(0), x = XS_A(1);\n"
       "    if (n < 2) return XS_BOOL(0);\n"
       "    if (c.tag == XT_MAP) return XS_BOOL(x.tag == XT_STR && xs_get(c.m, x.s));\n"
       "    return XS_BOOL((c.tag == XT_ARR || c.tag == XT_TUP || c.tag == XT_STR) && xs_in(x, c));\n"
-      "}\n" },
-    { "core", "xs_seq",
-      "static int xs_seq(xs_val *a, int n) { return n > 0 && (a[0].tag == XT_ARR || a[0].tag == XT_TUP); }\n" },
-    { "core", "xs_b_sorted",
-      "XS_FN(xs_b_sorted) { xs_val r = xs_seq(a, n) ? xs_arr_of(XT_ARR, a[0].a->v, a[0].a->n) : xs_arr_new(0); xs_sort(r.a, XS_NULL); return r; }\n" },
-    { "core", "xs_b_reversed",
-      "XS_FN(xs_b_reversed) { xs_val r = xs_arr_new(0); if (xs_seq(a, n)) for (int i = a[0].a->n - 1; i >= 0; i--) xs_push(r.a, a[0].a->v[i]); return r; }\n" },
-    { "core", "xs_b_enumerate",
-      "XS_FN(xs_b_enumerate) { xs_val r = xs_arr_new(0); if (xs_seq(a, n)) xs_arr_method(a[0], XM_enumerate, a, 0, &r); return r; }\n" },
-    { "core", "xs_b_zip",
+      "}\n");
+    add_part("core", "xs_seq",
+      "static int xs_seq(xs_val *a, int n) { return n > 0 && (a[0].tag == XT_ARR || a[0].tag == XT_TUP); }\n");
+    add_part("core", "xs_b_sorted",
+      "XS_FN(xs_b_sorted) { xs_val r = xs_seq(a, n) ? xs_arr_of(XT_ARR, a[0].a->v, a[0].a->n) : xs_arr_new(0); xs_sort(r.a, XS_NULL); return r; }\n");
+    add_part("core", "xs_b_reversed",
+      "XS_FN(xs_b_reversed) { xs_val r = xs_arr_new(0); if (xs_seq(a, n)) for (int i = a[0].a->n - 1; i >= 0; i--) xs_push(r.a, a[0].a->v[i]); return r; }\n");
+    add_part("core", "xs_b_enumerate",
+      "XS_FN(xs_b_enumerate) { xs_val r = xs_arr_new(0); if (xs_seq(a, n)) xs_arr_method(a[0], XM_enumerate, a, 0, &r); return r; }\n");
+    add_part("core", "xs_b_zip",
       "XS_FN(xs_b_zip) {\n"
       "    xs_val r = xs_arr_new(0);\n"
       "    if (n > 1 && xs_seq(a, n) && xs_seq(a + 1, 1))\n"
       "        for (int i = 0; i < a[0].a->n && i < a[1].a->n; i++) xs_push(r.a, xs_pair(a[0].a->v[i], a[1].a->v[i]));\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_b_sum",
-      "XS_FN(xs_b_sum) { return xs_seq(a, n) ? xs_sum_of(a[0].a) : XS_INT(0); }\n" },
-    { "core", "xs_fn_seq",
+      "}\n");
+    add_part("core", "xs_b_sum",
+      "XS_FN(xs_b_sum) { return xs_seq(a, n) ? xs_sum_of(a[0].a) : XS_INT(0); }\n");
+    add_part("core", "xs_fn_seq",
       "/* map(xs, f) and map(f, xs) */\n"
       "static int xs_fn_seq(xs_val *a, int n, xs_val *f, xs_val *c) {\n"
       "    if (n < 2) return 0;\n"
@@ -2709,19 +2728,19 @@ const CRuntimePart g_c_runtime[] = {
       "    if (k < 0) return 0;\n"
       "    *c = a[k]; *f = a[1 - k];\n"
       "    return 1;\n"
-      "}\n" },
-    { "core", "xs_b_map",
-      "XS_FN(xs_b_map) { xs_val f, c, r; return xs_fn_seq(a, n, &f, &c) && xs_arr_method(c, XM_map, &f, 1, &r) ? r : xs_arr_new(0); }\n" },
-    { "core", "xs_b_filter",
-      "XS_FN(xs_b_filter) { xs_val f, c, r; return xs_fn_seq(a, n, &f, &c) && xs_arr_method(c, XM_filter, &f, 1, &r) ? r : xs_arr_new(0); }\n" },
-    { "core", "xs_b_reduce",
+      "}\n");
+    add_part("core", "xs_b_map",
+      "XS_FN(xs_b_map) { xs_val f, c, r; return xs_fn_seq(a, n, &f, &c) && xs_arr_method(c, XM_map, &f, 1, &r) ? r : xs_arr_new(0); }\n");
+    add_part("core", "xs_b_filter",
+      "XS_FN(xs_b_filter) { xs_val f, c, r; return xs_fn_seq(a, n, &f, &c) && xs_arr_method(c, XM_filter, &f, 1, &r) ? r : xs_arr_new(0); }\n");
+    add_part("core", "xs_b_reduce",
       "XS_FN(xs_b_reduce) {\n"
       "    xs_val f, c, r;\n"
       "    if (!xs_fn_seq(a, n, &f, &c)) return XS_NULL;\n"
       "    xs_arr_method(c, XM_reduce, (xs_val[]){f, XS_A(2)}, n > 2 ? 2 : 1, &r);\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_map_list",
+      "}\n");
+    add_part("core", "xs_map_list",
       "/* these three go by where the keys landed, not when they were added */\n"
       "static xs_val xs_map_list(xs_val *a, int n, int what) {\n"
       "    xs_val r = xs_arr_new(0);\n"
@@ -2732,78 +2751,78 @@ const CRuntimePart g_c_runtime[] = {
       "                xs_push(r.a, what == 0 ? k : what == 1 ? a[0].m->v[i] : xs_pair(k, a[0].m->v[i]));\n"
       "            }\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_b_keys",
-      "XS_FN(xs_b_keys) { return xs_map_list(a, n, 0); }\n" },
-    { "core", "xs_b_values",
-      "XS_FN(xs_b_values) { return xs_map_list(a, n, 1); }\n" },
-    { "core", "xs_b_entries",
-      "XS_FN(xs_b_entries) { return xs_map_list(a, n, 2); }\n" },
-    { "core", "xs_b_chars",
-      "XS_FN(xs_b_chars) { return n && a[0].tag == XT_STR ? xs_split(a[0].s, \"\") : xs_arr_new(0); }\n" },
-    { "core", "xs_b_flatten",
-      "XS_FN(xs_b_flatten) { xs_val r = xs_arr_new(0); if (n && a[0].tag == XT_ARR) xs_arr_method(a[0], XM_flat, a, 0, &r); return r; }\n" },
-    { "core", "xs_b_is_null",
-      "XS_FN(xs_b_is_null) { return XS_BOOL(n && a[0].tag == XT_NULL); }\n" },
-    { "core", "xs_b_copy",
-      "XS_FN(xs_b_copy) { return n ? xs_copy(a[0]) : XS_NULL; }\n" },
-    { "core", "xs_b_Ok",
-      "XS_FN(xs_b_Ok) { return xs_mkres(\"Ok\", XS_A(0)); }\n" },
-    { "core", "xs_b_Err",
-      "XS_FN(xs_b_Err) { return xs_mkres(\"Err\", XS_A(0)); }\n" },
-    { "core", "xs_b_Some",
-      "XS_FN(xs_b_Some) { return xs_mkres(\"Some\", XS_A(0)); }\n" },
-    { "core", "xs_b_None",
-      "XS_FN(xs_b_None) { (void)a; (void)n; return XS_NULL; }\n" },
-    { "core", "xs_b___xs_try_is_err",
-      "XS_FN(xs_b___xs_try_is_err) { return XS_BOOL(n && xs_res_is_err(a[0])); }\n" },
-    { "core", "xs_b___xs_try_unwrap",
-      "XS_FN(xs_b___xs_try_unwrap) { return n ? xs_res_unwrap(a[0]) : XS_NULL; }\n" },
-    { "core", "xs_b_vec",
-      "XS_FN(xs_b_vec) { return xs_arr_of(XT_ARR, a, n); }\n" },
-    { "core", "xs_b_is_int",
-      "XS_FN(xs_b_is_int) { return XS_BOOL(n && xs_bi_is_int(a[0])); }\n" },
-    { "core", "xs_b_is_float",
-      "XS_FN(xs_b_is_float) { return XS_BOOL(n && a[0].tag == XT_FLOAT); }\n" },
-    { "core", "xs_b_is_str",
-      "XS_FN(xs_b_is_str) { return XS_BOOL(n && a[0].tag == XT_STR); }\n" },
-    { "core", "xs_b_is_bool",
-      "XS_FN(xs_b_is_bool) { return XS_BOOL(n && a[0].tag == XT_BOOL); }\n" },
-    { "core", "xs_b_is_array",
-      "XS_FN(xs_b_is_array) { return XS_BOOL(n && a[0].tag == XT_ARR); }\n" },
-    { "core", "xs_b_is_fn",
-      "XS_FN(xs_b_is_fn) { return XS_BOOL(n && xs_isfn(a[0])); }\n" },
-    { "core", "xs_b_is_pure",
-      "XS_FN(xs_b_is_pure) { return XS_BOOL(n && a[0].tag == XT_FN && a[0].c->p->pure); }\n" },
-    { "core", "xs_b_char",
+      "}\n");
+    add_part("core", "xs_b_keys",
+      "XS_FN(xs_b_keys) { return xs_map_list(a, n, 0); }\n");
+    add_part("core", "xs_b_values",
+      "XS_FN(xs_b_values) { return xs_map_list(a, n, 1); }\n");
+    add_part("core", "xs_b_entries",
+      "XS_FN(xs_b_entries) { return xs_map_list(a, n, 2); }\n");
+    add_part("core", "xs_b_chars",
+      "XS_FN(xs_b_chars) { return n && a[0].tag == XT_STR ? xs_split(a[0].s, \"\") : xs_arr_new(0); }\n");
+    add_part("core", "xs_b_flatten",
+      "XS_FN(xs_b_flatten) { xs_val r = xs_arr_new(0); if (n && a[0].tag == XT_ARR) xs_arr_method(a[0], XM_flat, a, 0, &r); return r; }\n");
+    add_part("core", "xs_b_is_null",
+      "XS_FN(xs_b_is_null) { return XS_BOOL(n && a[0].tag == XT_NULL); }\n");
+    add_part("core", "xs_b_copy",
+      "XS_FN(xs_b_copy) { return n ? xs_copy(a[0]) : XS_NULL; }\n");
+    add_part("core", "xs_b_Ok",
+      "XS_FN(xs_b_Ok) { return xs_mkres(\"Ok\", XS_A(0)); }\n");
+    add_part("core", "xs_b_Err",
+      "XS_FN(xs_b_Err) { return xs_mkres(\"Err\", XS_A(0)); }\n");
+    add_part("core", "xs_b_Some",
+      "XS_FN(xs_b_Some) { return xs_mkres(\"Some\", XS_A(0)); }\n");
+    add_part("core", "xs_b_None",
+      "XS_FN(xs_b_None) { (void)a; (void)n; return XS_NULL; }\n");
+    add_part("core", "xs_b___xs_try_is_err",
+      "XS_FN(xs_b___xs_try_is_err) { return XS_BOOL(n && xs_res_is_err(a[0])); }\n");
+    add_part("core", "xs_b___xs_try_unwrap",
+      "XS_FN(xs_b___xs_try_unwrap) { return n ? xs_res_unwrap(a[0]) : XS_NULL; }\n");
+    add_part("core", "xs_b_vec",
+      "XS_FN(xs_b_vec) { return xs_arr_of(XT_ARR, a, n); }\n");
+    add_part("core", "xs_b_is_int",
+      "XS_FN(xs_b_is_int) { return XS_BOOL(n && xs_bi_is_int(a[0])); }\n");
+    add_part("core", "xs_b_is_float",
+      "XS_FN(xs_b_is_float) { return XS_BOOL(n && a[0].tag == XT_FLOAT); }\n");
+    add_part("core", "xs_b_is_str",
+      "XS_FN(xs_b_is_str) { return XS_BOOL(n && a[0].tag == XT_STR); }\n");
+    add_part("core", "xs_b_is_bool",
+      "XS_FN(xs_b_is_bool) { return XS_BOOL(n && a[0].tag == XT_BOOL); }\n");
+    add_part("core", "xs_b_is_array",
+      "XS_FN(xs_b_is_array) { return XS_BOOL(n && a[0].tag == XT_ARR); }\n");
+    add_part("core", "xs_b_is_fn",
+      "XS_FN(xs_b_is_fn) { return XS_BOOL(n && xs_isfn(a[0])); }\n");
+    add_part("core", "xs_b_is_pure",
+      "XS_FN(xs_b_is_pure) { return XS_BOOL(n && a[0].tag == XT_FN && a[0].c->p->pure); }\n");
+    add_part("core", "xs_b_char",
       "XS_FN(xs_b_char) {\n"
       "    char c = !n ? 0 : a[0].tag == XT_INT ? (char)a[0].i : a[0].tag == XT_STR ? a[0].s[0] : 0;\n"
       "    return xs_strn(&c, c != 0);\n"
-      "}\n" },
-    { "core", "xs_b_ord",
-      "XS_FN(xs_b_ord) { return !n ? XS_INT(0) : a[0].tag == XT_STR ? XS_INT((unsigned char)a[0].s[0]) : a[0].tag == XT_INT ? a[0] : XS_INT(0); }\n" },
-    { "core", "xs_b_bytes",
-      "XS_FN(xs_b_bytes) { xs_val r; return n && a[0].tag == XT_STR && xs_str_method(a[0], XM_bytes, a, 0, &r) ? r : xs_arr_new(0); }\n" },
-    { "core", "xs_b___xs_b2s",
+      "}\n");
+    add_part("core", "xs_b_ord",
+      "XS_FN(xs_b_ord) { return !n ? XS_INT(0) : a[0].tag == XT_STR ? XS_INT((unsigned char)a[0].s[0]) : a[0].tag == XT_INT ? a[0] : XS_INT(0); }\n");
+    add_part("core", "xs_b_bytes",
+      "XS_FN(xs_b_bytes) { xs_val r; return n && a[0].tag == XT_STR && xs_str_method(a[0], XM_bytes, a, 0, &r) ? r : xs_arr_new(0); }\n");
+    add_part("core", "xs_b___xs_b2s",
       "/* bytes back to a string, for the methods written in xs */\n"
       "XS_FN(xs_b___xs_b2s) {\n"
       "    xs_sb b = {0};\n"
       "    if (xs_seq(a, n)) for (int i = 0; i < a[0].a->n; i++) xs_sbc(&b, (char)a[0].a->v[i].i);\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "core", "xs_b___xs_bits2f",
-      "XS_FN(xs_b___xs_bits2f) { union { int64_t i; double f; } u = { .i = n ? a[0].i : 0 }; return XS_FLOAT(u.f); }\n" },
-    { "core", "xs_b___xs_f2bits",
-      "XS_FN(xs_b___xs_f2bits) { union { double f; int64_t i; } u = { .f = n ? xs_d(a[0]) : 0.0 }; return XS_INT(u.i); }\n" },
-    { "core", "xs_b___array_repeat",
+      "}\n");
+    add_part("core", "xs_b___xs_bits2f",
+      "XS_FN(xs_b___xs_bits2f) { union { int64_t i; double f; } u = { .i = n ? a[0].i : 0 }; return XS_FLOAT(u.f); }\n");
+    add_part("core", "xs_b___xs_f2bits",
+      "XS_FN(xs_b___xs_f2bits) { union { double f; int64_t i; } u = { .f = n ? xs_d(a[0]) : 0.0 }; return XS_INT(u.i); }\n");
+    add_part("core", "xs_b___array_repeat",
       "XS_FN(xs_b___array_repeat) {\n"
       "    xs_val r = xs_arr_new(0);\n"
       "    if (n < 2) return r;\n"
       "    if (a[1].tag != XT_INT || a[1].i < 0) return xs_fail(\"TypeError\", \"array repeat count must be a non-negative int\");\n"
       "    for (int64_t i = 0; i < a[1].i; i++) xs_push(r.a, a[0]);\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_b___super_of",
+      "}\n");
+    add_part("core", "xs_b___super_of",
       "/* super: the methods of the base the calling method's class names */\n"
       "XS_FN(xs_b___super_of) {\n"
       "    if (n < 2 || a[0].tag != XT_MAP) return XS_NULL;\n"
@@ -2815,19 +2834,19 @@ const CRuntimePart g_c_runtime[] = {
       "    s.m->proto = m && m->tag == XT_MAP ? m->m : NULL;\n"
       "    xs_set(s.m, \"__self\", a[0]);\n"
       "    return s;\n"
-      "}\n" },
-    { "core", "xs_b___xs_call_with_array",
-      "XS_FN(xs_b___xs_call_with_array) { return n < 2 ? XS_NULL : xs_seq(a + 1, 1) ? xs_call(a[0], a[1].a->v, a[1].a->n) : xs_call(a[0], NULL, 0); }\n" },
-    { "core", "xs_b___xs_eff_arg",
+      "}\n");
+    add_part("core", "xs_b___xs_call_with_array",
+      "XS_FN(xs_b___xs_call_with_array) { return n < 2 ? XS_NULL : xs_seq(a + 1, 1) ? xs_call(a[0], a[1].a->v, a[1].a->n) : xs_call(a[0], NULL, 0); }\n");
+    add_part("core", "xs_b___xs_eff_arg",
       "XS_FN(xs_b___xs_eff_arg) {\n"
       "    int64_t i = n > 1 ? a[1].i : 0;\n"
       "    xs_val *all = n && a[0].tag == XT_MAP ? xs_get(a[0].m, \"__eff_args\") : NULL;\n"
       "    if (!all) return i == 0 ? XS_A(0) : XS_NULL;\n"
       "    return i < all->a->n ? all->a->v[i] : XS_NULL;\n"
-      "}\n" },
-    { "core", "xs_dynkey",
-      "static xs_key *xs_dynkey(const char *s);\n" },
-    { "core", "xs_b___xs_method_kw",
+      "}\n");
+    add_part("core", "xs_dynkey",
+      "static xs_key *xs_dynkey(const char *s);\n");
+    add_part("core", "xs_b___xs_method_kw",
       "/* obj.name(a, b: 2) as (obj, \"name\", [a], [\"b\", 2]) */\n"
       "XS_FN(xs_b___xs_method_kw) {\n"
       "    if (n < 4) return XS_NULL;\n"
@@ -2852,8 +2871,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (given) given = (given << 1) | 1;\n"
       "    }\n"
       "    return xs_call_given(*f, v, na, given ? given | (1ULL << 63) : (uint64_t)na);\n"
-      "}\n" },
-    { "core", "xs_b___xs_close",
+      "}\n");
+    add_part("core", "xs_b___xs_close",
       "/* what ends a `with` */\n"
       "XS_FN(xs_b___xs_close) {\n"
       "    xs_val *f = n && xs_is_map(a[0]) ? xs_find_method(a[0], \"close\", xs_hash(\"close\")) : NULL;\n"
@@ -2863,8 +2882,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    xs_val e = xs_arr_new(0);\n"
       "    return xs_b___xs_method_kw((xs_val[]){a[0], XS_STR(\"close\"), e, e}, 4);\n"
-      "}\n" },
-    { "core", "xs_wrap",
+      "}\n");
+    add_part("core", "xs_wrap",
       "/* ---- decorators that stand in front of a function ---- */\n"
       "static xs_val xs_wrap(const char *kind, xs_val f, const char *name) {\n"
       "    xs_val m = xs_map_new();\n"
@@ -2872,31 +2891,31 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(m.m, \"_wrap_fn\", f);\n"
       "    if (name) xs_set(m.m, \"_wrap_name\", XS_STR(name));\n"
       "    return m;\n"
-      "}\n" },
-    { "core", "xs_wrap_pure",
+      "}\n");
+    add_part("core", "xs_wrap_pure",
       "static xs_val xs_wrap_pure(const char *kind, xs_val *a, int n) {\n"
       "    const char *name = n > 1 && a[n - 1].tag == XT_STR ? a[n - 1].s : NULL;\n"
       "    if (!n) return XS_NULL;\n"
       "    if (a[0].tag != XT_FN || !a[0].c->p->pure)\n"
       "        return xs_fail(\"PurityError\", \"@%s requires a pure function; got impure '%s'\", kind, name ? name : \"<anonymous>\");\n"
       "    return xs_wrap(kind, a[0], name);\n"
-      "}\n" },
-    { "core", "xs_b___wrap_memoize",
-      "XS_FN(xs_b___wrap_memoize) { xs_val m = xs_wrap_pure(\"memoize\", a, n); if (m.tag == XT_MAP) xs_set(m.m, \"_wrap_cache\", xs_map_new()); return m; }\n" },
-    { "core", "xs_b___wrap_retry",
+      "}\n");
+    add_part("core", "xs_b___wrap_memoize",
+      "XS_FN(xs_b___wrap_memoize) { xs_val m = xs_wrap_pure(\"memoize\", a, n); if (m.tag == XT_MAP) xs_set(m.m, \"_wrap_cache\", xs_map_new()); return m; }\n");
+    add_part("core", "xs_b___wrap_retry",
       "XS_FN(xs_b___wrap_retry) {\n"
       "    xs_val m = xs_wrap_pure(\"retry\", a, n);\n"
       "    int64_t k = n > 1 && a[1].tag == XT_INT ? a[1].i : 3;\n"
       "    if (m.tag == XT_MAP) xs_set(m.m, \"_wrap_n\", XS_INT(k < 1 ? 1 : k));\n"
       "    return m;\n"
-      "}\n" },
-    { "core", "xs_b___wrap_trace",
-      "XS_FN(xs_b___wrap_trace) { return n ? xs_wrap(\"trace\", a[0], n > 1 && a[1].tag == XT_STR ? a[1].s : NULL) : XS_NULL; }\n" },
-    { "core", "xs_b___wrap_timed",
-      "XS_FN(xs_b___wrap_timed) { return n ? xs_wrap(\"timed\", a[0], n > 1 && a[1].tag == XT_STR ? a[1].s : NULL) : XS_NULL; }\n" },
-    { "core", "xs_promise_settle",
-      "static void xs_promise_settle(int64_t id, int reject, xs_val v);\n" },
-    { "core", "xs_wrapped",
+      "}\n");
+    add_part("core", "xs_b___wrap_trace",
+      "XS_FN(xs_b___wrap_trace) { return n ? xs_wrap(\"trace\", a[0], n > 1 && a[1].tag == XT_STR ? a[1].s : NULL) : XS_NULL; }\n");
+    add_part("core", "xs_b___wrap_timed",
+      "XS_FN(xs_b___wrap_timed) { return n ? xs_wrap(\"timed\", a[0], n > 1 && a[1].tag == XT_STR ? a[1].s : NULL) : XS_NULL; }\n");
+    add_part("core", "xs_promise_settle",
+      "static void xs_promise_settle(int64_t id, int reject, xs_val v);\n");
+    add_part("core", "xs_wrapped",
       "static xs_val xs_wrapped(xs_map *w, xs_val *a, int n) {\n"
       "    const char *kind = xs_sget(w, \"_wrap_kind\"), *name = xs_sget(w, \"_wrap_name\");\n"
       "    xs_val *f = xs_get(w, \"_wrap_fn\"), r;\n"
@@ -2939,8 +2958,8 @@ const CRuntimePart g_c_runtime[] = {
       "    r = xs_call(*f, a, n);\n"
       "    fprintf(stderr, \"[timed] %s: %.3f ms\\n\", name, (xs_now() - t0) * 1000.0);\n"
       "    return r;\n"
-      "}\n" },
-    { "core", "xs_radix",
+      "}\n");
+    add_part("core", "xs_radix",
       "/* ---- format specs ---- */\n"
       "static char *xs_radix(xs_val v, int base) {\n"
       "    /* digits of v's magnitude, '-' in front; v is an int of any size */\n"
@@ -2955,8 +2974,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (neg) xs_sbc(&b, '-');\n"
       "    for (size_t i = 0, j = b.n - 1; i < j; i++, j--) { char t = b.s[i]; b.s[i] = b.s[j]; b.s[j] = t; }\n"
       "    return xs_sbz(&b);\n"
-      "}\n" },
-    { "core", "xs_b___xs_fmt",
+      "}\n");
+    add_part("core", "xs_b___xs_fmt",
       "XS_FN(xs_b___xs_fmt) {\n"
       "    if (!n) return XS_STR(\"\");\n"
       "    xs_val v = a[0];\n"
@@ -3033,8 +3052,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_sbs(&b, s);\n"
       "    for (int i = left; i < pad; i++) xs_sbc(&b, fill);\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "core", "xs_spec",
+      "}\n");
+    add_part("core", "xs_spec",
       "static char *xs_spec(xs_val v, const char *s) {\n"
       "    char fill = ' ', align = 0, type = 0;\n"
       "    int zero = 0, width = 0, prec = -1;\n"
@@ -3061,8 +3080,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_sbs(&o, b);\n"
       "    for (int i = left < 0 ? 0 : left; i < pad; i++) xs_sbc(&o, pc);\n"
       "    return xs_sbz(&o);\n"
-      "}\n" },
-    { "core", "xs_b_format",
+      "}\n");
+    add_part("core", "xs_b_format",
       "XS_FN(xs_b_format) {\n"
       "    xs_sb b = {0};\n"
       "    int next = 1;\n"
@@ -3081,8 +3100,8 @@ const CRuntimePart g_c_runtime[] = {
       "        p = q + 1;\n"
       "    }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "core", "xs_b___xs_libm",
+      "}\n");
+    add_part("core", "xs_b___xs_libm",
       "/* a function of the C library by name, for what's written in xs */\n"
       "XS_FN(xs_b___xs_libm) {\n"
       "    static const struct { const char *n; double (*f)(double); } one[] = {\n"
@@ -3094,18 +3113,18 @@ const CRuntimePart g_c_runtime[] = {
       "    double x = n > 1 ? xs_d(a[1]) : 0.0, y = n > 2 ? xs_d(a[2]) : 0.0;\n"
       "    for (size_t i = 0; i < sizeof one / sizeof *one; i++) if (!strcmp(one[i].n, f)) return XS_FLOAT(one[i].f(x));\n"
       "    return XS_FLOAT(!strcmp(f, \"atan2\") ? atan2(x, y) : !strcmp(f, \"hypot\") ? hypot(x, y) : !strcmp(f, \"fmod\") ? fmod(x, y) : pow(x, y));\n"
-      "}\n" },
-    { "core", "xs_sleep",
-      "static void xs_sleep(double s);\n" },
-    { "core", "xs_coll_method",
+      "}\n");
+    add_part("core", "xs_sleep",
+      "static void xs_sleep(double s);\n");
+    add_part("core", "xs_coll_method",
       "/* what the parts that aren't needed here would do */\n"
       "#ifndef XS_WITH_COLL\n"
       "static int xs_coll_method(xs_val o, const char *type, const char *m, xs_val *a, int n, xs_val *r) {\n"
       "    (void)o; (void)type; (void)m; (void)a; (void)n; (void)r;\n"
       "    return 0;\n"
       "}\n"
-      "#endif\n" },
-    { "core", "xs_cancelled xs_chan_method xs_chan_recv xs_sleep",
+      "#endif\n");
+    add_part("core", "xs_cancelled xs_chan_method xs_chan_recv xs_sleep",
       "#ifndef XS_WITH_TASK\n"
       "static int xs_cancelled(void) { return 0; }\n"
       "static xs_val xs_chan_recv(xs_val c) { (void)c; return XS_NULL; }\n"
@@ -3119,71 +3138,71 @@ const CRuntimePart g_c_runtime[] = {
       "    nanosleep(&t, NULL);\n"
       "#endif\n"
       "}\n"
-      "#endif\n" },
-    { "core", "xs_re_method",
+      "#endif\n");
+    add_part("core", "xs_re_method",
       "#ifndef XS_WITH_RE\n"
       "static int xs_re_method(xs_val o, int id, xs_val *a, int n, xs_val *r) { (void)o; (void)id; (void)a; (void)n; (void)r; return 0; }\n"
-      "#endif\n" },
-    { "core", "xs_sig_method",
+      "#endif\n");
+    add_part("core", "xs_sig_method",
       "#ifndef XS_WITH_REACTIVE\n"
       "static int xs_sig_method(xs_val o, int id, xs_val *a, int n, xs_val *r) { (void)o; (void)id; (void)a; (void)n; (void)r; return 0; }\n"
-      "#endif\n" },
-    { "core", "xs_promise_settle",
-      "static void xs_promise_settle(int64_t id, int reject, xs_val v) { (void)id; (void)reject; (void)v; }\n" },
-    { "core", "xs_secs",
-      "static double xs_secs(xs_val v) { return v.tag == XT_DUR ? (double)v.i / 1e9 : xs_d(v); }\n" },
-    { "core", "xs_b___pause",
-      "XS_FN(xs_b___pause) { fflush(stdout); if (n) xs_sleep(xs_secs(a[0])); return XS_NULL; }\n" },
-    { "core", "XS_NAME xs_mnames",
+      "#endif\n");
+    add_part("core", "xs_promise_settle",
+      "static void xs_promise_settle(int64_t id, int reject, xs_val v) { (void)id; (void)reject; (void)v; }\n");
+    add_part("core", "xs_secs",
+      "static double xs_secs(xs_val v) { return v.tag == XT_DUR ? (double)v.i / 1e9 : xs_d(v); }\n");
+    add_part("core", "xs_b___pause",
+      "XS_FN(xs_b___pause) { fflush(stdout); if (n) xs_sleep(xs_secs(a[0])); return XS_NULL; }\n");
+    add_part("core", "XS_NAME xs_mnames",
       "/* keys for names only known while running */\n"
       "static const char *const xs_mnames[] = { \"\",\n"
       "#define XS_NAME(n) #n,\n"
       "    XS_METHODS(XS_NAME)\n"
-      "};\n" },
-    { "core", "xs_key_list",
-      "static xs_key **xs_key_list(void);\n" },
-    { "core", "xs_dynkey",
+      "};\n");
+    add_part("core", "xs_key_list",
+      "static xs_key **xs_key_list(void);\n");
+    add_part("core", "xs_dynkey",
       "static xs_key *xs_dynkey(const char *s) {\n"
       "    for (xs_key **q = xs_key_list(); *q; q++) if (!strcmp((*q)->s, s)) return *q;\n"
       "    xs_key *k = xs_alloc(sizeof *k);\n"
       "    k->s = s; k->h = xs_hash(s);\n"
       "    for (int i = 1; i < XM_END; i++) if (!strcmp(xs_mnames[i], s)) k->id = i;\n"
       "    return k;\n"
-      "}\n" },
-    { "core", "xs_glob",
+      "}\n");
+    add_part("core", "xs_glob",
       "/* the program's globals by name, for what looks types up that way */\n"
-      "typedef struct { const char *name; xs_val *v; } xs_glob;\n" },
-    { "core", "xs_glob_list",
-      "static const xs_glob *xs_glob_list(void);\n" },
-    { "core", "xs_type_slot",
+      "typedef struct { const char *name; xs_val *v; } xs_glob;\n");
+    add_part("core", "xs_glob_list",
+      "static const xs_glob *xs_glob_list(void);\n");
+    add_part("core", "xs_type_slot",
       "static xs_val *xs_type_slot(const char *name) {\n"
       "    for (const xs_glob *g = xs_glob_list(); g->name; g++) if (!strcmp(g->name, name)) return g->v;\n"
       "    return NULL;\n"
-      "}\n" },
-    { "core", "xs_b___del_global",
-      "XS_FN(xs_b___del_global) { xs_val *g = n && a[0].tag == XT_STR ? xs_type_slot(a[0].s) : NULL; if (g) *g = XS_NULL; return XS_NULL; }\n" },
-    { "core", "xs_trig",
+      "}\n");
+    add_part("core", "xs_b___del_global",
+      "XS_FN(xs_b___del_global) { xs_val *g = n && a[0].tag == XT_STR ? xs_type_slot(a[0].s) : NULL; if (g) *g = XS_NULL; return XS_NULL; }\n");
+    add_part("core", "xs_trig",
       "/* functions a decorator like @on_exit names, kept for the end */\n"
-      "typedef struct { const char *deco; xs_val fn; int once; xs_val *a; int n; } xs_trig;\n" },
-    { "core", "xs_trigs",
-      "static xs_trig *xs_trigs;\n" },
-    { "core", "xs_ntrigs",
-      "static int xs_ntrigs;\n" },
-    { "core", "xs_b___register_decorator",
+      "typedef struct { const char *deco; xs_val fn; int once; xs_val *a; int n; } xs_trig;\n");
+    add_part("core", "xs_trigs",
+      "static xs_trig *xs_trigs;\n");
+    add_part("core", "xs_ntrigs",
+      "static int xs_ntrigs;\n");
+    add_part("core", "xs_b___register_decorator",
       "XS_FN(xs_b___register_decorator) {\n"
       "    if (n < 3 || a[2].tag != XT_STR) return XS_NULL;\n"
       "    xs_trigs = xs_realloc(xs_trigs, (size_t)(xs_ntrigs + 1) * sizeof *xs_trigs);\n"
       "    xs_val k = xs_arr_of(XT_ARR, a + 3, n - 3);\n"
       "    xs_trigs[xs_ntrigs++] = (xs_trig){ a[2].s, a[0], (int)a[1].i, k.a->v, n - 3 };\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "core", "xs_b___trigger_registry_size",
-      "XS_FN(xs_b___trigger_registry_size) { (void)a; (void)n; return XS_INT(xs_ntrigs); }\n" },
-    { "core", "xs_b___trigger_registry_name",
-      "XS_FN(xs_b___trigger_registry_name) { return n && a[0].tag == XT_INT && a[0].i >= 0 && a[0].i < xs_ntrigs ? XS_STR(xs_trigs[a[0].i].deco) : XS_NULL; }\n" },
-    { "core", "xs_failed",
-      "static int xs_failed;\n" },
-    { "core", "xs_report",
+      "}\n");
+    add_part("core", "xs_b___trigger_registry_size",
+      "XS_FN(xs_b___trigger_registry_size) { (void)a; (void)n; return XS_INT(xs_ntrigs); }\n");
+    add_part("core", "xs_b___trigger_registry_name",
+      "XS_FN(xs_b___trigger_registry_name) { return n && a[0].tag == XT_INT && a[0].i >= 0 && a[0].i < xs_ntrigs ? XS_STR(xs_trigs[a[0].i].deco) : XS_NULL; }\n");
+    add_part("core", "xs_failed",
+      "static int xs_failed;\n");
+    add_part("core", "xs_report",
       "static void xs_report(const char *what) {\n"
       "    xs_val e = xs_catch();\n"
       "    const char *k = e.tag == XT_MAP ? xs_sget(e.m, \"kind\") : NULL, *m = e.tag == XT_MAP ? xs_sget(e.m, \"message\") : NULL;\n"
@@ -3191,45 +3210,45 @@ const CRuntimePart g_c_runtime[] = {
       "    if (k && m) fprintf(stderr, \"%s%s: %s\\n\", what, k, m);\n"
       "    else fprintf(stderr, \"%suncaught: %s\\n\", what, xs_show(e));\n"
       "    xs_failed = 1;\n"
-      "}\n" },
-    { "core", "xs_argc",
-      "static int xs_argc;\n" },
-    { "core", "xs_argv",
-      "static char **xs_argv;\n" },
-    { "core", "xs_setup",
+      "}\n");
+    add_part("core", "xs_argc",
+      "static int xs_argc;\n");
+    add_part("core", "xs_argv",
+      "static char **xs_argv;\n");
+    add_part("core", "xs_setup",
       "/* ---- starting and ending ---- */\n"
-      "static void xs_setup(void);\n" },
-    { "core", "xs_program",
-      "static void xs_program(void);\n" },
-    { "core", "xs_finish",
-      "static void xs_finish(void);\n" },
-    { "core", "xs_args",
+      "static void xs_setup(void);\n");
+    add_part("core", "xs_program",
+      "static void xs_program(void);\n");
+    add_part("core", "xs_finish",
+      "static void xs_finish(void);\n");
+    add_part("core", "xs_args",
       "static xs_val xs_args(void) {\n"
       "    xs_val a = xs_arr_new(0);\n"
       "    for (int i = 1; i < xs_argc; i++) xs_push(a.a, XS_STR(xs_argv[i]));\n"
       "    return a;\n"
-      "}\n" },
-    { "core", "xs_case_map",
+      "}\n");
+    add_part("core", "xs_case_map",
       "static xs_val xs_case_map(const int *p, int n) {\n"
       "    xs_val m = xs_map_new();\n"
       "    char b[16];\n"
       "    for (int i = 0; i < n; i++) { snprintf(b, sizeof b, \"%d\", p[2 * i]); xs_set(m.m, xs_sdup(b), XS_INT(p[2 * i + 1])); }\n"
       "    return m;\n"
-      "}\n" },
-    { "core", "xs_import_item",
+      "}\n");
+    add_part("core", "xs_import_item",
       "static xs_val xs_import_item(xs_val m, const char *name) {\n"
       "    xs_val *v = xs_is_map(m) ? xs_get(m.m, name) : NULL;\n"
       "    if (v || m.tag == XT_NULL) return v ? *v : XS_NULL;\n"
       "    return xs_fail(\"ImportError\", \"the module has nothing called '%s'\", name);\n"
-      "}\n" },
-    { "core", "xs_import",
+      "}\n");
+    add_part("core", "xs_import",
       "/* import of a name that isn't a standard module: one declared here, or none */\n"
       "static xs_val xs_import(xs_val m, const char *name, const char *close) {\n"
       "    if (xs_is_map(m)) return m;\n"
       "    return close ? xs_fail(\"ImportError\", \"no module named '%s'; did you mean '%s'?\", name, close)\n"
       "                 : xs_fail(\"ImportError\", \"no module named '%s'\", name);\n"
-      "}\n" },
-    { "core", "xs_fire",
+      "}\n");
+    add_part("core", "xs_fire",
       "static int xs_fire(const char *deco) {\n"
       "    for (int i = 0; i < xs_ntrigs; i++)\n"
       "        if (!strcmp(xs_trigs[i].deco, deco)) {\n"
@@ -3237,15 +3256,15 @@ const CRuntimePart g_c_runtime[] = {
       "            if (xs_err) { xs_report(\"\"); return 0; }\n"
       "        }\n"
       "    return 1;\n"
-      "}\n" },
-    { "core", "",
+      "}\n");
+    add_part("core", "",
       "/* what a trigger that isn't there at the start or the end waits for */\n"
-      "#include <signal.h>\n" },
-    { "core", "xs_got",
-      "static volatile sig_atomic_t xs_got[32];\n" },
-    { "core", "xs_on_sig",
-      "static void xs_on_sig(int s) { if (s >= 0 && s < 32) xs_got[s] = 1; signal(s, xs_on_sig); }\n" },
-    { "core", "xs_signum",
+      "#include <signal.h>\n");
+    add_part("core", "xs_got",
+      "static volatile sig_atomic_t xs_got[32];\n");
+    add_part("core", "xs_on_sig",
+      "static void xs_on_sig(int s) { if (s >= 0 && s < 32) xs_got[s] = 1; signal(s, xs_on_sig); }\n");
+    add_part("core", "xs_signum",
       "static int xs_signum(const xs_trig *t) {\n"
       "    static const struct { const char *n; int s; } sig[] = { {\"INT\", SIGINT}, {\"TERM\", SIGTERM},\n"
       "#if !defined(_WIN32)\n"
@@ -3255,8 +3274,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (t->n < 1 || t->a[0].tag != XT_STR) return -1;\n"
       "    for (size_t i = 0; i < sizeof sig / sizeof *sig; i++) if (!strcmp(sig[i].n, t->a[0].s)) return sig[i].s;\n"
       "    return -1;\n"
-      "}\n" },
-    { "core", "xs_file_stamp",
+      "}\n");
+    add_part("core", "xs_file_stamp",
       "/* when a file was last written and how long it is */\n"
       "static void xs_file_stamp(const xs_trig *t, double *when, int64_t *size) {\n"
       "    struct stat st;\n"
@@ -3267,8 +3286,8 @@ const CRuntimePart g_c_runtime[] = {
       "    *when += (double)st.st_mtim.tv_nsec / 1e9;\n"
       "#endif\n"
       "    *size = (int64_t)st.st_size;\n"
-      "}\n" },
-    { "core", "xs_cron_bits",
+      "}\n");
+    add_part("core", "xs_cron_bits",
       "/* one field of a cron line, as the values it allows */\n"
       "static uint64_t xs_cron_bits(const char *s, size_t n, int lo, int hi) {\n"
       "    uint64_t b = 0;\n"
@@ -3284,8 +3303,8 @@ const CRuntimePart g_c_runtime[] = {
       "        for (; x <= y; x += step) b |= 1ULL << x;\n"
       "    }\n"
       "    return b;\n"
-      "}\n" },
-    { "core", "xs_cron_next",
+      "}\n");
+    add_part("core", "xs_cron_next",
       "/* the next minute a cron line takes, or 0 if it isn't one */\n"
       "static double xs_cron_next(const xs_trig *t, double now) {\n"
       "    static const int lim[5][2] = { {0, 59}, {0, 23}, {1, 31}, {1, 12}, {0, 6} };\n"
@@ -3308,14 +3327,14 @@ const CRuntimePart g_c_runtime[] = {
       "        if ((f[0] >> m->tm_min & 1) && (f[1] >> m->tm_hour & 1) && (f[3] >> (m->tm_mon + 1) & 1) && (both ? dom || dow : dom && dow)) return (double)at;\n"
       "    }\n"
       "    return 0;\n"
-      "}\n" },
-    { "core", "XW_CRON XW_DELAYED XW_EVERY XW_NONE XW_SIGNAL XW_WATCH",
-      "enum { XW_NONE, XW_EVERY, XW_DELAYED, XW_CRON, XW_WATCH, XW_SIGNAL };\n" },
-    { "core", "xs_trig_gap",
+      "}\n");
+    add_part("core", "XW_CRON XW_DELAYED XW_EVERY XW_NONE XW_SIGNAL XW_WATCH",
+      "enum { XW_NONE, XW_EVERY, XW_DELAYED, XW_CRON, XW_WATCH, XW_SIGNAL };\n");
+    add_part("core", "xs_trig_gap",
       "static double xs_trig_gap(const xs_trig *t) {\n"
       "    return t->n < 1 ? 0.0 : t->a[0].tag == XT_DUR ? (double)t->a[0].i / 1e9 : xs_d(t->a[0]) / 1e3;\n"
-      "}\n" },
-    { "core", "xs_timers",
+      "}\n");
+    add_part("core", "xs_timers",
       "/* @every, @delayed, @cron, @watch and @on_signal, while there's one that\n"
       "   can still go off */\n"
       "static void xs_timers(void) {\n"
@@ -3366,14 +3385,14 @@ const CRuntimePart g_c_runtime[] = {
       "        }\n"
       "        for (int i = 0; i < 32; i++) xs_got[i] = 0;\n"
       "    }\n"
-      "}\n" },
-    { "core", "xs_signals",
+      "}\n");
+    add_part("core", "xs_signals",
       "/* a signal can come before the waiting starts */\n"
       "static void xs_signals(void) {\n"
       "    for (int i = 0; i < xs_ntrigs; i++)\n"
       "        if (!strcmp(xs_trigs[i].deco, \"on_signal\") && xs_signum(&xs_trigs[i]) >= 0) signal(xs_signum(&xs_trigs[i]), xs_on_sig);\n"
-      "}\n" },
-    { "core", "xs_run",
+      "}\n");
+    add_part("core", "xs_run",
       "static void xs_run(void) {\n"
       "    char here;\n"
       "#if defined(_WIN32)\n"
@@ -3394,12 +3413,12 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_fire(\"on_exit\");\n"
       "    xs_finish();\n"
       "    fflush(stdout);\n"
-      "}\n" },
-    { "core", "xs_run_main",
+      "}\n");
+    add_part("core", "xs_run_main",
       "#if defined(_WIN32)\n"
       "static DWORD WINAPI xs_run_main(void *p) { (void)p; xs_run(); return 0; }\n"
-      "#endif\n" },
-    { "core", "xs_start",
+      "#endif\n");
+    add_part("core", "xs_start",
       "static int xs_start(int argc, char **argv) {\n"
       "    xs_argc = argc; xs_argv = argv;\n"
       "#if defined(_WIN32)\n"
@@ -3417,45 +3436,45 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_run();\n"
       "#endif\n"
       "    return xs_failed;\n"
-      "}\n" },
-    { "core", "xs_not_here",
+      "}\n");
+    add_part("core", "xs_not_here",
       "/* a function of a module that this C doesn't have */\n"
-      "XS_FN(xs_not_here) { (void)a; (void)n; return xs_fail(\"NotSupported\", \"this function needs the xs runtime\"); }\n" },
+      "XS_FN(xs_not_here) { (void)a; (void)n; return xs_fail(\"NotSupported\", \"this function needs the xs runtime\"); }\n");
     /* ---------------- re ---------------- */
-    { "re", "XR_ANY XR_BOL XR_CHAR XR_END XR_EOL XR_JMP XR_LOOK XR_NLOOK XR_NWB XR_REF XR_SAVE XR_SET XR_SPLIT XR_WB",
+    add_part("re", "XR_ANY XR_BOL XR_CHAR XR_END XR_EOL XR_JMP XR_LOOK XR_NLOOK XR_NWB XR_REF XR_SAVE XR_SET XR_SPLIT XR_WB",
       "/* ---- regular expressions: the leftmost, longest match, found by\n"
       "   walking every way through the pattern at once ---- */\n"
-      "enum { XR_CHAR, XR_SET, XR_ANY, XR_SPLIT, XR_JMP, XR_SAVE, XR_BOL, XR_EOL, XR_WB, XR_NWB, XR_REF, XR_LOOK, XR_NLOOK, XR_END };\n" },
-    { "re", "XS_RE_GROUPS",
-      "#define XS_RE_GROUPS 20\n" },
-    { "re", "xs_rin",
-      "typedef struct { int op, x, y; unsigned char set[32]; } xs_rin;\n" },
-    { "re", "xs_re",
-      "typedef struct { xs_rin *p; int n, cap, groups, lines, bad; const char *s; } xs_re;\n" },
-    { "re", "xs_rth",
-      "typedef struct { int pc, sv[XS_RE_GROUPS * 2]; } xs_rth;\n" },
-    { "re", "xs_re_put",
+      "enum { XR_CHAR, XR_SET, XR_ANY, XR_SPLIT, XR_JMP, XR_SAVE, XR_BOL, XR_EOL, XR_WB, XR_NWB, XR_REF, XR_LOOK, XR_NLOOK, XR_END };\n");
+    add_part("re", "XS_RE_GROUPS",
+      "#define XS_RE_GROUPS 20\n");
+    add_part("re", "xs_rin",
+      "typedef struct { int op, x, y; unsigned char set[32]; } xs_rin;\n");
+    add_part("re", "xs_re",
+      "typedef struct { xs_rin *p; int n, cap, groups, lines, bad; const char *s; } xs_re;\n");
+    add_part("re", "xs_rth",
+      "typedef struct { int pc, sv[XS_RE_GROUPS * 2]; } xs_rth;\n");
+    add_part("re", "xs_re_put",
       "static int xs_re_put(xs_re *r, int op, int x, int y) {\n"
       "    if (r->n == r->cap) { r->cap = r->cap ? r->cap * 2 : 32; r->p = xs_realloc(r->p, (size_t)r->cap * sizeof *r->p); }\n"
       "    memset(&r->p[r->n], 0, sizeof *r->p);\n"
       "    r->p[r->n].op = op; r->p[r->n].x = x; r->p[r->n].y = y;\n"
       "    return r->n++;\n"
-      "}\n" },
-    { "re", "xs_re_bit",
-      "static void xs_re_bit(unsigned char *s, int c) { s[(c & 255) >> 3] |= (unsigned char)(1 << (c & 7)); }\n" },
-    { "re", "xs_re_word",
-      "static int xs_re_word(int c) { return isalnum(c) || c == '_'; }\n" },
-    { "re", "xs_re_class",
+      "}\n");
+    add_part("re", "xs_re_bit",
+      "static void xs_re_bit(unsigned char *s, int c) { s[(c & 255) >> 3] |= (unsigned char)(1 << (c & 7)); }\n");
+    add_part("re", "xs_re_word",
+      "static int xs_re_word(int c) { return isalnum(c) || c == '_'; }\n");
+    add_part("re", "xs_re_class",
       "static int xs_re_class(unsigned char *s, int c) {\n"
       "    int up = c == 'D' || c == 'W' || c == 'S', l = tolower(c);\n"
       "    if (l != 'd' && l != 'w' && l != 's') return 0;\n"
       "    for (int i = 0; i < 256; i++)\n"
       "        if ((l == 'd' ? isdigit(i) != 0 : l == 'w' ? xs_re_word(i) != 0 : isspace(i) != 0) != up) xs_re_bit(s, i);\n"
       "    return 1;\n"
-      "}\n" },
-    { "re", "xs_re_esc",
-      "static int xs_re_esc(int c) { return c == 'n' ? '\\n' : c == 't' ? '\\t' : c == 'r' ? '\\r' : c == 'f' ? '\\f' : c == 'v' ? '\\v' : c; }\n" },
-    { "re", "xs_re_set",
+      "}\n");
+    add_part("re", "xs_re_esc",
+      "static int xs_re_esc(int c) { return c == 'n' ? '\\n' : c == 't' ? '\\t' : c == 'r' ? '\\r' : c == 'f' ? '\\f' : c == 'v' ? '\\v' : c; }\n");
+    add_part("re", "xs_re_set",
       "static void xs_re_set(xs_re *r) {\n"
       "    static const struct { const char *n; int (*f)(int); } cls[] = {\n"
       "        {\"alpha\", isalpha}, {\"digit\", isdigit}, {\"alnum\", isalnum}, {\"space\", isspace}, {\"upper\", isupper}, {\"lower\", islower},\n"
@@ -3485,10 +3504,10 @@ const CRuntimePart g_c_runtime[] = {
       "    r->s++;\n"
       "    if (neg) for (int i = 0; i < 32; i++) s[i] = (unsigned char)~s[i];\n"
       "    memcpy(r->p[xs_re_put(r, XR_SET, 0, 0)].set, s, 32);\n"
-      "}\n" },
-    { "re", "xs_re_alt",
-      "static void xs_re_alt(xs_re *r);\n" },
-    { "re", "xs_re_count",
+      "}\n");
+    add_part("re", "xs_re_alt",
+      "static void xs_re_alt(xs_re *r);\n");
+    add_part("re", "xs_re_count",
       "static int xs_re_count(const char **s, int *lo, int *hi) {\n"
       "    const char *p = *s + 1;\n"
       "    if (*p < '0' || *p > '9') return 0;\n"
@@ -3498,8 +3517,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (*p != '}') return 0;\n"
       "    *s = p + 1;\n"
       "    return 1;\n"
-      "}\n" },
-    { "re", "XS_RE_COPY xs_re_atom",
+      "}\n");
+    add_part("re", "XS_RE_COPY xs_re_atom",
       "static void xs_re_atom(xs_re *r) {\n"
       "    int at = r->n, c = (unsigned char)*r->s++;\n"
       "    switch (c) {\n"
@@ -3561,8 +3580,8 @@ const CRuntimePart g_c_runtime[] = {
       "            for (int i = first; i < r->n; i++) if (r->p[i].op == XR_SPLIT && r->p[i].y == -1) r->p[i].y = r->n;\n"
       "        }\n"
       "    }\n"
-      "}\n" },
-    { "re", "xs_re_alt",
+      "}\n");
+    add_part("re", "xs_re_alt",
       "static void xs_re_alt(xs_re *r) {\n"
       "    int at = r->n;\n"
       "    while (*r->s && *r->s != '|' && *r->s != ')' && !r->bad) xs_re_atom(r);\n"
@@ -3580,8 +3599,8 @@ const CRuntimePart g_c_runtime[] = {
       "        while (*r->s && *r->s != '|' && *r->s != ')' && !r->bad) xs_re_atom(r);\n"
       "        r->p[j].x = r->n;\n"
       "    }\n"
-      "}\n" },
-    { "re", "xs_re_compile",
+      "}\n");
+    add_part("re", "xs_re_compile",
       "static int xs_re_compile(xs_re *r, const char *pat, int lines) {\n"
       "    memset(r, 0, sizeof *r);\n"
       "    r->s = pat; r->groups = 1; r->lines = lines;\n"
@@ -3592,10 +3611,10 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_re_put(r, XR_END, 0, 0);\n"
       "    if (r->bad) free(r->p);\n"
       "    return !r->bad;\n"
-      "}\n" },
-    { "re", "xs_re_run",
-      "static int xs_re_run(const xs_re *r, int pc, const char *s, int n, int at, int *best);\n" },
-    { "re", "xs_re_add",
+      "}\n");
+    add_part("re", "xs_re_run",
+      "static int xs_re_run(const xs_re *r, int pc, const char *s, int n, int at, int *best);\n");
+    add_part("re", "xs_re_add",
       "static void xs_re_add(const xs_re *r, xs_rth *l, int *ln, int *mark, int gen, int pc, const int *sv, const char *s, int n, int at) {\n"
       "    for (;;) {\n"
       "        const xs_rin *q = &r->p[pc];\n"
@@ -3627,8 +3646,8 @@ const CRuntimePart g_c_runtime[] = {
       "            return;\n"
       "        }\n"
       "    }\n"
-      "}\n" },
-    { "re", "xs_re_run",
+      "}\n");
+    add_part("re", "xs_re_run",
       "static int xs_re_run(const xs_re *r, int pc, const char *s, int n, int at, int *best) {\n"
       "    xs_rth *cur = xs_realloc(NULL, (size_t)r->n * sizeof *cur), *nxt = xs_realloc(NULL, (size_t)r->n * sizeof *nxt);\n"
       "    int *mark = calloc((size_t)r->n, sizeof *mark), gen = 1, nc = 0, hit = 0, sv[XS_RE_GROUPS * 2];\n"
@@ -3661,14 +3680,14 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    free(cur); free(nxt); free(mark);\n"
       "    return hit;\n"
-      "}\n" },
-    { "re", "xs_re_seek",
+      "}\n");
+    add_part("re", "xs_re_seek",
       "static int xs_re_seek(const xs_re *r, const char *s, int from, int *m) {\n"
       "    int n = (int)strlen(s);\n"
       "    for (int at = from; at <= n; at++) if (xs_re_run(r, 0, s, n, at, m)) return 1;\n"
       "    return 0;\n"
-      "}\n" },
-    { "re", "xs_re_method",
+      "}\n");
+    add_part("re", "xs_re_method",
       "static int xs_re_method(xs_val o, int id, xs_val *a, int n, xs_val *r) {\n"
       "    xs_re re;\n"
       "    int m[XS_RE_GROUPS * 2], ok;\n"
@@ -3689,9 +3708,9 @@ const CRuntimePart g_c_runtime[] = {
       "        *r = XS_STR(xs_sbz(&b));\n"
       "    }\n"
       "    return 1;\n"
-      "}\n" },
+      "}\n");
     /* ---------------- co ---------------- */
-    { "co", "",
+    add_part("co", "",
       "/* ---- stacks of their own, for handle bodies and tasks ---- */\n"
       "#if !defined(_WIN32)\n"
       "#  if defined(__GLIBC__)\n"
@@ -3699,13 +3718,13 @@ const CRuntimePart g_c_runtime[] = {
       "#  else\n"
       "#    include <pthread.h>\n"
       "#  endif\n"
-      "#endif\n" },
-    { "co", "XS_CO_STACK",
+      "#endif\n");
+    add_part("co", "XS_CO_STACK",
       "/* big ones for the first few; a program with hundreds gets small ones */\n"
-      "#define XS_CO_STACK (xs_ncos > 64 ? (size_t)1 << 19 : (size_t)1 << 22)\n" },
-    { "co", "xs_ncos",
-      "static int xs_ncos;\n" },
-    { "co", "xs_co",
+      "#define XS_CO_STACK (xs_ncos > 64 ? (size_t)1 << 19 : (size_t)1 << 22)\n");
+    add_part("co", "xs_ncos",
+      "static int xs_ncos;\n");
+    add_part("co", "xs_co",
       "typedef struct xs_co {\n"
       "#if defined(_WIN32)\n"
       "    void *fiber;\n"
@@ -3722,18 +3741,18 @@ const CRuntimePart g_c_runtime[] = {
       "    void (*fn)(void *);\n"
       "    void *arg;\n"
       "    struct xs_co *next;\n"
-      "} xs_co;\n" },
-    { "co", "xs_cur xs_free_co xs_main_co",
-      "static xs_co xs_main_co, *xs_cur = &xs_main_co, *xs_free_co;\n" },
-    { "co", "xs_hnds",
-      "static struct xs_hnd *xs_hnds;\n" },
-    { "co", "xs_co_loop",
+      "} xs_co;\n");
+    add_part("co", "xs_cur xs_free_co xs_main_co",
+      "static xs_co xs_main_co, *xs_cur = &xs_main_co, *xs_free_co;\n");
+    add_part("co", "xs_hnds",
+      "static struct xs_hnd *xs_hnds;\n");
+    add_part("co", "xs_co_loop",
       "      /* the handles this stack is inside of */\n"
       "static void xs_co_loop(xs_co *c) {\n"
       "    xs_lo = c->lo = XS_SP() - (c->size - 49152);\n"
       "    for (;;) c->fn(c->arg);\n"
-      "}\n" },
-    { "co", "xs_co_init xs_co_jump xs_co_main xs_co_mu",
+      "}\n");
+    add_part("co", "xs_co_init xs_co_jump xs_co_main xs_co_mu",
       "#if defined(_WIN32)\n"
       "static void WINAPI xs_co_main(void *p) { xs_co_loop(p); }\n"
       "static void xs_co_init(xs_co *c) {\n"
@@ -3784,18 +3803,18 @@ const CRuntimePart g_c_runtime[] = {
       "    while (!from->go) pthread_cond_wait(&from->cv, &xs_co_mu);\n"
       "    from->go = 0;\n"
       "}\n"
-      "#endif\n" },
-    { "co", "xs_co_new",
+      "#endif\n");
+    add_part("co", "xs_co_new",
       "static xs_co *xs_co_new(void (*fn)(void *), void *arg) {\n"
       "    xs_co *c = xs_free_co;\n"
       "    if (c) xs_free_co = c->next;\n"
       "    else { c = calloc(1, sizeof *c); if (!c) xs_oom(); xs_ncos++; xs_co_init(c); }\n"
       "    c->fn = fn; c->arg = arg;\n"
       "    return c;\n"
-      "}\n" },
-    { "co", "xs_co_free",
-      "static void xs_co_free(xs_co *c) { c->next = xs_free_co; xs_free_co = c; }\n" },
-    { "co", "xs_switch",
+      "}\n");
+    add_part("co", "xs_co_free",
+      "static void xs_co_free(xs_co *c) { c->next = xs_free_co; xs_free_co = c; }\n");
+    add_part("co", "xs_switch",
       "static void xs_switch(xs_co *to) {\n"
       "    xs_co *from = xs_cur;\n"
       "    struct xs_hnd *h = xs_hnds;\n"
@@ -3807,9 +3826,9 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_co_jump(from, to);\n"
       "    xs_cur = from;\n"
       "    xs_hnds = h; xs_depth = d; xs_lo = lo;\n"
-      "}\n" },
+      "}\n");
     /* ---------------- eff ---------------- */
-    { "eff", "xs_hnd",
+    add_part("eff", "xs_hnd",
       "/* ---- effects: the body of a handle runs on a stack of its own, so an\n"
       "   arm can go back to where it performed ---- */\n"
       "typedef struct xs_hnd {\n"
@@ -3822,8 +3841,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_co *co, *wait, *perf;\n"
       "    int done, kind, jpc, lev, jd;\n"
       "    xs_val ret, eff, name, rv;\n"
-      "} xs_hnd;\n" },
-    { "eff", "xs_body",
+      "} xs_hnd;\n");
+    add_part("eff", "xs_body",
       "static void xs_body(void *p) {\n"
       "    xs_hnd *h = p;\n"
       "    xs_hnds = h;\n"
@@ -3831,8 +3850,8 @@ const CRuntimePart g_c_runtime[] = {
       "    h->ret = h->run(&h->b);\n"
       "    h->done = 1;\n"
       "    xs_switch(h->wait);\n"
-      "}\n" },
-    { "eff", "xs_drive",
+      "}\n");
+    add_part("eff", "xs_drive",
       "/* runs the body on from co to its end, and the arms for what it performs.\n"
       "   XK_DONE: that's the value. Anything else leaves the whole handle. */\n"
       "static int xs_drive(xs_hnd *h, xs_co *co, xs_val *out) {\n"
@@ -3873,8 +3892,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (k != XK_THROW) return XK_DONE;\n"
       "        return k;\n"
       "    }\n"
-      "}\n" },
-    { "eff", "xs_handle",
+      "}\n");
+    add_part("eff", "xs_handle",
       "static xs_val xs_handle(xs_frame *f, xs_val (*run)(xs_frame *), const char *const *ops, int body, int arm,\n"
       "                        int top, int ns, int lo, int hi, const int *bx) {\n"
       "    xs_hnd *h = xs_alloc(sizeof *h);\n"
@@ -3889,8 +3908,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_hnds = h->up;\n"
       "    if (h->done) xs_co_free(h->co);\n"
       "    return r;\n"
-      "}\n" },
-    { "eff", "xs_perform",
+      "}\n");
+    add_part("eff", "xs_perform",
       "static xs_val xs_perform(const char *name, xs_val *a, int n) {\n"
       "    xs_hnd *h = xs_hnds;\n"
       "    for (; h; h = h->up) {\n"
@@ -3905,8 +3924,8 @@ const CRuntimePart g_c_runtime[] = {
       "    h->perf = xs_cur;\n"
       "    xs_switch(h->wait);\n"
       "    return xs_err ? XS_NULL : h->rv;\n"
-      "}\n" },
-    { "eff", "xs_resume",
+      "}\n");
+    add_part("eff", "xs_resume",
       "/* resume(v) whose value the arm goes on to use. The arm's own variables\n"
       "   are kept aside: the same arm may run again before the body is done. */\n"
       "static xs_val xs_resume(xs_frame *f, xs_val v) {\n"
@@ -3925,9 +3944,9 @@ const CRuntimePart g_c_runtime[] = {
       "    while (nb--) f->b[h->bx[nb]] = b[nb];\n"
       "    f->kind = k == XK_DONE ? XK_DONE : XK_GONE;\n"
       "    return r;\n"
-      "}\n" },
+      "}\n");
     /* ---------------- task ---------------- */
-    { "task", "xs_task",
+    add_part("task", "xs_task",
       "/* ---- tasks: each on a stack of its own, changing over where one waits ---- */\n"
       "typedef struct xs_task {\n"
       "    int id, done, cancelled, nursery;\n"
@@ -3937,14 +3956,14 @@ const CRuntimePart g_c_runtime[] = {
       "    int (*ready)(void *);           /* what it's waiting for */\n"
       "    void *arg;\n"
       "    double wake;\n"
-      "} xs_task;\n" },
-    { "task", "xs_main_task xs_now_task xs_tasks",
-      "static xs_task xs_main_task, **xs_tasks, *xs_now_task = &xs_main_task;\n" },
-    { "task", "xs_ctasks xs_nnursery xs_ntasks xs_nursery",
-      "static int xs_ntasks, xs_ctasks, xs_nursery, xs_nnursery;\n" },
-    { "task", "xs_block",
-      "static void xs_block(int (*ready)(void *), void *arg, double wake);\n" },
-    { "task", "xs_task_run",
+      "} xs_task;\n");
+    add_part("task", "xs_main_task xs_now_task xs_tasks",
+      "static xs_task xs_main_task, **xs_tasks, *xs_now_task = &xs_main_task;\n");
+    add_part("task", "xs_ctasks xs_nnursery xs_ntasks xs_nursery",
+      "static int xs_ntasks, xs_ctasks, xs_nursery, xs_nnursery;\n");
+    add_part("task", "xs_block",
+      "static void xs_block(int (*ready)(void *), void *arg, double wake);\n");
+    add_part("task", "xs_task_run",
       "static void xs_task_run(void *p) {\n"
       "    xs_task *t = p;\n"
       "    xs_now_task = t;\n"
@@ -3959,15 +3978,15 @@ const CRuntimePart g_c_runtime[] = {
       "        for (int i = 0; i < xs_ntasks; i++)\n"
       "            if (xs_tasks[i] != t && !xs_tasks[i]->done && xs_tasks[i]->nursery == t->nursery) xs_tasks[i]->cancelled = 1;\n"
       "    xs_block(NULL, NULL, 0);\n"
-      "}\n" },
-    { "task", "xs_can_run",
+      "}\n");
+    add_part("task", "xs_can_run",
       "static int xs_can_run(xs_task *t, double now) {\n"
       "    if (t->done && t != &xs_main_task) return 0;\n"
       "    if (t->cancelled && t->ready) return 1;\n"
       "    if (t->wake > 0) return now >= t->wake;\n"
       "    return !t->ready || t->ready(t->arg);\n"
-      "}\n" },
-    { "task", "xs_nap",
+      "}\n");
+    add_part("task", "xs_nap",
       "static void xs_nap(double s) {\n"
       "#if defined(_WIN32)\n"
       "    Sleep((DWORD)(s * 1000.0 + 0.999));\n"
@@ -3975,8 +3994,8 @@ const CRuntimePart g_c_runtime[] = {
       "    struct timespec t = { (time_t)s, (long)((s - (double)(time_t)s) * 1e9) };\n"
       "    nanosleep(&t, NULL);\n"
       "#endif\n"
-      "}\n" },
-    { "task", "xs_block",
+      "}\n");
+    add_part("task", "xs_block",
       "/* the current task waits until ready(arg), or until wake */\n"
       "static void xs_block(int (*ready)(void *), void *arg, double wake) {\n"
       "    xs_task *me = xs_now_task;\n"
@@ -4004,17 +4023,17 @@ const CRuntimePart g_c_runtime[] = {
       "        if (!next) { fflush(stdout); fprintf(stderr, \"xs: every task is waiting for another\\n\"); exit(1); }\n"
       "        if (next > now) xs_nap(next - now);\n"
       "    }\n"
-      "}\n" },
-    { "task", "xs_cancelled",
-      "static int xs_cancelled(void) { return xs_now_task->cancelled; }\n" },
-    { "task", "xs_sleep",
-      "static void xs_sleep(double s) { if (s > 0) xs_block(NULL, NULL, xs_now() + s); }\n" },
-    { "task", "xs_task_of",
+      "}\n");
+    add_part("task", "xs_cancelled",
+      "static int xs_cancelled(void) { return xs_now_task->cancelled; }\n");
+    add_part("task", "xs_sleep",
+      "static void xs_sleep(double s) { if (s > 0) xs_block(NULL, NULL, xs_now() + s); }\n");
+    add_part("task", "xs_task_of",
       "static xs_task *xs_task_of(xs_val v) {\n"
       "    xs_val *id = v.tag == XT_MAP ? xs_get(v.m, \"_task_id\") : NULL;\n"
       "    return id && id->tag == XT_INT && id->i > 0 && id->i <= xs_ntasks ? xs_tasks[id->i - 1] : NULL;\n"
-      "}\n" },
-    { "task", "xs_spawn",
+      "}\n");
+    add_part("task", "xs_spawn",
       "static xs_val xs_spawn(xs_val f) {\n"
       "    xs_val r = xs_map_new();\n"
       "    if (f.tag == XT_MAP && xs_get(f.m, \"__actor_name\")) {\n"
@@ -4038,17 +4057,17 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(r.m, \"_kind\", XS_STR(\"task\"));\n"
       "    xs_set(r.m, \"__is_future\", XS_BOOL(1));\n"
       "    return r;\n"
-      "}\n" },
-    { "task", "xs_is_done",
-      "static int xs_is_done(void *t) { return ((xs_task *)t)->done; }\n" },
-    { "task", "xs_join",
+      "}\n");
+    add_part("task", "xs_is_done",
+      "static int xs_is_done(void *t) { return ((xs_task *)t)->done; }\n");
+    add_part("task", "xs_join",
       "static xs_val xs_join(xs_task *t, xs_val *err) {\n"
       "    if (!t->done) xs_block(xs_is_done, t, 0);\n"
       "    err->tag = XT_UNSET;\n"
       "    if (t->errored) { *err = t->error; t->errored = 0; }\n"
       "    return t->result;\n"
-      "}\n" },
-    { "task", "xs_await",
+      "}\n");
+    add_part("task", "xs_await",
       "static xs_val xs_await(xs_val v) {\n"
       "    xs_task *t = xs_task_of(v);\n"
       "    xs_val e, r;\n"
@@ -4064,16 +4083,16 @@ const CRuntimePart g_c_runtime[] = {
       "    if (st && (!strcmp(st, \"rejected\") || !strcmp(st, \"error\"))) { xs_val *x = xs_get(v.m, \"_error\"); return xs_throw(x ? *x : XS_NULL); }\n"
       "    xs_val *x = v.tag == XT_MAP ? xs_get(v.m, \"_result\") : NULL;\n"
       "    return x ? *x : st && (!strcmp(st, \"done\") || !strcmp(st, \"resolved\")) ? XS_NULL : v;\n"
-      "}\n" },
-    { "task", "xs_nups",
-      "static int *xs_nups;\n" },
-    { "task", "xs_nursery_begin",
+      "}\n");
+    add_part("task", "xs_nups",
+      "static int *xs_nups;\n");
+    add_part("task", "xs_nursery_begin",
       "static int xs_nursery_begin(void) {\n"
       "    xs_nups = xs_realloc(xs_nups, (size_t)(xs_nnursery + 2) * sizeof(int));\n"
       "    xs_nups[++xs_nnursery] = xs_nursery;\n"
       "    return xs_nursery = xs_nnursery;\n"
-      "}\n" },
-    { "task", "xs_nursery_end",
+      "}\n");
+    add_part("task", "xs_nursery_end",
       "/* waits for what the block started; its first real error is the block's */\n"
       "static void xs_nursery_end(int me) {\n"
       "    for (int i = 0; i < xs_ntasks; i++) {\n"
@@ -4087,8 +4106,8 @@ const CRuntimePart g_c_runtime[] = {
       "        else if (k0 && !strcmp(k0, \"Cancelled\")) xs_exc = e;\n"
       "    }\n"
       "    xs_nursery = xs_nups[me];\n"
-      "}\n" },
-    { "task", "xs_drain",
+      "}\n");
+    add_part("task", "xs_drain",
       "/* at the end of the program: let the rest finish */\n"
       "static void xs_drain(void) {\n"
       "    for (int i = 0; i < xs_ntasks; i++) {\n"
@@ -4100,20 +4119,20 @@ const CRuntimePart g_c_runtime[] = {
       "        fprintf(stderr, \"uncaught in spawn: %s\\n\", m ? m : \"<error>\");\n"
       "        xs_failed = 1;\n"
       "    }\n"
-      "}\n" },
-    { "task", "xs_send",
+      "}\n");
+    add_part("task", "xs_send",
       "static xs_val xs_send(xs_val o, xs_val m) {\n"
       "    xs_val *ms = o.tag == XT_MAP ? xs_get(o.m, \"__methods\") : NULL, *f = ms && ms->tag == XT_MAP ? xs_get(ms->m, \"handle\") : NULL;\n"
       "    return f && f->tag == XT_FN ? xs_call(*f, (xs_val[]){o, m}, 2) : XS_NULL;\n"
-      "}\n" },
-    { "task", "xs_chan",
+      "}\n");
+    add_part("task", "xs_chan",
       "/* channels: a map whose _chan_id finds the rest */\n"
-      "typedef struct { int cap, closed; xs_arr *q; } xs_chan;\n" },
-    { "task", "xs_chans",
-      "static xs_chan **xs_chans;\n" },
-    { "task", "xs_nchans",
-      "static int xs_nchans;\n" },
-    { "task", "xs_chan_make",
+      "typedef struct { int cap, closed; xs_arr *q; } xs_chan;\n");
+    add_part("task", "xs_chans",
+      "static xs_chan **xs_chans;\n");
+    add_part("task", "xs_nchans",
+      "static int xs_nchans;\n");
+    add_part("task", "xs_chan_make",
       "static xs_val xs_chan_make(int64_t cap, int tag) {\n"
       "    xs_val c = xs_map_new(), q = xs_arr_new(0);\n"
       "    xs_chans = xs_realloc(xs_chans, (size_t)(xs_nchans + 1) * sizeof *xs_chans);\n"
@@ -4126,26 +4145,26 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(c.m, \"_cap\", XS_INT(cap));\n"
       "    c.tag = tag;\n"
       "    return c;\n"
-      "}\n" },
-    { "task", "xs_b_channel",
-      "XS_FN(xs_b_channel) { return xs_chan_make(xs_argi(a, n, 0, 0), XT_MAP); }\n" },
-    { "task", "xs_chan_of",
+      "}\n");
+    add_part("task", "xs_b_channel",
+      "XS_FN(xs_b_channel) { return xs_chan_make(xs_argi(a, n, 0, 0), XT_MAP); }\n");
+    add_part("task", "xs_chan_of",
       "static xs_chan *xs_chan_of(xs_val v) {\n"
       "    xs_val *c = xs_is_map(v) ? xs_get(v.m, \"_chan_id\") : NULL;\n"
       "    return c && c->tag == XT_INT && c->i >= 0 && c->i < xs_nchans ? xs_chans[c->i] : NULL;\n"
-      "}\n" },
-    { "task", "xs_has_room",
-      "static int xs_has_room(void *p) { xs_chan *c = p; return c->closed || c->q->n < c->cap; }\n" },
-    { "task", "xs_has_item",
-      "static int xs_has_item(void *p) { xs_chan *c = p; return c->closed || c->q->n > 0; }\n" },
-    { "task", "xs_chan_recv",
+      "}\n");
+    add_part("task", "xs_has_room",
+      "static int xs_has_room(void *p) { xs_chan *c = p; return c->closed || c->q->n < c->cap; }\n");
+    add_part("task", "xs_has_item",
+      "static int xs_has_item(void *p) { xs_chan *c = p; return c->closed || c->q->n > 0; }\n");
+    add_part("task", "xs_chan_recv",
       "static xs_val xs_chan_recv(xs_val v) {\n"
       "    xs_chan *c = xs_chan_of(v);\n"
       "    if (!c) return XS_NULL;\n"
       "    if (!c->q->n && !c->closed) xs_block(xs_has_item, c, 0);\n"
       "    return xs_take_at(c->q, 0);\n"
-      "}\n" },
-    { "task", "xs_chan_method",
+      "}\n");
+    add_part("task", "xs_chan_method",
       "static int xs_chan_method(xs_val o, int id, xs_val *a, int n, xs_val *r) {\n"
       "    xs_chan *c = xs_chan_of(o);\n"
       "    *r = XS_NULL;\n"
@@ -4173,8 +4192,8 @@ const CRuntimePart g_c_runtime[] = {
       "    case XM_is_full: *r = XS_BOOL(c->cap > 0 && c->q->n >= c->cap); return 1;\n"
       "    default: return 0;\n"
       "    }\n"
-      "}\n" },
-    { "task", "xs_b_select",
+      "}\n");
+    add_part("task", "xs_b_select",
       "/* the first of some channels and tasks that has something, or null */\n"
       "XS_FN(xs_b_select) {\n"
       "    if (!n || a[0].tag != XT_ARR) return XS_NULL;\n"
@@ -4190,53 +4209,53 @@ const CRuntimePart g_c_runtime[] = {
       "        }\n"
       "    }\n"
       "    return XS_NULL;\n"
-      "}\n" },
+      "}\n");
     /* ---------------- async ---------------- */
-    { "async", "xs_a_task",
+    add_part("async", "xs_a_task",
       "/* ---- async ---- */\n"
       "static xs_val xs_a_task(const char *st, const char *k, xs_val v) {\n"
       "    xs_val t = xs_map_new();\n"
       "    xs_set(t.m, \"_status\", XS_STR(st));\n"
       "    xs_set(t.m, k, v);\n"
       "    return t;\n"
-      "}\n" },
-    { "async", "xs_async_spawn",
+      "}\n");
+    add_part("async", "xs_async_spawn",
       "XS_FN(xs_async_spawn) {\n"
       "    if (!n || !xs_callable(a[0])) return xs_a_task(\"rejected\", \"_error\", XS_STR(\"spawn requires a callable\"));\n"
       "    xs_val r = xs_call(a[0], a + 1, n - 1);\n"
       "    if (xs_err == 2) return XS_NULL;\n"
       "    return xs_err ? xs_a_task(\"rejected\", \"_error\", xs_catch()) : xs_a_task(\"resolved\", \"_result\", r);\n"
-      "}\n" },
-    { "async", "xs_async_sleep",
+      "}\n");
+    add_part("async", "xs_async_sleep",
       "/* nothing else runs meanwhile, unlike time.sleep */\n"
-      "XS_FN(xs_async_sleep) { if (n && xs_secs(a[0]) > 0) xs_nap(xs_secs(a[0])); return XS_NULL; }\n" },
-    { "async", "xs_async_resolve",
-      "XS_FN(xs_async_resolve) { return xs_a_task(\"resolved\", \"_result\", XS_A(0)); }\n" },
-    { "async", "xs_async_reject",
-      "XS_FN(xs_async_reject) { return xs_a_task(\"rejected\", \"_error\", n ? a[0] : XS_STR(\"rejected\")); }\n" },
-    { "async", "XS_CH",
-      "#define XS_CH(name, id) XS_FN(name) { xs_val r; return n && xs_chan_method(a[0], id, a + 1, n - 1, &r) ? r : XS_NULL; }\n" },
-    { "async", "xs_ch_send",
-      "XS_CH(xs_ch_send, XM_send)\n" },
-    { "async", "xs_ch_recv",
-      "XS_CH(xs_ch_recv, XM_recv)\n" },
-    { "async", "xs_ch_recv_pair",
-      "XS_CH(xs_ch_recv_pair, XM_recv_pair)\n" },
-    { "async", "xs_ch_try_recv",
-      "XS_CH(xs_ch_try_recv, XM_try_recv)\n" },
-    { "async", "xs_ch_close",
-      "XS_CH(xs_ch_close, XM_close)\n" },
-    { "async", "xs_ch_is_closed",
-      "XS_CH(xs_ch_is_closed, XM_is_closed)\n" },
-    { "async", "xs_ch_len",
-      "XS_CH(xs_ch_len, XM_len)\n" },
-    { "async", "xs_ch_cap",
-      "XS_CH(xs_ch_cap, XM_cap)\n" },
-    { "async", "xs_ch_is_empty",
-      "XS_CH(xs_ch_is_empty, XM_is_empty)\n" },
-    { "async", "xs_ch_is_full",
-      "XS_CH(xs_ch_is_full, XM_is_full)\n" },
-    { "async", "xs_async_channel",
+      "XS_FN(xs_async_sleep) { if (n && xs_secs(a[0]) > 0) xs_nap(xs_secs(a[0])); return XS_NULL; }\n");
+    add_part("async", "xs_async_resolve",
+      "XS_FN(xs_async_resolve) { return xs_a_task(\"resolved\", \"_result\", XS_A(0)); }\n");
+    add_part("async", "xs_async_reject",
+      "XS_FN(xs_async_reject) { return xs_a_task(\"rejected\", \"_error\", n ? a[0] : XS_STR(\"rejected\")); }\n");
+    add_part("async", "XS_CH",
+      "#define XS_CH(name, id) XS_FN(name) { xs_val r; return n && xs_chan_method(a[0], id, a + 1, n - 1, &r) ? r : XS_NULL; }\n");
+    add_part("async", "xs_ch_send",
+      "XS_CH(xs_ch_send, XM_send)\n");
+    add_part("async", "xs_ch_recv",
+      "XS_CH(xs_ch_recv, XM_recv)\n");
+    add_part("async", "xs_ch_recv_pair",
+      "XS_CH(xs_ch_recv_pair, XM_recv_pair)\n");
+    add_part("async", "xs_ch_try_recv",
+      "XS_CH(xs_ch_try_recv, XM_try_recv)\n");
+    add_part("async", "xs_ch_close",
+      "XS_CH(xs_ch_close, XM_close)\n");
+    add_part("async", "xs_ch_is_closed",
+      "XS_CH(xs_ch_is_closed, XM_is_closed)\n");
+    add_part("async", "xs_ch_len",
+      "XS_CH(xs_ch_len, XM_len)\n");
+    add_part("async", "xs_ch_cap",
+      "XS_CH(xs_ch_cap, XM_cap)\n");
+    add_part("async", "xs_ch_is_empty",
+      "XS_CH(xs_ch_is_empty, XM_is_empty)\n");
+    add_part("async", "xs_ch_is_full",
+      "XS_CH(xs_ch_is_full, XM_is_full)\n");
+    add_part("async", "xs_async_channel",
       "XS_FN(xs_async_channel) {\n"
       "    static const struct { const char *k; xs_nat f; } m[] = { {\"send\", xs_ch_send}, {\"recv\", xs_ch_recv}, {\"recv_pair\", xs_ch_recv_pair},\n"
       "        {\"try_recv\", xs_ch_try_recv}, {\"close\", xs_ch_close}, {\"is_closed\", xs_ch_is_closed}, {\"len\", xs_ch_len}, {\"cap\", xs_ch_cap},\n"
@@ -4244,10 +4263,10 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_val c = xs_chan_make(xs_argi(a, n, 0, 0), XT_MOD);\n"
       "    for (size_t i = 0; i < sizeof m / sizeof *m; i++) xs_set(c.m, m[i].k, XS_NAT(m[i].f));\n"
       "    return c;\n"
-      "}\n" },
-    { "async", "xs_async_select",
-      "#define xs_async_select xs_b_select\n" },
-    { "async", "xs_async_all",
+      "}\n");
+    add_part("async", "xs_async_select",
+      "#define xs_async_select xs_b_select\n");
+    add_part("async", "xs_async_all",
       "XS_FN(xs_async_all) {\n"
       "    xs_val r = xs_arr_new(0), first = XS_NULL;\n"
       "    int bad = 0;\n"
@@ -4257,23 +4276,23 @@ const CRuntimePart g_c_runtime[] = {
       "        if (xs_err) { xs_val e = xs_catch(); if (!bad) first = e; bad = 1; }\n"
       "    }\n"
       "    return bad ? xs_throw(first) : r;\n"
-      "}\n" },
-    { "async", "xs_a_first",
+      "}\n");
+    add_part("async", "xs_a_first",
       "static int xs_a_first(xs_arr *t) {\n"
       "    for (int i = 0; i < t->n; i++) { xs_task *k = xs_task_of(t->v[i]); if (!k || k->done) return i; }\n"
       "    return -1;\n"
-      "}\n" },
-    { "async", "xs_a_ready",
-      "static int xs_a_ready(void *p) { return xs_a_first(p) >= 0; }\n" },
-    { "async", "xs_async_race",
+      "}\n");
+    add_part("async", "xs_a_ready",
+      "static int xs_a_ready(void *p) { return xs_a_first(p) >= 0; }\n");
+    add_part("async", "xs_async_race",
       "XS_FN(xs_async_race) {\n"
       "    if (!n || a[0].tag != XT_ARR || !a[0].a->n) return XS_NULL;\n"
       "    if (!xs_a_ready(a[0].a)) xs_block(xs_a_ready, a[0].a, 0);\n"
       "    int i = xs_a_first(a[0].a);\n"
       "    return i < 0 ? XS_NULL : xs_await(a[0].a->v[i]);\n"
-      "}\n" },
+      "}\n");
     /* ---------------- collections ---------------- */
-    { "collections", "xs_coll",
+    add_part("collections", "xs_coll",
       "/* ---- collections: maps with their kind in _type ---- */\n"
       "static xs_val xs_coll(const char *type, xs_val data) {\n"
       "    xs_val m = xs_map_new();\n"
@@ -4281,24 +4300,24 @@ const CRuntimePart g_c_runtime[] = {
       "    if (!strcmp(type, \"OrderedMap\")) xs_set(m.m, \"_keys\", xs_arr_new(0));\n"
       "    if (data.tag != XT_NULL) xs_set(m.m, \"_data\", data);\n"
       "    return m;\n"
-      "}\n" },
-    { "collections", "xs_c_arr",
-      "static xs_val xs_c_arr(xs_val *a, int n) { return n && a[0].tag == XT_ARR ? xs_arr_of(XT_ARR, a[0].a->v, a[0].a->n) : xs_arr_new(0); }\n" },
-    { "collections", "xs_collections_Stack",
-      "XS_FN(xs_collections_Stack) { return xs_coll(\"Stack\", xs_c_arr(a, n)); }\n" },
-    { "collections", "xs_collections_Deque",
-      "XS_FN(xs_collections_Deque) { return xs_coll(\"Deque\", xs_c_arr(a, n)); }\n" },
-    { "collections", "xs_collections_PriorityQueue",
-      "XS_FN(xs_collections_PriorityQueue) { (void)a; (void)n; return xs_coll(\"PriorityQueue\", xs_arr_new(0)); }\n" },
-    { "collections", "xs_collections_OrderedMap",
-      "XS_FN(xs_collections_OrderedMap) { (void)a; (void)n; return xs_coll(\"OrderedMap\", xs_map_new()); }\n" },
-    { "collections", "xs_collections_Set",
+      "}\n");
+    add_part("collections", "xs_c_arr",
+      "static xs_val xs_c_arr(xs_val *a, int n) { return n && a[0].tag == XT_ARR ? xs_arr_of(XT_ARR, a[0].a->v, a[0].a->n) : xs_arr_new(0); }\n");
+    add_part("collections", "xs_collections_Stack",
+      "XS_FN(xs_collections_Stack) { return xs_coll(\"Stack\", xs_c_arr(a, n)); }\n");
+    add_part("collections", "xs_collections_Deque",
+      "XS_FN(xs_collections_Deque) { return xs_coll(\"Deque\", xs_c_arr(a, n)); }\n");
+    add_part("collections", "xs_collections_PriorityQueue",
+      "XS_FN(xs_collections_PriorityQueue) { (void)a; (void)n; return xs_coll(\"PriorityQueue\", xs_arr_new(0)); }\n");
+    add_part("collections", "xs_collections_OrderedMap",
+      "XS_FN(xs_collections_OrderedMap) { (void)a; (void)n; return xs_coll(\"OrderedMap\", xs_map_new()); }\n");
+    add_part("collections", "xs_collections_Set",
       "XS_FN(xs_collections_Set) {\n"
       "    xs_val d = xs_map_new();\n"
       "    if (n && a[0].tag == XT_ARR) for (int i = 0; i < a[0].a->n; i++) xs_set(d.m, xs_show(a[0].a->v[i]), XS_BOOL(1));\n"
       "    return xs_coll(\"Set\", d);\n"
-      "}\n" },
-    { "collections", "xs_c_count",
+      "}\n");
+    add_part("collections", "xs_c_count",
       "static void xs_c_count(xs_val *a, int n, xs_map *m) {\n"
       "    if (!n || a[0].tag != XT_ARR) return;\n"
       "    for (int i = 0; i < a[0].a->n; i++) {\n"
@@ -4306,14 +4325,14 @@ const CRuntimePart g_c_runtime[] = {
       "        xs_val *c = xs_get(m, k);\n"
       "        xs_set(m, k, XS_INT(c && c->tag == XT_INT ? c->i + 1 : 1));\n"
       "    }\n"
-      "}\n" },
-    { "collections", "xs_collections_Counter",
-      "XS_FN(xs_collections_Counter) { xs_val m = xs_coll(\"Counter\", XS_NULL); xs_c_count(a, n, m.m); return m; }\n" },
-    { "collections", "xs_collections_counter",
-      "XS_FN(xs_collections_counter) { xs_val m = xs_map_new(); xs_c_count(a, n, m.m); return m; }\n" },
-    { "collections", "xs_collections_deque",
-      "XS_FN(xs_collections_deque) { (void)a; (void)n; return xs_arr_new(0); }\n" },
-    { "collections", "xs_collections_set",
+      "}\n");
+    add_part("collections", "xs_collections_Counter",
+      "XS_FN(xs_collections_Counter) { xs_val m = xs_coll(\"Counter\", XS_NULL); xs_c_count(a, n, m.m); return m; }\n");
+    add_part("collections", "xs_collections_counter",
+      "XS_FN(xs_collections_counter) { xs_val m = xs_map_new(); xs_c_count(a, n, m.m); return m; }\n");
+    add_part("collections", "xs_collections_deque",
+      "XS_FN(xs_collections_deque) { (void)a; (void)n; return xs_arr_new(0); }\n");
+    add_part("collections", "xs_collections_set",
       "XS_FN(xs_collections_set) {\n"
       "    xs_val r = xs_arr_new(0), seen = xs_map_new();\n"
       "    for (int i = 0; n && a[0].tag == XT_ARR && i < a[0].a->n; i++) {\n"
@@ -4323,15 +4342,15 @@ const CRuntimePart g_c_runtime[] = {
       "        xs_push(r.a, a[0].a->v[i]);\n"
       "    }\n"
       "    return r;\n"
-      "}\n" },
-    { "collections", "xs_c_is",
+      "}\n");
+    add_part("collections", "xs_c_is",
       "/* m is one of the names */\n"
       "static int xs_c_is(const char *m, const char *names) {\n"
       "    size_t l = strlen(m);\n"
       "    for (const char *p = names; (p = strstr(p, m)); p += l) if ((p == names || p[-1] == ' ') && (p[l] == ' ' || !p[l])) return 1;\n"
       "    return 0;\n"
-      "}\n" },
-    { "collections", "xs_c_set",
+      "}\n");
+    add_part("collections", "xs_c_set",
       "static int xs_c_set(xs_map *s, const char *m, xs_val *a, int n, xs_val *r) {\n"
       "    xs_val x = XS_A(0);\n"
       "    if (xs_c_is(m, \"add\")) { if (n) xs_set(s, xs_show(x), XS_BOOL(1)); }\n"
@@ -4349,8 +4368,8 @@ const CRuntimePart g_c_runtime[] = {
       "        *r = xs_coll(\"Set\", d);\n"
       "    } else return 0;\n"
       "    return 1;\n"
-      "}\n" },
-    { "collections", "xs_c_omap",
+      "}\n");
+    add_part("collections", "xs_c_omap",
       "static int xs_c_omap(xs_arr *ks, xs_map *d, const char *m, xs_val *a, int n, xs_val *r) {\n"
       "    const char *k = n && a[0].tag == XT_STR ? a[0].s : NULL;\n"
       "    xs_val *v;\n"
@@ -4370,8 +4389,8 @@ const CRuntimePart g_c_runtime[] = {
       "    else if (xs_c_is(m, \"contains has_key includes\")) *r = XS_BOOL(k && xs_get(d, k));\n"
       "    else return 0;\n"
       "    return 1;\n"
-      "}\n" },
-    { "collections", "xs_c_counter",
+      "}\n");
+    add_part("collections", "xs_c_counter",
       "static int xs_c_counter(xs_map *c, const char *m, xs_val *r) {\n"
       "    int64_t t = 0;\n"
       "    if (!xs_c_is(m, \"keys values len size total\")) return 0;\n"
@@ -4383,8 +4402,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (!strcmp(m, \"total\")) *r = XS_INT(t);\n"
       "    else if (xs_c_is(m, \"len size\")) *r = XS_INT(r->a->n);\n"
       "    return 1;\n"
-      "}\n" },
-    { "collections", "xs_c_queue",
+      "}\n");
+    add_part("collections", "xs_c_queue",
       "static int xs_c_queue(xs_arr *d, const char *m, xs_val *a, int n, xs_val *r) {\n"
       "    if (xs_c_is(m, \"push\") && n) {\n"
       "        double p = n > 1 && (a[1].tag == XT_INT || a[1].tag == XT_FLOAT) ? xs_d(a[1]) : 0.0;\n"
@@ -4397,8 +4416,8 @@ const CRuntimePart g_c_runtime[] = {
       "    else if (xs_c_is(m, \"is_empty\")) *r = XS_BOOL(!d->n);\n"
       "    else return 0;\n"
       "    return 1;\n"
-      "}\n" },
-    { "collections", "xs_c_list",
+      "}\n");
+    add_part("collections", "xs_c_list",
       "static int xs_c_list(xs_arr *d, int deque, const char *m, xs_val *a, int n, xs_val *r) {\n"
       "    if (xs_c_is(m, deque ? \"push push_back append\" : \"push\")) { if (n) xs_push(d, a[0]); }\n"
       "    else if (xs_c_is(m, deque ? \"pop pop_back\" : \"pop\")) *r = xs_take_at(d, d->n - 1);\n"
@@ -4412,8 +4431,8 @@ const CRuntimePart g_c_runtime[] = {
       "    else if (!deque && xs_c_is(m, \"clear\")) d->n = 0;\n"
       "    else return 0;\n"
       "    return 1;\n"
-      "}\n" },
-    { "collections", "xs_coll_method",
+      "}\n");
+    add_part("collections", "xs_coll_method",
       "static int xs_coll_method(xs_val o, const char *type, const char *m, xs_val *a, int n, xs_val *r) {\n"
       "    xs_val *d = xs_get(o.m, \"_data\"), *k = xs_get(o.m, \"_keys\");\n"
       "    *r = XS_NULL;\n"
@@ -4426,12 +4445,12 @@ const CRuntimePart g_c_runtime[] = {
       "    if (d->tag != XT_ARR) return 0;\n"
       "    if (!strcmp(type, \"PriorityQueue\")) return xs_c_queue(d->a, m, a, n, r);\n"
       "    return (!strcmp(type, \"Deque\") || !strcmp(type, \"Stack\")) && xs_c_list(d->a, *type == 'D', m, a, n, r);\n"
-      "}\n" },
+      "}\n");
     /* ---------------- csv ---------------- */
-    { "csv", "xs_csv_sep",
+    add_part("csv", "xs_csv_sep",
       "/* ---- csv ---- */\n"
-      "static char xs_csv_sep(xs_val *a, int n) { return n > 1 && a[1].tag == XT_STR && a[1].s[0] ? a[1].s[0] : ','; }\n" },
-    { "csv", "xs_csv_row",
+      "static char xs_csv_sep(xs_val *a, int n) { return n > 1 && a[1].tag == XT_STR && a[1].s[0] ? a[1].s[0] : ','; }\n");
+    add_part("csv", "xs_csv_row",
       "static xs_val xs_csv_row(const char **p, char sep) {\n"
       "    const char *s = *p;\n"
       "    xs_val r = xs_arr_new(0);\n"
@@ -4451,10 +4470,10 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    *p = s;\n"
       "    return r;\n"
-      "}\n" },
-    { "csv", "xs_csv_nl",
-      "static const char *xs_csv_nl(const char *s) { while (*s == '\\r' || *s == '\\n') s++; return s; }\n" },
-    { "csv", "xs_csv_parse",
+      "}\n");
+    add_part("csv", "xs_csv_nl",
+      "static const char *xs_csv_nl(const char *s) { while (*s == '\\r' || *s == '\\n') s++; return s; }\n");
+    add_part("csv", "xs_csv_parse",
       "XS_FN(xs_csv_parse) {\n"
       "    xs_val r = xs_arr_new(0);\n"
       "    for (const char *s = n && a[0].tag == XT_STR ? a[0].s : \"\"; *s;) {\n"
@@ -4464,8 +4483,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (s == was) break;\n"
       "    }\n"
       "    return r;\n"
-      "}\n" },
-    { "csv", "xs_csv_parse_with_headers",
+      "}\n");
+    add_part("csv", "xs_csv_parse_with_headers",
       "XS_FN(xs_csv_parse_with_headers) {\n"
       "    xs_val rows = xs_csv_parse(a, n), r = xs_arr_new(0);\n"
       "    for (int i = 1; i < rows.a->n; i++) {\n"
@@ -4475,8 +4494,8 @@ const CRuntimePart g_c_runtime[] = {
       "        xs_push(r.a, m);\n"
       "    }\n"
       "    return r;\n"
-      "}\n" },
-    { "csv", "xs_csv_stringify",
+      "}\n");
+    add_part("csv", "xs_csv_stringify",
       "XS_FN(xs_csv_stringify) {\n"
       "    xs_sb b = {0};\n"
       "    char sep = xs_csv_sep(a, n);\n"
@@ -4494,47 +4513,47 @@ const CRuntimePart g_c_runtime[] = {
       "        }\n"
       "    }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "csv", "xs_csv_stringify_with_headers",
+      "}\n");
+    add_part("csv", "xs_csv_stringify_with_headers",
       "XS_FN(xs_csv_stringify_with_headers) {\n"
       "    if (n < 2 || a[0].tag != XT_ARR || a[1].tag != XT_ARR) return XS_STR(\"\");\n"
       "    xs_val all = xs_arr_new(0);\n"
       "    xs_push(all.a, a[0]);\n"
       "    for (int i = 0; i < a[1].a->n; i++) xs_push(all.a, a[1].a->v[i]);\n"
       "    return xs_csv_stringify(&all, 1);\n"
-      "}\n" },
+      "}\n");
     /* ---------------- db ---------------- */
-    { "db", "xs_ieq",
+    add_part("db", "xs_ieq",
       "/* ---- db: tables in memory, and the little SQL it takes ---- */\n"
       "static int xs_ieq(const char *a, const char *b, size_t n) {\n"
       "    for (size_t i = 0; i < n; i++) if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]) || !a[i]) return 0;\n"
       "    return 1;\n"
-      "}\n" },
-    { "db", "xs_db_ws",
-      "static const char *xs_db_ws(const char *s) { while (*s && isspace((unsigned char)*s)) s++; return s; }\n" },
-    { "db", "xs_db_kw",
+      "}\n");
+    add_part("db", "xs_db_ws",
+      "static const char *xs_db_ws(const char *s) { while (*s && isspace((unsigned char)*s)) s++; return s; }\n");
+    add_part("db", "xs_db_kw",
       "static const char *xs_db_kw(const char *s, const char *kw) {\n"
       "    size_t k = strlen(kw);\n"
       "    s = xs_db_ws(s);\n"
       "    return xs_ieq(s, kw, k) && (!s[k] || isspace((unsigned char)s[k]) || s[k] == '(') ? s + k : NULL;\n"
-      "}\n" },
-    { "db", "xs_db_id",
+      "}\n");
+    add_part("db", "xs_db_id",
       "static char *xs_db_id(const char **p) {\n"
       "    const char *s = xs_db_ws(*p), *b = s;\n"
       "    while (*s && !isspace((unsigned char)*s) && !strchr(\"(),;\", *s)) s++;\n"
       "    *p = s;\n"
       "    return xs_sdupn(b, (size_t)(s - b));\n"
-      "}\n" },
-    { "db", "xs_db_col",
-      "static char *xs_db_col(int i) { char b[32]; snprintf(b, sizeof b, \"c%d\", i); return xs_sdup(b); }\n" },
-    { "db", "xs_db_key",
+      "}\n");
+    add_part("db", "xs_db_col",
+      "static char *xs_db_col(int i) { char b[32]; snprintf(b, sizeof b, \"c%d\", i); return xs_sdup(b); }\n");
+    add_part("db", "xs_db_key",
       "/* rows keep their columns as c0, c1 ...; a declared name finds its place */\n"
       "static const char *xs_db_key(xs_val *names, const char *name) {\n"
       "    for (int i = 0; names && i < names->a->n; i++)\n"
       "        if (strlen(names->a->v[i].s) == strlen(name) && xs_ieq(names->a->v[i].s, name, strlen(name))) return xs_db_col(i);\n"
       "    return name;\n"
-      "}\n" },
-    { "db", "xs_db_pick",
+      "}\n");
+    add_part("db", "xs_db_pick",
       "static int xs_db_pick(xs_val *names, xs_map *row, const char *cols, xs_val *out) {\n"
       "    *out = xs_map_new();\n"
       "    if (!cols) {\n"
@@ -4551,8 +4570,8 @@ const CRuntimePart g_c_runtime[] = {
       "        cols = xs_db_ws(cols);\n"
       "        if (*cols != ',') return 1;\n"
       "    }\n"
-      "}\n" },
-    { "db", "xs_db_where",
+      "}\n");
+    add_part("db", "xs_db_where",
       "/* WHERE col = value; 0 when there's none */\n"
       "static int xs_db_where(const char *s, xs_val *names, const char **key, char **val) {\n"
       "    s = xs_db_kw(s, \"WHERE\");\n"
@@ -4566,8 +4585,8 @@ const CRuntimePart g_c_runtime[] = {
       "    else while (*s && !isspace((unsigned char)*s) && *s != ';') s++;\n"
       "    *val = xs_sdupn(b, (size_t)(s - b));\n"
       "    return 1;\n"
-      "}\n" },
-    { "db", "xs_db_run",
+      "}\n");
+    add_part("db", "xs_db_run",
       "static xs_val xs_db_run(xs_val db, const char *sql) {\n"
       "    xs_val *tp = xs_get(db.m, \"_tables\"), *sp = xs_get(db.m, \"_schemas\"), *t, *names;\n"
       "    const char *s, *cols = NULL, *key;\n"
@@ -4652,8 +4671,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (sel) return out;\n"
       "    t->a->n = keep;\n"
       "    return XS_STR(\"ok\");\n"
-      "}\n" },
-    { "db", "xs_db_open",
+      "}\n");
+    add_part("db", "xs_db_open",
       "XS_FN(xs_db_open) {\n"
       "    xs_val d = xs_map_new(), t = xs_map_new(), s = xs_map_new();\n"
       "    d.tag = t.tag = s.tag = XT_MOD;\n"
@@ -4661,28 +4680,28 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(d.m, \"_tables\", t);\n"
       "    xs_set(d.m, \"_schemas\", s);\n"
       "    return d;\n"
-      "}\n" },
-    { "db", "xs_db_exec",
+      "}\n");
+    add_part("db", "xs_db_exec",
       "XS_FN(xs_db_exec) {\n"
       "    if (n < 2) return XS_STR(\"error: db.exec requires (db, sql)\");\n"
       "    if (!xs_is_map(a[0]) || a[1].tag != XT_STR) return XS_STR(\"error: invalid arguments to db.exec\");\n"
       "    return xs_db_run(a[0], a[1].s);\n"
-      "}\n" },
-    { "db", "xs_db_query",
+      "}\n");
+    add_part("db", "xs_db_query",
       "XS_FN(xs_db_query) {\n"
       "    if (n < 2) return XS_STR(\"error: db.query requires (db, sql)\");\n"
       "    if (!xs_is_map(a[0]) || a[1].tag != XT_STR) return XS_STR(\"error: invalid arguments to db.query\");\n"
       "    return xs_db_run(a[0], a[1].s);\n"
-      "}\n" },
-    { "db", "xs_db_close",
+      "}\n");
+    add_part("db", "xs_db_close",
       "XS_FN(xs_db_close) {\n"
       "    if (!n || !xs_is_map(a[0])) return XS_STR(\"error: db.close requires a db handle\");\n"
       "    xs_set(a[0].m, \"_tables\", XS_NULL);\n"
       "    xs_set(a[0].m, \"_closed\", XS_BOOL(1));\n"
       "    return XS_STR(\"ok\");\n"
-      "}\n" },
+      "}\n");
     /* ---------------- fs ---------------- */
-    { "fs", "",
+    add_part("fs", "",
       "/* ---- files: fs and os ---- */\n"
       "#if defined(_WIN32)\n"
       "#if defined(_MSC_VER)\n"
@@ -4709,10 +4728,10 @@ const CRuntimePart g_c_runtime[] = {
       "#endif\n"
       "#else\n"
       "#  include <glob.h>\n"
-      "#endif\n" },
-    { "fs", "xs_s0",
-      "static const char *xs_s0(xs_val *a, int n, int i) { return i < n && a[i].tag == XT_STR ? a[i].s : NULL; }\n" },
-    { "fs", "xs_slurp",
+      "#endif\n");
+    add_part("fs", "xs_s0",
+      "static const char *xs_s0(xs_val *a, int n, int i) { return i < n && a[i].tag == XT_STR ? a[i].s : NULL; }\n");
+    add_part("fs", "xs_slurp",
       "static xs_val xs_slurp(const char *p, int bytes) {\n"
       "    FILE *f = p ? fopen(p, \"rb\") : NULL;\n"
       "    xs_val r = xs_arr_new(0);\n"
@@ -4726,44 +4745,44 @@ const CRuntimePart g_c_runtime[] = {
       "    for (size_t i = 0; i < b.n; i++) xs_push(r.a, XS_INT((unsigned char)b.s[i]));\n"
       "    free(b.s);\n"
       "    return r;\n"
-      "}\n" },
-    { "fs", "xs_put_val",
+      "}\n");
+    add_part("fs", "xs_put_val",
       "static int xs_put_val(FILE *f, xs_val v) {\n"
       "    if (v.tag == XT_STR) return fwrite(v.s, 1, strlen(v.s), f) == strlen(v.s);\n"
       "    if (v.tag == XT_ARR)\n"
       "        for (int i = 0; i < v.a->n; i++)\n"
       "            if (fputc(v.a->v[i].tag == XT_INT ? (int)(v.a->v[i].i & 255) : 0, f) == EOF) return 0;\n"
       "    return 1;\n"
-      "}\n" },
-    { "fs", "xs_spill",
+      "}\n");
+    add_part("fs", "xs_spill",
       "static xs_val xs_spill(xs_val *a, int n, const char *mode, int tag) {\n"
       "    FILE *f;\n"
       "    if (n < 2 || a[0].tag != XT_STR || a[1].tag != tag || !(f = fopen(a[0].s, mode))) return XS_BOOL(0);\n"
       "    xs_put_val(f, a[1]);\n"
       "    fclose(f);\n"
       "    return XS_BOOL(1);\n"
-      "}\n" },
-    { "fs", "xs_fs_read",
-      "XS_FN(xs_fs_read) { return xs_slurp(xs_s0(a, n, 0), 0); }\n" },
-    { "fs", "xs_fs_read_bytes",
-      "XS_FN(xs_fs_read_bytes) { return xs_slurp(xs_s0(a, n, 0), 1); }\n" },
-    { "fs", "xs_fs_write",
-      "XS_FN(xs_fs_write) { return xs_spill(a, n, \"wb\", XT_STR); }\n" },
-    { "fs", "xs_fs_write_bytes",
-      "XS_FN(xs_fs_write_bytes) { return xs_spill(a, n, \"wb\", XT_ARR); }\n" },
-    { "fs", "xs_fs_append",
-      "XS_FN(xs_fs_append) { return xs_spill(a, n, \"ab\", XT_STR); }\n" },
-    { "fs", "xs_stat",
-      "static int xs_stat(xs_val *a, int n, struct stat *st) { const char *p = xs_s0(a, n, 0); return p && stat(p, st) == 0; }\n" },
-    { "fs", "xs_fs_exists",
-      "XS_FN(xs_fs_exists) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && access(p, 0) == 0); }\n" },
-    { "fs", "xs_fs_is_dir",
-      "XS_FN(xs_fs_is_dir) { struct stat st; return XS_BOOL(xs_stat(a, n, &st) && S_ISDIR(st.st_mode)); }\n" },
-    { "fs", "xs_fs_is_file",
-      "XS_FN(xs_fs_is_file) { struct stat st; return XS_BOOL(xs_stat(a, n, &st) && S_ISREG(st.st_mode)); }\n" },
-    { "fs", "xs_fs_size",
-      "XS_FN(xs_fs_size) { struct stat st; return XS_INT(xs_stat(a, n, &st) ? (int64_t)st.st_size : -1); }\n" },
-    { "fs", "xs_fs_stat",
+      "}\n");
+    add_part("fs", "xs_fs_read",
+      "XS_FN(xs_fs_read) { return xs_slurp(xs_s0(a, n, 0), 0); }\n");
+    add_part("fs", "xs_fs_read_bytes",
+      "XS_FN(xs_fs_read_bytes) { return xs_slurp(xs_s0(a, n, 0), 1); }\n");
+    add_part("fs", "xs_fs_write",
+      "XS_FN(xs_fs_write) { return xs_spill(a, n, \"wb\", XT_STR); }\n");
+    add_part("fs", "xs_fs_write_bytes",
+      "XS_FN(xs_fs_write_bytes) { return xs_spill(a, n, \"wb\", XT_ARR); }\n");
+    add_part("fs", "xs_fs_append",
+      "XS_FN(xs_fs_append) { return xs_spill(a, n, \"ab\", XT_STR); }\n");
+    add_part("fs", "xs_stat",
+      "static int xs_stat(xs_val *a, int n, struct stat *st) { const char *p = xs_s0(a, n, 0); return p && stat(p, st) == 0; }\n");
+    add_part("fs", "xs_fs_exists",
+      "XS_FN(xs_fs_exists) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && access(p, 0) == 0); }\n");
+    add_part("fs", "xs_fs_is_dir",
+      "XS_FN(xs_fs_is_dir) { struct stat st; return XS_BOOL(xs_stat(a, n, &st) && S_ISDIR(st.st_mode)); }\n");
+    add_part("fs", "xs_fs_is_file",
+      "XS_FN(xs_fs_is_file) { struct stat st; return XS_BOOL(xs_stat(a, n, &st) && S_ISREG(st.st_mode)); }\n");
+    add_part("fs", "xs_fs_size",
+      "XS_FN(xs_fs_size) { struct stat st; return XS_INT(xs_stat(a, n, &st) ? (int64_t)st.st_size : -1); }\n");
+    add_part("fs", "xs_fs_stat",
       "XS_FN(xs_fs_stat) {\n"
       "    struct stat st;\n"
       "    if (!xs_stat(a, n, &st)) return XS_NULL;\n"
@@ -4774,18 +4793,18 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(m.m, \"mtime\", XS_INT((int64_t)st.st_mtime));\n"
       "    xs_set(m.m, \"mode\", XS_INT(st.st_mode & 07777));\n"
       "    return m;\n"
-      "}\n" },
-    { "fs", "xs_fs_remove",
-      "XS_FN(xs_fs_remove) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && unlink(p) == 0); }\n" },
-    { "fs", "xs_mkdir1",
+      "}\n");
+    add_part("fs", "xs_fs_remove",
+      "XS_FN(xs_fs_remove) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && unlink(p) == 0); }\n");
+    add_part("fs", "xs_mkdir1",
       "static int xs_mkdir1(const char *p) {\n"
       "#if defined(_WIN32)\n"
       "    return _mkdir(p);\n"
       "#else\n"
       "    return mkdir(p, 0755);\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "xs_fs_mkdir",
+      "}\n");
+    add_part("fs", "xs_fs_mkdir",
       "XS_FN(xs_fs_mkdir) {\n"
       "    const char *p = xs_s0(a, n, 0);\n"
       "    if (!p) return XS_BOOL(0);\n"
@@ -4793,14 +4812,14 @@ const CRuntimePart g_c_runtime[] = {
       "    for (char *c = q; *c; c++)\n"
       "        if (c > q && (*c == '/' || *c == '\\\\')) { char k = *c; *c = 0; xs_mkdir1(q); *c = k; }\n"
       "    return XS_BOOL(xs_mkdir1(q) == 0 || errno == EEXIST);\n"
-      "}\n" },
-    { "fs", "xs_fs_mkdir_p",
-      "#define xs_fs_mkdir_p xs_fs_mkdir\n" },
-    { "fs", "xs_fs_rmdir",
-      "XS_FN(xs_fs_rmdir) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && rmdir(p) == 0); }\n" },
-    { "fs", "xs_fs_rename",
-      "XS_FN(xs_fs_rename) { const char *p = xs_s0(a, n, 0), *q = xs_s0(a, n, 1); return XS_BOOL(p && q && rename(p, q) == 0); }\n" },
-    { "fs", "xs_fs_copy",
+      "}\n");
+    add_part("fs", "xs_fs_mkdir_p",
+      "#define xs_fs_mkdir_p xs_fs_mkdir\n");
+    add_part("fs", "xs_fs_rmdir",
+      "XS_FN(xs_fs_rmdir) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && rmdir(p) == 0); }\n");
+    add_part("fs", "xs_fs_rename",
+      "XS_FN(xs_fs_rename) { const char *p = xs_s0(a, n, 0), *q = xs_s0(a, n, 1); return XS_BOOL(p && q && rename(p, q) == 0); }\n");
+    add_part("fs", "xs_fs_copy",
       "XS_FN(xs_fs_copy) {\n"
       "    const char *p = xs_s0(a, n, 0), *q = xs_s0(a, n, 1);\n"
       "    FILE *f = p && q ? fopen(p, \"rb\") : NULL, *g = f ? fopen(q, \"wb\") : NULL;\n"
@@ -4811,8 +4830,8 @@ const CRuntimePart g_c_runtime[] = {
       "    fclose(f);\n"
       "    fclose(g);\n"
       "    return XS_BOOL(1);\n"
-      "}\n" },
-    { "fs", "xs_fs_ls",
+      "}\n");
+    add_part("fs", "xs_fs_ls",
       "XS_FN(xs_fs_ls) {\n"
       "    const char *p = xs_s0(a, n, 0);\n"
       "    DIR *d = p ? opendir(p) : NULL;\n"
@@ -4821,10 +4840,10 @@ const CRuntimePart g_c_runtime[] = {
       "    for (struct dirent *e; (e = readdir(d));) if (strcmp(e->d_name, \".\") && strcmp(e->d_name, \"..\")) xs_push(r.a, xs_str(e->d_name));\n"
       "    closedir(d);\n"
       "    return r;\n"
-      "}\n" },
-    { "fs", "xs_fs_list",
-      "#define xs_fs_list xs_fs_ls\n" },
-    { "fs", "xs_walk",
+      "}\n");
+    add_part("fs", "xs_fs_list",
+      "#define xs_fs_list xs_fs_ls\n");
+    add_part("fs", "xs_walk",
       "static void xs_walk(const char *dir, xs_arr *out) {\n"
       "    DIR *d = opendir(dir);\n"
       "    if (!d) return;\n"
@@ -4844,10 +4863,10 @@ const CRuntimePart g_c_runtime[] = {
       "        if (S_ISDIR(st.st_mode)) xs_walk(p, out);\n"
       "    }\n"
       "    closedir(d);\n"
-      "}\n" },
-    { "fs", "xs_fs_walk",
-      "XS_FN(xs_fs_walk) { xs_val r = xs_arr_new(0); if (xs_s0(a, n, 0)) xs_walk(a[0].s, r.a); return r; }\n" },
-    { "fs", "xs_globbed",
+      "}\n");
+    add_part("fs", "xs_fs_walk",
+      "XS_FN(xs_fs_walk) { xs_val r = xs_arr_new(0); if (xs_s0(a, n, 0)) xs_walk(a[0].s, r.a); return r; }\n");
+    add_part("fs", "xs_globbed",
       "static xs_val xs_globbed(xs_val *a, int n, int sorted) {\n"
       "#if defined(_WIN32)\n"
       "    (void)a; (void)n; (void)sorted;\n"
@@ -4861,34 +4880,34 @@ const CRuntimePart g_c_runtime[] = {
       "    globfree(&g);\n"
       "    return r;\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "xs_fs_glob",
-      "XS_FN(xs_fs_glob) { return xs_globbed(a, n, 0); }\n" },
-    { "fs", "xs_fs_join",
+      "}\n");
+    add_part("fs", "xs_fs_glob",
+      "XS_FN(xs_fs_glob) { return xs_globbed(a, n, 0); }\n");
+    add_part("fs", "xs_fs_join",
       "XS_FN(xs_fs_join) {\n"
       "    xs_sb b = {0};\n"
       "    for (int i = 0; i < n; i++) if (a[i].tag == XT_STR) { if (b.n && b.s[b.n - 1] != '/') xs_sbc(&b, '/'); xs_sbs(&b, a[i].s); }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "fs", "xs_fs_basename",
-      "XS_FN(xs_fs_basename) { const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL; return XS_STR(s ? s + 1 : p ? p : \"\"); }\n" },
-    { "fs", "xs_fs_dirname",
-      "XS_FN(xs_fs_dirname) { const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL; return !s ? XS_STR(\".\") : s == p ? XS_STR(\"/\") : xs_strn(p, (size_t)(s - p)); }\n" },
-    { "fs", "xs_fs_ext",
-      "XS_FN(xs_fs_ext) { const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL, *d = p ? strrchr(s ? s : p, '.') : NULL; return XS_STR(d ? d : \"\"); }\n" },
-    { "fs", "xs_real",
+      "}\n");
+    add_part("fs", "xs_fs_basename",
+      "XS_FN(xs_fs_basename) { const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL; return XS_STR(s ? s + 1 : p ? p : \"\"); }\n");
+    add_part("fs", "xs_fs_dirname",
+      "XS_FN(xs_fs_dirname) { const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL; return !s ? XS_STR(\".\") : s == p ? XS_STR(\"/\") : xs_strn(p, (size_t)(s - p)); }\n");
+    add_part("fs", "xs_fs_ext",
+      "XS_FN(xs_fs_ext) { const char *p = xs_s0(a, n, 0), *s = p ? strrchr(p, '/') : NULL, *d = p ? strrchr(s ? s : p, '.') : NULL; return XS_STR(d ? d : \"\"); }\n");
+    add_part("fs", "xs_real",
       "static char *xs_real(const char *p) {\n"
       "#if defined(_WIN32)\n"
       "    return _fullpath(NULL, p, 0);\n"
       "#else\n"
       "    return realpath(p, NULL);\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "xs_fs_realpath",
-      "XS_FN(xs_fs_realpath) { const char *p = xs_s0(a, n, 0); char *r = p ? xs_real(p) : NULL; return r ? XS_STR(r) : XS_NULL; }\n" },
-    { "fs", "xs_fs_abs",
-      "XS_FN(xs_fs_abs) { xs_val r = xs_fs_realpath(a, n); return r.tag == XT_STR ? r : n && a[0].tag == XT_STR ? a[0] : XS_STR(\"\"); }\n" },
-    { "fs", "xs_fs_temp_dir",
+      "}\n");
+    add_part("fs", "xs_fs_realpath",
+      "XS_FN(xs_fs_realpath) { const char *p = xs_s0(a, n, 0); char *r = p ? xs_real(p) : NULL; return r ? XS_STR(r) : XS_NULL; }\n");
+    add_part("fs", "xs_fs_abs",
+      "XS_FN(xs_fs_abs) { xs_val r = xs_fs_realpath(a, n); return r.tag == XT_STR ? r : n && a[0].tag == XT_STR ? a[0] : XS_STR(\"\"); }\n");
+    add_part("fs", "xs_fs_temp_dir",
       "XS_FN(xs_fs_temp_dir) {\n"
       "    (void)a; (void)n;\n"
       "    const char *t = getenv(\"TMPDIR\");\n"
@@ -4899,8 +4918,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (!t) t = \"/tmp\";\n"
       "    char *r = xs_real(t);\n"
       "    return XS_STR(r ? r : t);\n"
-      "}\n" },
-    { "fs", "xs_fs_temp_file",
+      "}\n");
+    add_part("fs", "xs_fs_temp_file",
       "XS_FN(xs_fs_temp_file) {\n"
       "    const char *d = xs_fs_temp_dir(a, n).s;\n"
       "    char *t = xs_alloc(strlen(d) + 24);\n"
@@ -4915,8 +4934,8 @@ const CRuntimePart g_c_runtime[] = {
       "    close(fd);\n"
       "#endif\n"
       "    return XS_STR(t);\n"
-      "}\n" },
-    { "fs", "xs_fs_read_lines",
+      "}\n");
+    add_part("fs", "xs_fs_read_lines",
       "XS_FN(xs_fs_read_lines) {\n"
       "    const char *p = xs_s0(a, n, 0);\n"
       "    FILE *f = p ? fopen(p, \"rb\") : NULL;\n"
@@ -4925,8 +4944,8 @@ const CRuntimePart g_c_runtime[] = {
       "    for (char *s; (s = xs_readline(f));) xs_push(r.a, XS_STR(s));\n"
       "    fclose(f);\n"
       "    return r;\n"
-      "}\n" },
-    { "fs", "xs_fs_chmod",
+      "}\n");
+    add_part("fs", "xs_fs_chmod",
       "XS_FN(xs_fs_chmod) {\n"
       "#if defined(_WIN32)\n"
       "    (void)a; (void)n;\n"
@@ -4935,8 +4954,8 @@ const CRuntimePart g_c_runtime[] = {
       "    const char *p = xs_s0(a, n, 0);\n"
       "    return XS_BOOL(p && n > 1 && a[1].tag == XT_INT && chmod(p, (mode_t)a[1].i) == 0);\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "xs_fs_symlink",
+      "}\n");
+    add_part("fs", "xs_fs_symlink",
       "XS_FN(xs_fs_symlink) {\n"
       "#if defined(_WIN32)\n"
       "    (void)a; (void)n;\n"
@@ -4945,8 +4964,8 @@ const CRuntimePart g_c_runtime[] = {
       "    const char *p = xs_s0(a, n, 0), *q = xs_s0(a, n, 1);\n"
       "    return XS_BOOL(p && q && symlink(p, q) == 0);\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "xs_fs_readlink",
+      "}\n");
+    add_part("fs", "xs_fs_readlink",
       "XS_FN(xs_fs_readlink) {\n"
       "#if !defined(_WIN32)\n"
       "    char b[4096];\n"
@@ -4956,14 +4975,14 @@ const CRuntimePart g_c_runtime[] = {
       "#endif\n"
       "    (void)a; (void)n;\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "fs", "xs_file",
+      "}\n");
+    add_part("fs", "xs_file",
       "/* streams: a module with its FILE in _fd and its functions beside it */\n"
       "static FILE *xs_file(xs_val *a, int n) {\n"
       "    xs_val *f = n && xs_is_map(a[0]) ? xs_get(a[0].m, \"_fd\") : NULL;\n"
       "    return f && f->tag == XT_INT ? (FILE *)(uintptr_t)f->i : NULL;\n"
-      "}\n" },
-    { "fs", "xs_fs_stream_read_bytes",
+      "}\n");
+    add_part("fs", "xs_fs_stream_read_bytes",
       "XS_FN(xs_fs_stream_read_bytes) {\n"
       "    FILE *f = xs_file(a, n);\n"
       "    int64_t k = n > 1 && a[1].tag == XT_INT ? a[1].i : 4096;\n"
@@ -4976,29 +4995,29 @@ const CRuntimePart g_c_runtime[] = {
       "    for (size_t i = 0; i < got; i++) xs_push(r.a, XS_INT(b[i]));\n"
       "    free(b);\n"
       "    return got ? r : XS_NULL;\n"
-      "}\n" },
-    { "fs", "xs_fs_stream_read",
+      "}\n");
+    add_part("fs", "xs_fs_stream_read",
       "XS_FN(xs_fs_stream_read) {\n"
       "    xs_val b = xs_fs_stream_read_bytes(a, n);\n"
       "    return b.tag == XT_NULL ? b : xs_b___xs_b2s(&b, 1);\n"
-      "}\n" },
-    { "fs", "xs_fs_stream_read_line",
-      "XS_FN(xs_fs_stream_read_line) { FILE *f = xs_file(a, n); char *s = f ? xs_readline(f) : NULL; return s ? XS_STR(s) : XS_NULL; }\n" },
-    { "fs", "xs_fs_stream_read_all",
+      "}\n");
+    add_part("fs", "xs_fs_stream_read_line",
+      "XS_FN(xs_fs_stream_read_line) { FILE *f = xs_file(a, n); char *s = f ? xs_readline(f) : NULL; return s ? XS_STR(s) : XS_NULL; }\n");
+    add_part("fs", "xs_fs_stream_read_all",
       "XS_FN(xs_fs_stream_read_all) {\n"
       "    FILE *f = xs_file(a, n);\n"
       "    xs_sb b = {0};\n"
       "    if (!f) return XS_NULL;\n"
       "    for (int c; (c = fgetc(f)) != EOF;) xs_sbc(&b, (char)c);\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "fs", "xs_fs_stream_write",
-      "XS_FN(xs_fs_stream_write) { FILE *f = xs_file(a, n); return XS_BOOL(f && n > 1 && xs_put_val(f, a[1])); }\n" },
-    { "fs", "xs_fs_stream_flush",
-      "XS_FN(xs_fs_stream_flush) { FILE *f = xs_file(a, n); if (f) fflush(f); return XS_NULL; }\n" },
-    { "fs", "xs_fs_stream_close",
-      "XS_FN(xs_fs_stream_close) { FILE *f = xs_file(a, n); if (f) { fclose(f); xs_set(a[0].m, \"_fd\", XS_INT(0)); } return XS_NULL; }\n" },
-    { "fs", "xs_stream",
+      "}\n");
+    add_part("fs", "xs_fs_stream_write",
+      "XS_FN(xs_fs_stream_write) { FILE *f = xs_file(a, n); return XS_BOOL(f && n > 1 && xs_put_val(f, a[1])); }\n");
+    add_part("fs", "xs_fs_stream_flush",
+      "XS_FN(xs_fs_stream_flush) { FILE *f = xs_file(a, n); if (f) fflush(f); return XS_NULL; }\n");
+    add_part("fs", "xs_fs_stream_close",
+      "XS_FN(xs_fs_stream_close) { FILE *f = xs_file(a, n); if (f) { fclose(f); xs_set(a[0].m, \"_fd\", XS_INT(0)); } return XS_NULL; }\n");
+    add_part("fs", "xs_stream",
       "static xs_val xs_stream(xs_val *a, int n, const char *mode) {\n"
       "    const char *p = xs_s0(a, n, 0);\n"
       "    FILE *f = p ? fopen(p, mode) : NULL;\n"
@@ -5012,40 +5031,40 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(m.m, \"close\", XS_NAT(xs_fs_stream_close));\n"
       "    m.tag = XT_MOD;\n"
       "    return m;\n"
-      "}\n" },
-    { "fs", "xs_fs_read_stream",
-      "XS_FN(xs_fs_read_stream) { return xs_stream(a, n, \"rb\"); }\n" },
-    { "fs", "xs_fs_write_stream",
-      "XS_FN(xs_fs_write_stream) { return xs_stream(a, n, \"wb\"); }\n" },
-    { "fs", "xs_os_args",
-      "static xs_val xs_os_args(void) { return xs_args(); }\n" },
-    { "fs", "xs_os_cwd",
-      "XS_FN(xs_os_cwd) { (void)a; (void)n; char b[4096]; return getcwd(b, sizeof b) ? xs_str(b) : XS_NULL; }\n" },
-    { "fs", "xs_os_chdir",
-      "XS_FN(xs_os_chdir) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && chdir(p) == 0); }\n" },
-    { "fs", "xs_os_home",
-      "XS_FN(xs_os_home) { (void)a; (void)n; const char *h = getenv(\"HOME\"); return XS_STR(h ? h : \"\"); }\n" },
-    { "fs", "xs_os_tempdir",
-      "XS_FN(xs_os_tempdir) { (void)a; (void)n; const char *t = getenv(\"TMPDIR\"); return XS_STR(t ? t : \"/tmp\"); }\n" },
-    { "fs", "xs_os_mkdir",
-      "#define xs_os_mkdir xs_fs_mkdir\n" },
-    { "fs", "xs_os_rmdir",
-      "#define xs_os_rmdir xs_fs_rmdir\n" },
-    { "fs", "xs_os_remove",
-      "#define xs_os_remove xs_fs_remove\n" },
-    { "fs", "xs_os_rename",
-      "#define xs_os_rename xs_fs_rename\n" },
-    { "fs", "xs_os_exists",
-      "#define xs_os_exists xs_fs_exists\n" },
-    { "fs", "xs_os_is_file",
-      "#define xs_os_is_file xs_fs_is_file\n" },
-    { "fs", "xs_os_is_dir",
-      "#define xs_os_is_dir xs_fs_is_dir\n" },
-    { "fs", "xs_os_list_dir",
-      "#define xs_os_list_dir xs_fs_ls\n" },
-    { "fs", "xs_os_glob",
-      "XS_FN(xs_os_glob) { return xs_globbed(a, n, 1); }\n" },
-    { "fs", "xs_os_cpu_count",
+      "}\n");
+    add_part("fs", "xs_fs_read_stream",
+      "XS_FN(xs_fs_read_stream) { return xs_stream(a, n, \"rb\"); }\n");
+    add_part("fs", "xs_fs_write_stream",
+      "XS_FN(xs_fs_write_stream) { return xs_stream(a, n, \"wb\"); }\n");
+    add_part("fs", "xs_os_args",
+      "static xs_val xs_os_args(void) { return xs_args(); }\n");
+    add_part("fs", "xs_os_cwd",
+      "XS_FN(xs_os_cwd) { (void)a; (void)n; char b[4096]; return getcwd(b, sizeof b) ? xs_str(b) : XS_NULL; }\n");
+    add_part("fs", "xs_os_chdir",
+      "XS_FN(xs_os_chdir) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && chdir(p) == 0); }\n");
+    add_part("fs", "xs_os_home",
+      "XS_FN(xs_os_home) { (void)a; (void)n; const char *h = getenv(\"HOME\"); return XS_STR(h ? h : \"\"); }\n");
+    add_part("fs", "xs_os_tempdir",
+      "XS_FN(xs_os_tempdir) { (void)a; (void)n; const char *t = getenv(\"TMPDIR\"); return XS_STR(t ? t : \"/tmp\"); }\n");
+    add_part("fs", "xs_os_mkdir",
+      "#define xs_os_mkdir xs_fs_mkdir\n");
+    add_part("fs", "xs_os_rmdir",
+      "#define xs_os_rmdir xs_fs_rmdir\n");
+    add_part("fs", "xs_os_remove",
+      "#define xs_os_remove xs_fs_remove\n");
+    add_part("fs", "xs_os_rename",
+      "#define xs_os_rename xs_fs_rename\n");
+    add_part("fs", "xs_os_exists",
+      "#define xs_os_exists xs_fs_exists\n");
+    add_part("fs", "xs_os_is_file",
+      "#define xs_os_is_file xs_fs_is_file\n");
+    add_part("fs", "xs_os_is_dir",
+      "#define xs_os_is_dir xs_fs_is_dir\n");
+    add_part("fs", "xs_os_list_dir",
+      "#define xs_os_list_dir xs_fs_ls\n");
+    add_part("fs", "xs_os_glob",
+      "XS_FN(xs_os_glob) { return xs_globbed(a, n, 1); }\n");
+    add_part("fs", "xs_os_cpu_count",
       "XS_FN(xs_os_cpu_count) {\n"
       "    (void)a; (void)n;\n"
       "#if defined(_WIN32)\n"
@@ -5056,10 +5075,10 @@ const CRuntimePart g_c_runtime[] = {
       "    long c = sysconf(_SC_NPROCESSORS_ONLN);\n"
       "    return XS_INT(c > 0 ? c : 1);\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "xs_os_pid",
-      "XS_FN(xs_os_pid) { (void)a; (void)n; return XS_INT(getpid()); }\n" },
-    { "fs", "xs_os_ppid",
+      "}\n");
+    add_part("fs", "xs_os_pid",
+      "XS_FN(xs_os_pid) { (void)a; (void)n; return XS_INT(getpid()); }\n");
+    add_part("fs", "xs_os_ppid",
       "XS_FN(xs_os_ppid) {\n"
       "    (void)a; (void)n;\n"
       "#if defined(_WIN32)\n"
@@ -5067,16 +5086,16 @@ const CRuntimePart g_c_runtime[] = {
       "#else\n"
       "    return XS_INT(getppid());\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "xs_os_exit",
-      "XS_FN(xs_os_exit) { xs_fire(\"on_exit\"); fflush(stdout); exit(n && a[0].tag == XT_INT ? (int)a[0].i : 0); return XS_NULL; }\n" },
-    { "fs", "xs_os_getenv",
-      "XS_FN(xs_os_getenv) { const char *p = xs_s0(a, n, 0), *v = p ? getenv(p) : NULL; return v ? xs_str(v) : p && n > 1 ? a[1] : XS_NULL; }\n" },
-    { "fs", "xs_os_env",
-      "#define xs_os_env xs_os_getenv\n" },
-    { "fs", "xs_os_hasenv",
-      "XS_FN(xs_os_hasenv) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && getenv(p)); }\n" },
-    { "fs", "xs_os_setenv",
+      "}\n");
+    add_part("fs", "xs_os_exit",
+      "XS_FN(xs_os_exit) { xs_fire(\"on_exit\"); fflush(stdout); exit(n && a[0].tag == XT_INT ? (int)a[0].i : 0); return XS_NULL; }\n");
+    add_part("fs", "xs_os_getenv",
+      "XS_FN(xs_os_getenv) { const char *p = xs_s0(a, n, 0), *v = p ? getenv(p) : NULL; return v ? xs_str(v) : p && n > 1 ? a[1] : XS_NULL; }\n");
+    add_part("fs", "xs_os_env",
+      "#define xs_os_env xs_os_getenv\n");
+    add_part("fs", "xs_os_hasenv",
+      "XS_FN(xs_os_hasenv) { const char *p = xs_s0(a, n, 0); return XS_BOOL(p && getenv(p)); }\n");
+    add_part("fs", "xs_os_setenv",
       "XS_FN(xs_os_setenv) {\n"
       "    const char *p = xs_s0(a, n, 0), *v = xs_s0(a, n, 1);\n"
       "#if defined(_WIN32)\n"
@@ -5084,12 +5103,12 @@ const CRuntimePart g_c_runtime[] = {
       "#else\n"
       "    return XS_BOOL(p && v && setenv(p, v, 1) == 0);\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "",
+      "}\n");
+    add_part("fs", "",
       "#if !defined(_WIN32)\n"
       "extern char **environ;\n"
-      "#endif\n" },
-    { "fs", "xs_os_environ",
+      "#endif\n");
+    add_part("fs", "xs_os_environ",
       "XS_FN(xs_os_environ) {\n"
       "    (void)a; (void)n;\n"
       "    xs_val m = xs_map_new();\n"
@@ -5098,8 +5117,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (q) xs_set(m.m, xs_sdupn(*e, (size_t)(q - *e)), xs_str(q + 1));\n"
       "    }\n"
       "    return m;\n"
-      "}\n" },
-    { "fs", "xs_os_platform",
+      "}\n");
+    add_part("fs", "xs_os_platform",
       "static xs_val xs_os_platform(void) {\n"
       "#if defined(__APPLE__)\n"
       "    return XS_STR(\"darwin\");\n"
@@ -5108,35 +5127,35 @@ const CRuntimePart g_c_runtime[] = {
       "#else\n"
       "    return XS_STR(\"linux\");\n"
       "#endif\n"
-      "}\n" },
-    { "fs", "xs_os_sep",
+      "}\n");
+    add_part("fs", "xs_os_sep",
       "static xs_val xs_os_sep(void) {\n"
       "#if defined(_WIN32)\n"
       "    return XS_STR(\"\\\\\");\n"
       "#else\n"
       "    return XS_STR(\"/\");\n"
       "#endif\n"
-      "}\n" },
+      "}\n");
     /* ---------------- json ---------------- */
-    { "json", "xs_jp",
+    add_part("json", "xs_jp",
       "/* ---- json ---- */\n"
-      "typedef struct { const char *s; int at, bad, depth; } xs_jp;\n" },
-    { "json", "xs_j_ws",
-      "static void xs_j_ws(xs_jp *p) { while (p->s[p->at] && strchr(\" \\t\\n\\r\", p->s[p->at])) p->at++; }\n" },
-    { "json", "xs_u8put",
+      "typedef struct { const char *s; int at, bad, depth; } xs_jp;\n");
+    add_part("json", "xs_j_ws",
+      "static void xs_j_ws(xs_jp *p) { while (p->s[p->at] && strchr(\" \\t\\n\\r\", p->s[p->at])) p->at++; }\n");
+    add_part("json", "xs_u8put",
       "static void xs_u8put(xs_sb *b, unsigned c) {\n"
       "    if (c < 0x80) xs_sbc(b, (char)c);\n"
       "    else if (c < 0x800) { xs_sbc(b, (char)(0xC0 | c >> 6)); xs_sbc(b, (char)(0x80 | (c & 0x3F))); }\n"
       "    else if (c < 0x10000) { xs_sbc(b, (char)(0xE0 | c >> 12)); xs_sbc(b, (char)(0x80 | (c >> 6 & 0x3F))); xs_sbc(b, (char)(0x80 | (c & 0x3F))); }\n"
       "    else { xs_sbc(b, (char)(0xF0 | c >> 18)); xs_sbc(b, (char)(0x80 | (c >> 12 & 0x3F))); xs_sbc(b, (char)(0x80 | (c >> 6 & 0x3F))); xs_sbc(b, (char)(0x80 | (c & 0x3F))); }\n"
-      "}\n" },
-    { "json", "xs_j_hex",
+      "}\n");
+    add_part("json", "xs_j_hex",
       "static unsigned xs_j_hex(const char *s) {\n"
       "    char h[5] = {0};\n"
       "    for (int i = 0; i < 4 && s[i]; i++) h[i] = s[i];\n"
       "    return (unsigned)strtoul(h, NULL, 16);\n"
-      "}\n" },
-    { "json", "xs_j_str",
+      "}\n");
+    add_part("json", "xs_j_str",
       "static char *xs_j_str(xs_jp *p) {\n"
       "    xs_sb b = {0};\n"
       "    for (p->at++; p->s[p->at] && p->s[p->at] != '\"'; p->at++) {\n"
@@ -5156,8 +5175,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (p->s[p->at] == '\"') p->at++;\n"
       "    return xs_sbz(&b);\n"
-      "}\n" },
-    { "json", "xs_j_val",
+      "}\n");
+    add_part("json", "xs_j_val",
       "static xs_val xs_j_val(xs_jp *p) {\n"
       "    static const struct { const char *t; int tag, i; } word[] = { {\"true\", XT_BOOL, 1}, {\"false\", XT_BOOL, 0}, {\"null\", XT_NULL, 0} };\n"
       "    xs_j_ws(p);\n"
@@ -5210,8 +5229,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (!strncmp(p->s + p->at, word[i].t, strlen(word[i].t))) { p->at += (int)strlen(word[i].t); return (xs_val){.tag = word[i].tag, .i = word[i].i}; }\n"
       "    p->bad = 1;\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "json", "xs_j_quote",
+      "}\n");
+    add_part("json", "xs_j_quote",
       "static void xs_j_quote(xs_sb *b, const char *s) {\n"
       "    xs_sbc(b, '\"');\n"
       "    for (; *s; s++) {\n"
@@ -5219,10 +5238,10 @@ const CRuntimePart g_c_runtime[] = {
       "        if (e) xs_sbs(b, e); else xs_sbc(b, *s);\n"
       "    }\n"
       "    xs_sbc(b, '\"');\n"
-      "}\n" },
-    { "json", "xs_j_line",
-      "static void xs_j_line(xs_sb *b, int ind, int d) { if (ind > 0) { xs_sbc(b, '\\n'); for (int i = 0; i < d * ind; i++) xs_sbc(b, ' '); } }\n" },
-    { "json", "xs_j_put",
+      "}\n");
+    add_part("json", "xs_j_line",
+      "static void xs_j_line(xs_sb *b, int ind, int d) { if (ind > 0) { xs_sbc(b, '\\n'); for (int i = 0; i < d * ind; i++) xs_sbc(b, ' '); } }\n");
+    add_part("json", "xs_j_put",
       "static void xs_j_put(xs_sb *b, xs_val v, int ind, int d) {\n"
       "    char t[64];\n"
       "    if (d > 1024) { xs_sbs(b, \"null\"); return; }\n"
@@ -5247,8 +5266,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (i) xs_j_line(b, ind, d);\n"
       "        xs_sbc(b, '}');\n"
       "    } else xs_sbs(b, \"null\");\n"
-      "}\n" },
-    { "json", "xs_json_parse",
+      "}\n");
+    add_part("json", "xs_json_parse",
       "XS_FN(xs_json_parse) {\n"
       "    if (!n || a[0].tag != XT_STR) return xs_fail(\"JsonError\", \"json.parse: expected string argument\");\n"
       "    xs_jp p = { a[0].s, 0, 0, 0 };\n"
@@ -5257,50 +5276,50 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_j_ws(&p);\n"
       "    if (p.s[p.at]) return xs_fail(\"JsonError\", \"json.parse: trailing data after JSON value at offset %d\", p.at);\n"
       "    return v;\n"
-      "}\n" },
-    { "json", "xs_json_stringify",
+      "}\n");
+    add_part("json", "xs_json_stringify",
       "XS_FN(xs_json_stringify) {\n"
       "    xs_sb b = {0};\n"
       "    if (!n) return XS_STR(\"null\");\n"
       "    xs_j_put(&b, a[0], n > 1 && a[1].tag == XT_INT ? (int)a[1].i : 0, 0);\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "json", "xs_json_pretty",
-      "XS_FN(xs_json_pretty) { return n ? xs_json_stringify((xs_val[]){a[0], XS_INT(2)}, 2) : XS_STR(\"null\"); }\n" },
-    { "json", "xs_j_try",
+      "}\n");
+    add_part("json", "xs_json_pretty",
+      "XS_FN(xs_json_pretty) { return n ? xs_json_stringify((xs_val[]){a[0], XS_INT(2)}, 2) : XS_STR(\"null\"); }\n");
+    add_part("json", "xs_j_try",
       "static int xs_j_try(xs_val *a, int n, xs_val *v) {\n"
       "    xs_jp p = { n && a[0].tag == XT_STR ? a[0].s : \"\", 0, 0, 0 };\n"
       "    *v = xs_j_val(&p);\n"
       "    return !p.bad;\n"
-      "}\n" },
-    { "json", "xs_json_valid",
-      "XS_FN(xs_json_valid) { xs_val v; return XS_BOOL(xs_j_try(a, n, &v)); }\n" },
-    { "json", "xs_json_parse_safe",
-      "XS_FN(xs_json_parse_safe) { xs_val v; return xs_j_try(a, n, &v) ? v : XS_NULL; }\n" },
-    { "json", "xs_json_encode",
-      "#define xs_json_encode xs_json_stringify\n" },
-    { "json", "xs_json_dumps",
-      "#define xs_json_dumps xs_json_stringify\n" },
-    { "json", "xs_json_decode",
-      "#define xs_json_decode xs_json_parse\n" },
-    { "json", "xs_json_loads",
-      "#define xs_json_loads xs_json_parse\n" },
+      "}\n");
+    add_part("json", "xs_json_valid",
+      "XS_FN(xs_json_valid) { xs_val v; return XS_BOOL(xs_j_try(a, n, &v)); }\n");
+    add_part("json", "xs_json_parse_safe",
+      "XS_FN(xs_json_parse_safe) { xs_val v; return xs_j_try(a, n, &v) ? v : XS_NULL; }\n");
+    add_part("json", "xs_json_encode",
+      "#define xs_json_encode xs_json_stringify\n");
+    add_part("json", "xs_json_dumps",
+      "#define xs_json_dumps xs_json_stringify\n");
+    add_part("json", "xs_json_decode",
+      "#define xs_json_decode xs_json_parse\n");
+    add_part("json", "xs_json_loads",
+      "#define xs_json_loads xs_json_parse\n");
     /* ---------------- process ---------------- */
-    { "process", "",
+    add_part("process", "",
       "/* ---- process ---- */\n"
       "#if !defined(_WIN32)\n"
       "#  include <signal.h>\n"
       "#  include <sys/wait.h>\n"
-      "#endif\n" },
-    { "process", "xs_pr_s",
-      "static const char *xs_pr_s(xs_val *a, int n, int i) { return i < n && a[i].tag == XT_STR ? a[i].s : NULL; }\n" },
-    { "process", "xs_process_pid",
-      "XS_FN(xs_process_pid) { (void)a; (void)n; return XS_INT(getpid()); }\n" },
-    { "process", "xs_process_cwd",
-      "XS_FN(xs_process_cwd) { (void)a; (void)n; char b[4096]; return getcwd(b, sizeof b) ? xs_str(b) : XS_STR(\".\"); }\n" },
-    { "process", "xs_process_exit",
-      "XS_FN(xs_process_exit) { xs_fire(\"on_exit\"); fflush(stdout); exit(n && a[0].tag == XT_INT ? (int)a[0].i : 0); return XS_NULL; }\n" },
-    { "process", "xs_process_env",
+      "#endif\n");
+    add_part("process", "xs_pr_s",
+      "static const char *xs_pr_s(xs_val *a, int n, int i) { return i < n && a[i].tag == XT_STR ? a[i].s : NULL; }\n");
+    add_part("process", "xs_process_pid",
+      "XS_FN(xs_process_pid) { (void)a; (void)n; return XS_INT(getpid()); }\n");
+    add_part("process", "xs_process_cwd",
+      "XS_FN(xs_process_cwd) { (void)a; (void)n; char b[4096]; return getcwd(b, sizeof b) ? xs_str(b) : XS_STR(\".\"); }\n");
+    add_part("process", "xs_process_exit",
+      "XS_FN(xs_process_exit) { xs_fire(\"on_exit\"); fflush(stdout); exit(n && a[0].tag == XT_INT ? (int)a[0].i : 0); return XS_NULL; }\n");
+    add_part("process", "xs_process_env",
       "XS_FN(xs_process_env) {\n"
       "    const char *k = xs_pr_s(a, n, 0), *v = xs_pr_s(a, n, 1);\n"
       "    if (!k) return XS_NULL;\n"
@@ -5314,10 +5333,10 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    v = getenv(k);\n"
       "    return v ? xs_str(v) : XS_NULL;\n"
-      "}\n" },
-    { "process", "xs_process_exec",
-      "XS_FN(xs_process_exec) { const char *c = xs_pr_s(a, n, 0); fflush(stdout); return XS_INT(c ? system(c) : -1); }\n" },
-    { "process", "xs_process_run",
+      "}\n");
+    add_part("process", "xs_process_exec",
+      "XS_FN(xs_process_exec) { const char *c = xs_pr_s(a, n, 0); fflush(stdout); return XS_INT(c ? system(c) : -1); }\n");
+    add_part("process", "xs_process_run",
       "XS_FN(xs_process_run) {\n"
       "    const char *c = xs_pr_s(a, n, 0);\n"
       "    if (!c) return XS_NULL;\n"
@@ -5343,8 +5362,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(r.m, \"stdout\", XS_STR(xs_sbz(&b)));\n"
       "    xs_set(r.m, \"code\", XS_INT(code));\n"
       "    return r;\n"
-      "}\n" },
-    { "process", "xs_pr_err xs_pr_fd xs_pr_get xs_pr_kill xs_pr_out xs_pr_wait xs_pr_write xs_process_spawn",
+      "}\n");
+    add_part("process", "xs_pr_err xs_pr_fd xs_pr_get xs_pr_kill xs_pr_out xs_pr_wait xs_pr_write xs_process_spawn",
       "#if defined(_WIN32)\n"
       "XS_FN(xs_process_spawn) { (void)a; (void)n; return xs_fail(\"NotSupported\", \"process.spawn isn't available on windows here\"); }\n"
       "#else\n"
@@ -5405,17 +5424,17 @@ const CRuntimePart g_c_runtime[] = {
       "    p.tag = XT_MOD;\n"
       "    return p;\n"
       "}\n"
-      "#endif\n" },
+      "#endif\n");
     /* ---------------- remod ---------------- */
-    { "remod", "xs_re_open",
+    add_part("remod", "xs_re_open",
       "/* ---- the re module ---- */\n"
       "static int xs_re_open(xs_val *a, int n, int want, xs_re *re) {\n"
       "    for (int i = 0; i < want; i++) if (i >= n || a[i].tag != XT_STR) return 0;\n"
       "    if (xs_re_compile(re, a[0].s, 1)) return 1;\n"
       "    xs_fail(\"RegexError\", \"invalid regular expression: %s\", a[0].s);\n"
       "    return 0;\n"
-      "}\n" },
-    { "remod", "xs_re_test",
+      "}\n");
+    add_part("remod", "xs_re_test",
       "XS_FN(xs_re_test) {\n"
       "    xs_re re;\n"
       "    int m[XS_RE_GROUPS * 2], ok;\n"
@@ -5423,12 +5442,12 @@ const CRuntimePart g_c_runtime[] = {
       "    ok = xs_re_seek(&re, a[1].s, 0, m);\n"
       "    free(re.p);\n"
       "    return XS_BOOL(ok);\n"
-      "}\n" },
-    { "remod", "xs_re_is_match",
-      "#define xs_re_is_match xs_re_test\n" },
-    { "remod", "xs_re_search",
-      "#define xs_re_search xs_re_test\n" },
-    { "remod", "xs_re_match",
+      "}\n");
+    add_part("remod", "xs_re_is_match",
+      "#define xs_re_is_match xs_re_test\n");
+    add_part("remod", "xs_re_search",
+      "#define xs_re_search xs_re_test\n");
+    add_part("remod", "xs_re_match",
       "XS_FN(xs_re_match) {\n"
       "    xs_re re;\n"
       "    int m[XS_RE_GROUPS * 2], ok;\n"
@@ -5436,8 +5455,8 @@ const CRuntimePart g_c_runtime[] = {
       "    ok = xs_re_seek(&re, a[1].s, 0, m);\n"
       "    free(re.p);\n"
       "    return ok ? xs_strn(a[1].s + m[0], (size_t)(m[1] - m[0])) : XS_NULL;\n"
-      "}\n" },
-    { "remod", "xs_re_groups",
+      "}\n");
+    add_part("remod", "xs_re_groups",
       "XS_FN(xs_re_groups) {\n"
       "    xs_re re;\n"
       "    int m[XS_RE_GROUPS * 2];\n"
@@ -5448,8 +5467,8 @@ const CRuntimePart g_c_runtime[] = {
       "            xs_push(r.a, m[2 * g] < 0 || m[2 * g + 1] < 0 ? XS_NULL : xs_strn(a[1].s + m[2 * g], (size_t)(m[2 * g + 1] - m[2 * g])));\n"
       "    free(re.p);\n"
       "    return r;\n"
-      "}\n" },
-    { "remod", "xs_re_find_all",
+      "}\n");
+    add_part("remod", "xs_re_find_all",
       "XS_FN(xs_re_find_all) {\n"
       "    xs_re re;\n"
       "    int m[XS_RE_GROUPS * 2];\n"
@@ -5459,10 +5478,10 @@ const CRuntimePart g_c_runtime[] = {
       "        xs_push(r.a, xs_strn(a[1].s + m[0], (size_t)(m[1] - m[0])));\n"
       "    free(re.p);\n"
       "    return r;\n"
-      "}\n" },
-    { "remod", "xs_re_findall",
-      "#define xs_re_findall xs_re_find_all\n" },
-    { "remod", "xs_re_fill",
+      "}\n");
+    add_part("remod", "xs_re_findall",
+      "#define xs_re_findall xs_re_find_all\n");
+    add_part("remod", "xs_re_fill",
       "/* $1, $& and \\1 in what replaces a match */\n"
       "static void xs_re_fill(xs_sb *b, const char *s, const int *m, const char *t) {\n"
       "    for (; *t; t++) {\n"
@@ -5474,8 +5493,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (m[2 * g] >= 0 && m[2 * g + 1] > m[2 * g]) xs_sbn(b, s + m[2 * g], (size_t)(m[2 * g + 1] - m[2 * g]));\n"
       "        t++;\n"
       "    }\n"
-      "}\n" },
-    { "remod", "xs_re_sub",
+      "}\n");
+    add_part("remod", "xs_re_sub",
       "static xs_val xs_re_sub(xs_val *a, int n, int all) {\n"
       "    xs_re re;\n"
       "    int m[XS_RE_GROUPS * 2], at = 0;\n"
@@ -5494,12 +5513,12 @@ const CRuntimePart g_c_runtime[] = {
       "    if (at < l) xs_sbs(&b, s + at);\n"
       "    free(re.p);\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "remod", "xs_re_replace",
-      "XS_FN(xs_re_replace) { return xs_re_sub(a, n, 0); }\n" },
-    { "remod", "xs_re_replace_all",
-      "XS_FN(xs_re_replace_all) { return xs_re_sub(a, n, 1); }\n" },
-    { "remod", "xs_re_split",
+      "}\n");
+    add_part("remod", "xs_re_replace",
+      "XS_FN(xs_re_replace) { return xs_re_sub(a, n, 0); }\n");
+    add_part("remod", "xs_re_replace_all",
+      "XS_FN(xs_re_replace_all) { return xs_re_sub(a, n, 1); }\n");
+    add_part("remod", "xs_re_split",
       "XS_FN(xs_re_split) {\n"
       "    xs_re re;\n"
       "    int m[XS_RE_GROUPS * 2], at = 0;\n"
@@ -5514,86 +5533,86 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_push(r.a, XS_STR(at < l ? a[1].s + at : \"\"));\n"
       "    free(re.p);\n"
       "    return r;\n"
-      "}\n" },
+      "}\n");
     /* ---------------- small ---------------- */
-    { "small", "xs_rngs",
+    add_part("small", "xs_rngs",
       "/* ---- random ---- */\n"
-      "static uint64_t xs_rngs;\n" },
-    { "small", "xs_rng_seed",
+      "static uint64_t xs_rngs;\n");
+    add_part("small", "xs_rng_seed",
       "static void xs_rng_seed(uint64_t n) {\n"
       "    n += 0x9E3779B97F4A7C15ULL;\n"
       "    n = (n ^ (n >> 30)) * 0xBF58476D1CE4E5B9ULL;\n"
       "    n = (n ^ (n >> 27)) * 0x94D049BB133111EBULL;\n"
       "    n ^= n >> 31;\n"
       "    xs_rngs = n ? n : 1;\n"
-      "}\n" },
-    { "small", "xs_rng_next",
+      "}\n");
+    add_part("small", "xs_rng_next",
       "static uint64_t xs_rng_next(void) {\n"
       "    if (!xs_rngs) { double t = xs_now(); xs_rng_seed((uint64_t)(t * 1e6) ^ (uint64_t)(uintptr_t)&t); }\n"
       "    xs_rngs ^= xs_rngs >> 12;\n"
       "    xs_rngs ^= xs_rngs << 25;\n"
       "    xs_rngs ^= xs_rngs >> 27;\n"
       "    return xs_rngs * 0x2545F4914F6CDD1DULL;\n"
-      "}\n" },
-    { "small", "xs_rng_below",
-      "static int64_t xs_rng_below(int64_t n) { return n > 0 ? (int64_t)((xs_rng_next() >> 1) % (uint64_t)n) : 0; }\n" },
-    { "small", "xs_rng_unit",
-      "static double xs_rng_unit(void) { return (double)(xs_rng_next() >> 11) / 9007199254740992.0; }\n" },
-    { "small", "xs_random_seed",
-      "XS_FN(xs_random_seed) { if (n && a[0].tag == XT_INT) xs_rng_seed((uint64_t)a[0].i); return XS_NULL; }\n" },
-    { "small", "xs_random_int",
+      "}\n");
+    add_part("small", "xs_rng_below",
+      "static int64_t xs_rng_below(int64_t n) { return n > 0 ? (int64_t)((xs_rng_next() >> 1) % (uint64_t)n) : 0; }\n");
+    add_part("small", "xs_rng_unit",
+      "static double xs_rng_unit(void) { return (double)(xs_rng_next() >> 11) / 9007199254740992.0; }\n");
+    add_part("small", "xs_random_seed",
+      "XS_FN(xs_random_seed) { if (n && a[0].tag == XT_INT) xs_rng_seed((uint64_t)a[0].i); return XS_NULL; }\n");
+    add_part("small", "xs_random_int",
       "XS_FN(xs_random_int) {\n"
       "    int64_t lo = n > 0 && a[0].tag == XT_INT ? a[0].i : 0, hi = n > 1 && a[1].tag == XT_INT ? a[1].i : 100;\n"
       "    if (hi < lo) { int64_t t = lo; lo = hi; hi = t; }\n"
       "    return XS_INT(lo + xs_rng_below(hi - lo + 1));\n"
-      "}\n" },
-    { "small", "xs_random_float",
-      "XS_FN(xs_random_float) { (void)a; (void)n; return XS_FLOAT(xs_rng_unit()); }\n" },
-    { "small", "xs_random_bool",
-      "XS_FN(xs_random_bool) { (void)a; (void)n; return XS_BOOL(xs_rng_next() >> 63); }\n" },
-    { "small", "xs_random_choice",
-      "XS_FN(xs_random_choice) { return n && a[0].tag == XT_ARR && a[0].a->n ? a[0].a->v[xs_rng_below(a[0].a->n)] : XS_NULL; }\n" },
-    { "small", "xs_random_choices",
+      "}\n");
+    add_part("small", "xs_random_float",
+      "XS_FN(xs_random_float) { (void)a; (void)n; return XS_FLOAT(xs_rng_unit()); }\n");
+    add_part("small", "xs_random_bool",
+      "XS_FN(xs_random_bool) { (void)a; (void)n; return XS_BOOL(xs_rng_next() >> 63); }\n");
+    add_part("small", "xs_random_choice",
+      "XS_FN(xs_random_choice) { return n && a[0].tag == XT_ARR && a[0].a->n ? a[0].a->v[xs_rng_below(a[0].a->n)] : XS_NULL; }\n");
+    add_part("small", "xs_random_choices",
       "XS_FN(xs_random_choices) {\n"
       "    xs_val r = xs_arr_new(0);\n"
       "    if (n > 1 && a[0].tag == XT_ARR && a[0].a->n)\n"
       "        for (int64_t k = a[1].tag == XT_INT ? a[1].i : 1; k > 0; k--) xs_push(r.a, a[0].a->v[xs_rng_below(a[0].a->n)]);\n"
       "    return r;\n"
-      "}\n" },
-    { "small", "xs_random_shuffle",
+      "}\n");
+    add_part("small", "xs_random_shuffle",
       "XS_FN(xs_random_shuffle) {\n"
       "    if (!n || a[0].tag != XT_ARR) return XS_NULL;\n"
       "    xs_val r = xs_arr_of(XT_ARR, a[0].a->v, a[0].a->n);\n"
       "    for (int i = r.a->n - 1; i > 0; i--) { int k = (int)xs_rng_below(i + 1); xs_val t = r.a->v[i]; r.a->v[i] = r.a->v[k]; r.a->v[k] = t; }\n"
       "    return r;\n"
-      "}\n" },
-    { "small", "xs_random_shuffled",
-      "#define xs_random_shuffled xs_random_shuffle\n" },
-    { "small", "xs_random_sample",
+      "}\n");
+    add_part("small", "xs_random_shuffled",
+      "#define xs_random_shuffled xs_random_shuffle\n");
+    add_part("small", "xs_random_sample",
       "XS_FN(xs_random_sample) {\n"
       "    if (n < 2 || a[0].tag != XT_ARR) return xs_arr_new(0);\n"
       "    xs_val r = xs_random_shuffle(a, 1);\n"
       "    int64_t k = a[1].tag == XT_INT && a[1].i > 0 ? a[1].i : 0;\n"
       "    if (r.a->n > k) r.a->n = (int)k;\n"
       "    return r;\n"
-      "}\n" },
-    { "small", "xs_random_uniform",
-      "XS_FN(xs_random_uniform) { double lo = n > 0 ? xs_d(a[0]) : 0.0, hi = n > 1 ? xs_d(a[1]) : 1.0; return XS_FLOAT(lo + xs_rng_unit() * (hi - lo)); }\n" },
-    { "small", "xs_random_gauss",
+      "}\n");
+    add_part("small", "xs_random_uniform",
+      "XS_FN(xs_random_uniform) { double lo = n > 0 ? xs_d(a[0]) : 0.0, hi = n > 1 ? xs_d(a[1]) : 1.0; return XS_FLOAT(lo + xs_rng_unit() * (hi - lo)); }\n");
+    add_part("small", "xs_random_gauss",
       "XS_FN(xs_random_gauss) {\n"
       "    double mu = n > 0 ? xs_d(a[0]) : 0.0, sg = n > 1 ? xs_d(a[1]) : 1.0, u = 1.0 - xs_rng_unit(), v = 1.0 - xs_rng_unit();\n"
       "    return XS_FLOAT(mu + sg * (sqrt(-2.0 * log(u)) * cos(2.0 * 3.14159265358979323846 * v)));\n"
-      "}\n" },
-    { "small", "xs_random_bytes",
-      "XS_FN(xs_random_bytes) { xs_val r = xs_arr_new(0); for (int64_t k = n && a[0].tag == XT_INT ? a[0].i : 0; k > 0; k--) xs_push(r.a, XS_INT((int64_t)(xs_rng_next() >> 56))); return r; }\n" },
-    { "small", "xs_random_hex_str",
+      "}\n");
+    add_part("small", "xs_random_bytes",
+      "XS_FN(xs_random_bytes) { xs_val r = xs_arr_new(0); for (int64_t k = n && a[0].tag == XT_INT ? a[0].i : 0; k > 0; k--) xs_push(r.a, XS_INT((int64_t)(xs_rng_next() >> 56))); return r; }\n");
+    add_part("small", "xs_random_hex_str",
       "XS_FN(xs_random_hex_str) {\n"
       "    xs_sb b = {0};\n"
       "    char t[4];\n"
       "    for (int64_t k = n && a[0].tag == XT_INT ? a[0].i : 0; k > 0; k--) { snprintf(t, sizeof t, \"%02x\", (unsigned)(xs_rng_next() >> 56)); xs_sbs(&b, t); }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "small", "xs_reflect_type_of",
+      "}\n");
+    add_part("small", "xs_reflect_type_of",
       "/* ---- reflect ---- */\n"
       "XS_FN(xs_reflect_type_of) {\n"
       "    xs_val v = XS_A(0);\n"
@@ -5606,8 +5625,8 @@ const CRuntimePart g_c_runtime[] = {
       "    case XT_MAP: { const char *t = xs_sget(v.m, \"__type\"); return XS_STR(t && t[0] ? t : \"map\"); }\n"
       "    default: return XS_STR(xs_typename(v));\n"
       "    }\n"
-      "}\n" },
-    { "small", "xs_reflect_fields",
+      "}\n");
+    add_part("small", "xs_reflect_fields",
       "XS_FN(xs_reflect_fields) {\n"
       "    xs_val r = xs_arr_new(0);\n"
       "    if (n && xs_is_map(a[0])) XS_EACH(a[0].m, k, v) if (strncmp(k, \"__\", 2)) {\n"
@@ -5617,46 +5636,46 @@ const CRuntimePart g_c_runtime[] = {
       "        xs_push(r.a, p);\n"
       "    }\n"
       "    return r;\n"
-      "}\n" },
-    { "small", "xs_reflect_methods",
+      "}\n");
+    add_part("small", "xs_reflect_methods",
       "XS_FN(xs_reflect_methods) {\n"
       "    xs_val r = xs_arr_new(0), *own = n && a[0].tag == XT_MAP ? xs_get(a[0].m, \"__methods\") : NULL;\n"
       "    xs_map *m = own && own->tag == XT_MAP ? own->m : n && a[0].tag == XT_MAP && xs_get(a[0].m, \"__type\") ? a[0].m->proto : NULL;\n"
       "    if (m) XS_EACH(m, k, v) if (xs_callable(v)) xs_push(r.a, XS_STR(k));\n"
       "    xs_sort(r.a, XS_NULL);\n"
       "    return r;\n"
-      "}\n" },
-    { "small", "xs_reflect_is_instance",
+      "}\n");
+    add_part("small", "xs_reflect_is_instance",
       "XS_FN(xs_reflect_is_instance) {\n"
       "    if (n < 2 || a[1].tag != XT_STR) return XS_BOOL(0);\n"
       "    if (a[0].tag == XT_MAP && xs_get(a[0].m, \"__type\")) return XS_BOOL(xs_inst_is(a[0], a[1].s));\n"
       "    int t = a[0].tag, plain = t == XT_NULL || t == XT_BOOL || t == XT_INT || t == XT_FLOAT || t == XT_STR || t == XT_ARR || t == XT_MAP || t == XT_RES;\n"
       "    return XS_BOOL(!strcmp(t == XT_NAT ? \"native_fn\" : plain ? xs_typename(a[0]) : \"unknown\", a[1].s));\n"
-      "}\n" },
-    { "small", "xs_p_base",
+      "}\n");
+    add_part("small", "xs_p_base",
       "/* ---- path ---- */\n"
       "static const char *xs_p_base(const char *s) {\n"
       "    const char *b = s;\n"
       "    for (; *s; s++) if (*s == '/' || *s == '\\\\') b = s + 1;\n"
       "    return b;\n"
-      "}\n" },
-    { "small", "xs_p0",
-      "static const char *xs_p0(xs_val *a, int n) { return n && a[0].tag == XT_STR ? a[0].s : NULL; }\n" },
-    { "small", "xs_path_basename",
-      "XS_FN(xs_path_basename) { const char *p = xs_p0(a, n); return p ? XS_STR(xs_p_base(p)) : XS_NULL; }\n" },
-    { "small", "xs_path_dirname",
+      "}\n");
+    add_part("small", "xs_p0",
+      "static const char *xs_p0(xs_val *a, int n) { return n && a[0].tag == XT_STR ? a[0].s : NULL; }\n");
+    add_part("small", "xs_path_basename",
+      "XS_FN(xs_path_basename) { const char *p = xs_p0(a, n); return p ? XS_STR(xs_p_base(p)) : XS_NULL; }\n");
+    add_part("small", "xs_path_dirname",
       "XS_FN(xs_path_dirname) {\n"
       "    const char *p = xs_p0(a, n), *b = p ? xs_p_base(p) : NULL;\n"
       "    return !p || b == p ? XS_STR(\".\") : b == p + 1 ? XS_STR(\"/\") : xs_strn(p, (size_t)(b - p - 1));\n"
-      "}\n" },
-    { "small", "xs_path_ext",
-      "XS_FN(xs_path_ext) { const char *p = xs_p0(a, n), *d = p ? strrchr(xs_p_base(p), '.') : NULL; return XS_STR(d ? d : \"\"); }\n" },
-    { "small", "xs_path_stem",
+      "}\n");
+    add_part("small", "xs_path_ext",
+      "XS_FN(xs_path_ext) { const char *p = xs_p0(a, n), *d = p ? strrchr(xs_p_base(p), '.') : NULL; return XS_STR(d ? d : \"\"); }\n");
+    add_part("small", "xs_path_stem",
       "XS_FN(xs_path_stem) {\n"
       "    const char *p = xs_p0(a, n), *b = p ? xs_p_base(p) : \"\", *d = strrchr(b, '.');\n"
       "    return d ? xs_strn(b, (size_t)(d - b)) : XS_STR(b);\n"
-      "}\n" },
-    { "small", "xs_path_join",
+      "}\n");
+    add_part("small", "xs_path_join",
       "XS_FN(xs_path_join) {\n"
       "    xs_sb b = {0};\n"
       "    for (int i = 0; i < n; i++) {\n"
@@ -5666,10 +5685,10 @@ const CRuntimePart g_c_runtime[] = {
       "        while (b.n > 1 && (b.s[b.n - 1] == '/' || b.s[b.n - 1] == '\\\\')) b.s[--b.n] = 0;\n"
       "    }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "small", "xs_path_sep",
-      "static xs_val xs_path_sep(void) { return XS_STR(\"/\"); }\n" },
-    { "small", "xs_padded",
+      "}\n");
+    add_part("small", "xs_path_sep",
+      "static xs_val xs_path_sep(void) { return XS_STR(\"/\"); }\n");
+    add_part("small", "xs_padded",
       "/* ---- string and fmt ---- */\n"
       "static xs_val xs_padded(xs_val *a, int n, int left, int right) {\n"
       "    const char *s = n && a[0].tag == XT_STR ? a[0].s : \"\";\n"
@@ -5682,39 +5701,39 @@ const CRuntimePart g_c_runtime[] = {
       "    memset(r, c, (size_t)w);\n"
       "    memcpy(r + lp, s, (size_t)l);\n"
       "    return XS_STR(r);\n"
-      "}\n" },
-    { "small", "xs_s_pad",
-      "static xs_val xs_s_pad(xs_val *a, int n, int l, int r) { return !n ? XS_NULL : a[0].tag != XT_STR ? a[0] : xs_padded(a, n, l, r); }\n" },
-    { "small", "xs_string_pad_left",
-      "XS_FN(xs_string_pad_left) { return xs_s_pad(a, n, 1, 0); }\n" },
-    { "small", "xs_string_pad_right",
-      "XS_FN(xs_string_pad_right) { return xs_s_pad(a, n, 0, 1); }\n" },
-    { "small", "xs_string_center",
-      "XS_FN(xs_string_center) { return xs_s_pad(a, n, 1, 1); }\n" },
-    { "small", "xs_string_truncate",
+      "}\n");
+    add_part("small", "xs_s_pad",
+      "static xs_val xs_s_pad(xs_val *a, int n, int l, int r) { return !n ? XS_NULL : a[0].tag != XT_STR ? a[0] : xs_padded(a, n, l, r); }\n");
+    add_part("small", "xs_string_pad_left",
+      "XS_FN(xs_string_pad_left) { return xs_s_pad(a, n, 1, 0); }\n");
+    add_part("small", "xs_string_pad_right",
+      "XS_FN(xs_string_pad_right) { return xs_s_pad(a, n, 0, 1); }\n");
+    add_part("small", "xs_string_center",
+      "XS_FN(xs_string_center) { return xs_s_pad(a, n, 1, 1); }\n");
+    add_part("small", "xs_string_truncate",
       "XS_FN(xs_string_truncate) {\n"
       "    if (n < 2 || a[0].tag != XT_STR) return XS_A(0);\n"
       "    const char *suf = n > 2 && a[2].tag == XT_STR ? a[2].s : \"...\";\n"
       "    int64_t w = a[1].tag == XT_INT ? a[1].i : 0, keep = w - (int64_t)strlen(suf);\n"
       "    if ((int64_t)strlen(a[0].s) <= w) return a[0];\n"
       "    return xs_cat(xs_strn(a[0].s, (size_t)(keep > 0 ? keep : 0)), XS_STR(suf));\n"
-      "}\n" },
-    { "small", "xs_string_camel_to_snake",
+      "}\n");
+    add_part("small", "xs_string_camel_to_snake",
       "XS_FN(xs_string_camel_to_snake) {\n"
       "    xs_sb b = {0};\n"
       "    if (!n || a[0].tag != XT_STR) return XS_NULL;\n"
       "    for (const char *s = a[0].s; *s; s++) { if (isupper((unsigned char)*s) && s > a[0].s) xs_sbc(&b, '_'); xs_sbc(&b, (char)tolower((unsigned char)*s)); }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "small", "xs_string_snake_to_camel",
+      "}\n");
+    add_part("small", "xs_string_snake_to_camel",
       "XS_FN(xs_string_snake_to_camel) {\n"
       "    xs_sb b = {0};\n"
       "    int up = 0;\n"
       "    if (!n || a[0].tag != XT_STR) return XS_NULL;\n"
       "    for (const char *s = a[0].s; *s; s++) { if (*s == '_') { up = 1; continue; } xs_sbc(&b, up ? (char)toupper((unsigned char)*s) : *s); up = 0; }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "small", "xs_string_escape_html",
+      "}\n");
+    add_part("small", "xs_string_escape_html",
       "XS_FN(xs_string_escape_html) {\n"
       "    xs_sb b = {0};\n"
       "    if (!n || a[0].tag != XT_STR) return XS_NULL;\n"
@@ -5726,8 +5745,8 @@ const CRuntimePart g_c_runtime[] = {
       "        else if (*s == '\\'') xs_sbs(&b, \"&#39;\");\n"
       "        else xs_sbc(&b, *s);\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "small", "xs_string_is_numeric",
+      "}\n");
+    add_part("small", "xs_string_is_numeric",
       "XS_FN(xs_string_is_numeric) {\n"
       "    const char *s = n && a[0].tag == XT_STR ? a[0].s : \"\";\n"
       "    int digits = 0, dots = 0;\n"
@@ -5737,8 +5756,8 @@ const CRuntimePart g_c_runtime[] = {
       "        else if (*s != '.' || dots++) return XS_BOOL(0);\n"
       "    }\n"
       "    return XS_BOOL(digits > 0);\n"
-      "}\n" },
-    { "small", "xs_string_words",
+      "}\n");
+    add_part("small", "xs_string_words",
       "XS_FN(xs_string_words) {\n"
       "    xs_val r = xs_arr_new(0);\n"
       "    for (const char *s = n && a[0].tag == XT_STR ? a[0].s : \"\"; *s;) {\n"
@@ -5748,8 +5767,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (s > b) xs_push(r.a, xs_strn(b, (size_t)(s - b)));\n"
       "    }\n"
       "    return r;\n"
-      "}\n" },
-    { "small", "xs_string_levenshtein",
+      "}\n");
+    add_part("small", "xs_string_levenshtein",
       "XS_FN(xs_string_levenshtein) {\n"
       "    if (n < 2 || a[0].tag != XT_STR || a[1].tag != XT_STR) return XS_INT(0);\n"
       "    size_t l = strlen(a[0].s), m = strlen(a[1].s);\n"
@@ -5765,29 +5784,29 @@ const CRuntimePart g_c_runtime[] = {
       "        }\n"
       "    }\n"
       "    return XS_INT(d[m]);\n"
-      "}\n" },
-    { "small", "xs_string_similarity",
+      "}\n");
+    add_part("small", "xs_string_similarity",
       "XS_FN(xs_string_similarity) {\n"
       "    if (n < 2 || a[0].tag != XT_STR || a[1].tag != XT_STR) return XS_FLOAT(0.0);\n"
       "    size_t l = strlen(a[0].s), m = strlen(a[1].s);\n"
       "    if (m > l) l = m;\n"
       "    return XS_FLOAT(l ? 1.0 - (double)xs_string_levenshtein(a, n).i / (double)l : 1.0);\n"
-      "}\n" },
-    { "small", "xs_string_repeat",
-      "XS_FN(xs_string_repeat) { return n < 2 || a[0].tag != XT_STR || a[1].tag != XT_INT ? XS_NULL : xs_mul_slow(a[0], a[1]); }\n" },
-    { "small", "xs_string_chars",
-      "XS_FN(xs_string_chars) { return n && a[0].tag == XT_STR ? xs_split(a[0].s, \"\") : XS_NULL; }\n" },
-    { "small", "xs_string_bytes",
-      "XS_FN(xs_string_bytes) { return n && a[0].tag == XT_STR ? xs_b_bytes(a, 1) : XS_NULL; }\n" },
-    { "small", "xs_fmt_pad_left",
-      "XS_FN(xs_fmt_pad_left) { return xs_padded(a, n, 1, 0); }\n" },
-    { "small", "xs_fmt_pad",
-      "#define xs_fmt_pad xs_fmt_pad_left\n" },
-    { "small", "xs_fmt_pad_right",
-      "XS_FN(xs_fmt_pad_right) { return xs_padded(a, n, 0, 1); }\n" },
-    { "small", "xs_fmt_center",
-      "XS_FN(xs_fmt_center) { return xs_padded(a, n, 1, 1); }\n" },
-    { "small", "xs_fmtd",
+      "}\n");
+    add_part("small", "xs_string_repeat",
+      "XS_FN(xs_string_repeat) { return n < 2 || a[0].tag != XT_STR || a[1].tag != XT_INT ? XS_NULL : xs_mul_slow(a[0], a[1]); }\n");
+    add_part("small", "xs_string_chars",
+      "XS_FN(xs_string_chars) { return n && a[0].tag == XT_STR ? xs_split(a[0].s, \"\") : XS_NULL; }\n");
+    add_part("small", "xs_string_bytes",
+      "XS_FN(xs_string_bytes) { return n && a[0].tag == XT_STR ? xs_b_bytes(a, 1) : XS_NULL; }\n");
+    add_part("small", "xs_fmt_pad_left",
+      "XS_FN(xs_fmt_pad_left) { return xs_padded(a, n, 1, 0); }\n");
+    add_part("small", "xs_fmt_pad",
+      "#define xs_fmt_pad xs_fmt_pad_left\n");
+    add_part("small", "xs_fmt_pad_right",
+      "XS_FN(xs_fmt_pad_right) { return xs_padded(a, n, 0, 1); }\n");
+    add_part("small", "xs_fmt_center",
+      "XS_FN(xs_fmt_center) { return xs_padded(a, n, 1, 1); }\n");
+    add_part("small", "xs_fmtd",
       "static xs_val xs_fmtd(const char *f, ...) {\n"
       "    char b[512];\n"
       "    va_list ap;\n"
@@ -5795,28 +5814,28 @@ const CRuntimePart g_c_runtime[] = {
       "    vsnprintf(b, sizeof b, f, ap);\n"
       "    va_end(ap);\n"
       "    return xs_str(b);\n"
-      "}\n" },
-    { "small", "xs_toi",
-      "static int64_t xs_toi(xs_val v) { return v.tag == XT_FLOAT ? (int64_t)v.f : v.tag == XT_INT || v.tag == XT_BOOL ? v.i : 0; }\n" },
-    { "small", "xs_fmt_number",
-      "XS_FN(xs_fmt_number) { return n ? xs_fmtd(\"%.*f\", n > 1 && a[1].tag == XT_INT ? (int)a[1].i : 2, xs_d(a[0])) : XS_STR(\"0\"); }\n" },
-    { "small", "xs_fmt_hex",
-      "XS_FN(xs_fmt_hex) { return n ? xs_fmtd(\"0x%llx\", (long long)xs_toi(a[0])) : XS_STR(\"0x0\"); }\n" },
-    { "small", "xs_fmt_oct",
-      "XS_FN(xs_fmt_oct) { return n ? xs_fmtd(\"0o%llo\", (long long)xs_toi(a[0])) : XS_STR(\"0o0\"); }\n" },
-    { "small", "xs_fmt_bin",
+      "}\n");
+    add_part("small", "xs_toi",
+      "static int64_t xs_toi(xs_val v) { return v.tag == XT_FLOAT ? (int64_t)v.f : v.tag == XT_INT || v.tag == XT_BOOL ? v.i : 0; }\n");
+    add_part("small", "xs_fmt_number",
+      "XS_FN(xs_fmt_number) { return n ? xs_fmtd(\"%.*f\", n > 1 && a[1].tag == XT_INT ? (int)a[1].i : 2, xs_d(a[0])) : XS_STR(\"0\"); }\n");
+    add_part("small", "xs_fmt_hex",
+      "XS_FN(xs_fmt_hex) { return n ? xs_fmtd(\"0x%llx\", (long long)xs_toi(a[0])) : XS_STR(\"0x0\"); }\n");
+    add_part("small", "xs_fmt_oct",
+      "XS_FN(xs_fmt_oct) { return n ? xs_fmtd(\"0o%llo\", (long long)xs_toi(a[0])) : XS_STR(\"0o0\"); }\n");
+    add_part("small", "xs_fmt_bin",
       "XS_FN(xs_fmt_bin) {\n"
       "    int64_t v = n ? xs_toi(a[0]) : 0;\n"
       "    char *s = xs_radix(XS_INT(v), 2);\n"
       "    return xs_fmtd(\"%s0b%s\", v < 0 ? \"-\" : \"\", s + (v < 0));\n"
-      "}\n" },
-    { "small", "xs_fmt_comma",
+      "}\n");
+    add_part("small", "xs_fmt_comma",
       "XS_FN(xs_fmt_comma) {\n"
       "    if (!n) return XS_STR(\"0\");\n"
       "    xs_val s = a[0].tag == XT_INT ? a[0] : xs_from_double(a[0].tag == XT_FLOAT ? nearbyint(a[0].f) : 0.0);\n"
       "    return xs_b___xs_fmt((xs_val[]){s, XS_STR(\",\")}, 2);\n"
-      "}\n" },
-    { "small", "xs_fmt_filesize",
+      "}\n");
+    add_part("small", "xs_fmt_filesize",
       "XS_FN(xs_fmt_filesize) {\n"
       "    static const char *const u[] = { \"B\", \"KB\", \"MB\", \"GB\", \"TB\", \"PB\" };\n"
       "    double v = n ? xs_d(a[0]) : 0.0;\n"
@@ -5827,13 +5846,13 @@ const CRuntimePart g_c_runtime[] = {
       "    snprintf(t, sizeof t, \"%.2f\", v);\n"
       "    if (t[strlen(t) - 1] == '0') t[strlen(t) - 1] = 0;\n"
       "    return xs_fmtd(\"%s %s\", t, u[k]);\n"
-      "}\n" },
-    { "small", "xs_fmt_ordinal",
+      "}\n");
+    add_part("small", "xs_fmt_ordinal",
       "XS_FN(xs_fmt_ordinal) {\n"
       "    int64_t v = n ? xs_toi(a[0]) : 0, m = v < 0 ? -v : v;\n"
       "    return xs_fmtd(\"%lld%s\", (long long)v, m % 100 >= 11 && m % 100 <= 13 ? \"th\" : m % 10 == 1 ? \"st\" : m % 10 == 2 ? \"nd\" : m % 10 == 3 ? \"rd\" : \"th\");\n"
-      "}\n" },
-    { "small", "xs_fmt_pluralize",
+      "}\n");
+    add_part("small", "xs_fmt_pluralize",
       "XS_FN(xs_fmt_pluralize) {\n"
       "    xs_val c = XS_INT(0);\n"
       "    const char *w = NULL, *p = NULL;\n"
@@ -5846,8 +5865,8 @@ const CRuntimePart g_c_runtime[] = {
       "    long long k = (long long)xs_toi(c);\n"
       "    if (!w) w = \"\";\n"
       "    return k == 1 ? xs_fmtd(\"%lld %s\", k, w) : p ? xs_fmtd(\"%lld %s\", k, p) : xs_fmtd(\"%lld %ss\", k, w);\n"
-      "}\n" },
-    { "small", "xs_fmt_sprintf",
+      "}\n");
+    add_part("small", "xs_fmt_sprintf",
       "XS_FN(xs_fmt_sprintf) {\n"
       "    xs_sb b = {0};\n"
       "    int at = 1;\n"
@@ -5858,8 +5877,8 @@ const CRuntimePart g_c_runtime[] = {
       "        s++;\n"
       "    }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "small", "xs_base64_encode",
+      "}\n");
+    add_part("small", "xs_base64_encode",
       "/* ---- base64 ---- */\n"
       "XS_FN(xs_base64_encode) {\n"
       "    static const char t[] = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\n"
@@ -5877,12 +5896,12 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    free(in.s);\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "small", "xs_b64",
+      "}\n");
+    add_part("small", "xs_b64",
       "static int xs_b64(int c) {\n"
       "    return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;\n"
-      "}\n" },
-    { "small", "xs_base64_decode",
+      "}\n");
+    add_part("small", "xs_base64_decode",
       "XS_FN(xs_base64_decode) {\n"
       "    xs_sb b = {0};\n"
       "    if (!n || a[0].tag != XT_STR) return XS_NULL;\n"
@@ -5894,19 +5913,19 @@ const CRuntimePart g_c_runtime[] = {
       "        if (t >= 0) xs_sbc(&b, (char)(r << 6 | t));\n"
       "    }\n"
       "    return XS_STR(xs_sbz(&b));\n"
-      "}\n" },
-    { "small", "xs_cli_spec",
+      "}\n");
+    add_part("small", "xs_cli_spec",
       "/* ---- cli ---- */\n"
-      "static xs_arr xs_cli_spec;\n" },
-    { "small", "xs_cli_get",
-      "static const char *xs_cli_get(xs_val s, const char *k) { const char *v = xs_sget(s.m, k); return v ? v : \"\"; }\n" },
-    { "small", "xs_cli_find",
+      "static xs_arr xs_cli_spec;\n");
+    add_part("small", "xs_cli_get",
+      "static const char *xs_cli_get(xs_val s, const char *k) { const char *v = xs_sget(s.m, k); return v ? v : \"\"; }\n");
+    add_part("small", "xs_cli_find",
       "static xs_val *xs_cli_find(const char *name, const char *type) {\n"
       "    for (int i = 0; i < xs_cli_spec.n; i++)\n"
       "        if (!strcmp(xs_cli_get(xs_cli_spec.v[i], \"type\"), type) && !strcmp(xs_cli_get(xs_cli_spec.v[i], \"name\"), name)) return &xs_cli_spec.v[i];\n"
       "    return NULL;\n"
-      "}\n" },
-    { "small", "xs_cli_add",
+      "}\n");
+    add_part("small", "xs_cli_add",
       "static xs_val xs_cli_add(xs_val *a, int n, const char *type) {\n"
       "    if (!n || a[0].tag != XT_STR) return XS_NULL;\n"
       "    xs_val s = xs_map_new(), *old;\n"
@@ -5918,14 +5937,14 @@ const CRuntimePart g_c_runtime[] = {
       "    if (n > at && a[at].tag == XT_STR) xs_set(s.m, \"help\", a[at]);\n"
       "    if ((old = xs_cli_find(a[0].s, type))) *old = s; else xs_push(&xs_cli_spec, s);\n"
       "    return s;\n"
-      "}\n" },
-    { "small", "xs_cli_flag",
-      "XS_FN(xs_cli_flag) { return xs_cli_add(a, n, \"flag\"); }\n" },
-    { "small", "xs_cli_option",
-      "XS_FN(xs_cli_option) { return xs_cli_add(a, n, \"option\"); }\n" },
-    { "small", "xs_cli_positional",
-      "XS_FN(xs_cli_positional) { return xs_cli_add(a, n, \"positional\"); }\n" },
-    { "small", "xs_cli_value",
+      "}\n");
+    add_part("small", "xs_cli_flag",
+      "XS_FN(xs_cli_flag) { return xs_cli_add(a, n, \"flag\"); }\n");
+    add_part("small", "xs_cli_option",
+      "XS_FN(xs_cli_option) { return xs_cli_add(a, n, \"option\"); }\n");
+    add_part("small", "xs_cli_positional",
+      "XS_FN(xs_cli_positional) { return xs_cli_add(a, n, \"positional\"); }\n");
+    add_part("small", "xs_cli_value",
       "/* the text given, as the type the option's default has */\n"
       "static xs_val xs_cli_value(xs_val *spec, const char *s) {\n"
       "    xs_val *d = spec ? xs_get(spec->m, \"default\") : NULL;\n"
@@ -5934,8 +5953,8 @@ const CRuntimePart g_c_runtime[] = {
       "    else if (d && d->tag == XT_FLOAT) { double v = strtod(s, &e); if (*s && !*e) return XS_FLOAT(v); }\n"
       "    else if (d && d->tag == XT_BOOL) return XS_BOOL(strcmp(s, \"false\") && strcmp(s, \"0\"));\n"
       "    return XS_STR(s);\n"
-      "}\n" },
-    { "small", "xs_cli_parse",
+      "}\n");
+    add_part("small", "xs_cli_parse",
       "XS_FN(xs_cli_parse) {\n"
       "    xs_val out = xs_map_new(), rest = xs_arr_new(0);\n"
       "    xs_arr none = {0}, *v = n && a[0].tag == XT_ARR ? a[0].a : &none;\n"
@@ -5965,48 +5984,48 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    xs_set(out.m, \"args\", rest);\n"
       "    return out;\n"
-      "}\n" },
-    { "small", "xs_log_level",
+      "}\n");
+    add_part("small", "xs_log_level",
       "/* ---- log and test ---- */\n"
-      "static int xs_log_level = 1;\n" },
-    { "small", "xs_logged",
+      "static int xs_log_level = 1;\n");
+    add_part("small", "xs_logged",
       "static xs_val xs_logged(int level, const char *what, xs_val *a, int n) {\n"
       "    if (xs_log_level <= level) { fflush(stdout); fprintf(stderr, \"[%s] %s\\n\", what, n ? xs_show(a[0]) : \"\"); }\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "small", "xs_log_debug",
-      "XS_FN(xs_log_debug) { return xs_logged(0, \"debug\", a, n); }\n" },
-    { "small", "xs_log_info",
-      "XS_FN(xs_log_info) { return xs_logged(1, \"info\", a, n); }\n" },
-    { "small", "xs_log_warn",
-      "XS_FN(xs_log_warn) { return xs_logged(2, \"warn\", a, n); }\n" },
-    { "small", "xs_log_error",
-      "XS_FN(xs_log_error) { return xs_logged(3, \"error\", a, n); }\n" },
-    { "small", "xs_log_fatal",
-      "XS_FN(xs_log_fatal) { fflush(stdout); fprintf(stderr, \"[FATAL] %s\\n\", n ? xs_show(a[0]) : \"fatal\"); exit(1); return XS_NULL; }\n" },
-    { "small", "xs_log_set_level",
-      "XS_FN(xs_log_set_level) { if (n && a[0].tag == XT_INT) xs_log_level = (int)a[0].i; return XS_NULL; }\n" },
-    { "small", "xs_t_fail xs_t_pass",
-      "static int xs_t_pass, xs_t_fail;\n" },
-    { "small", "xs_t_check",
+      "}\n");
+    add_part("small", "xs_log_debug",
+      "XS_FN(xs_log_debug) { return xs_logged(0, \"debug\", a, n); }\n");
+    add_part("small", "xs_log_info",
+      "XS_FN(xs_log_info) { return xs_logged(1, \"info\", a, n); }\n");
+    add_part("small", "xs_log_warn",
+      "XS_FN(xs_log_warn) { return xs_logged(2, \"warn\", a, n); }\n");
+    add_part("small", "xs_log_error",
+      "XS_FN(xs_log_error) { return xs_logged(3, \"error\", a, n); }\n");
+    add_part("small", "xs_log_fatal",
+      "XS_FN(xs_log_fatal) { fflush(stdout); fprintf(stderr, \"[FATAL] %s\\n\", n ? xs_show(a[0]) : \"fatal\"); exit(1); return XS_NULL; }\n");
+    add_part("small", "xs_log_set_level",
+      "XS_FN(xs_log_set_level) { if (n && a[0].tag == XT_INT) xs_log_level = (int)a[0].i; return XS_NULL; }\n");
+    add_part("small", "xs_t_fail xs_t_pass",
+      "static int xs_t_pass, xs_t_fail;\n");
+    add_part("small", "xs_t_check",
       "static xs_val xs_t_check(int ok, const char *why, xs_val *a, int n, int at) {\n"
       "    if (ok) xs_t_pass++;\n"
       "    else { xs_t_fail++; fflush(stdout); fprintf(stderr, \"[FAIL] %s\\n\", at < n && a[at].tag == XT_STR ? a[at].s : why); }\n"
       "    return XS_NULL;\n"
-      "}\n" },
-    { "small", "xs_test_assert",
-      "XS_FN(xs_test_assert) { return xs_t_check(n && xs_truthy(a[0]), \"assertion failed\", a, n, 1); }\n" },
-    { "small", "xs_test_assert_eq",
-      "XS_FN(xs_test_assert_eq) { return xs_t_check(n > 1 && xs_eq(a[0], a[1]), \"assert_eq failed\", a, n, 2); }\n" },
-    { "small", "xs_test_assert_ne",
-      "XS_FN(xs_test_assert_ne) { return xs_t_check(n > 1 && !xs_eq(a[0], a[1]), \"assert_ne failed\", a, n, 2); }\n" },
-    { "small", "xs_test_assert_gt",
-      "XS_FN(xs_test_assert_gt) { return xs_t_check(n > 1 && xs_cmp(a[0], a[1]) > 0, \"assert_gt failed\", a, n, 2); }\n" },
-    { "small", "xs_test_assert_lt",
-      "XS_FN(xs_test_assert_lt) { return xs_t_check(n > 1 && xs_cmp(a[0], a[1]) < 0, \"assert_lt failed\", a, n, 2); }\n" },
-    { "small", "xs_test_assert_close",
-      "XS_FN(xs_test_assert_close) { return n < 3 ? XS_NULL : xs_t_check(fabs(xs_d(a[0]) - xs_d(a[1])) <= xs_d(a[2]), \"assert_close failed\", a, n, 3); }\n" },
-    { "small", "xs_test_assert_throws",
+      "}\n");
+    add_part("small", "xs_test_assert",
+      "XS_FN(xs_test_assert) { return xs_t_check(n && xs_truthy(a[0]), \"assertion failed\", a, n, 1); }\n");
+    add_part("small", "xs_test_assert_eq",
+      "XS_FN(xs_test_assert_eq) { return xs_t_check(n > 1 && xs_eq(a[0], a[1]), \"assert_eq failed\", a, n, 2); }\n");
+    add_part("small", "xs_test_assert_ne",
+      "XS_FN(xs_test_assert_ne) { return xs_t_check(n > 1 && !xs_eq(a[0], a[1]), \"assert_ne failed\", a, n, 2); }\n");
+    add_part("small", "xs_test_assert_gt",
+      "XS_FN(xs_test_assert_gt) { return xs_t_check(n > 1 && xs_cmp(a[0], a[1]) > 0, \"assert_gt failed\", a, n, 2); }\n");
+    add_part("small", "xs_test_assert_lt",
+      "XS_FN(xs_test_assert_lt) { return xs_t_check(n > 1 && xs_cmp(a[0], a[1]) < 0, \"assert_lt failed\", a, n, 2); }\n");
+    add_part("small", "xs_test_assert_close",
+      "XS_FN(xs_test_assert_close) { return n < 3 ? XS_NULL : xs_t_check(fabs(xs_d(a[0]) - xs_d(a[1])) <= xs_d(a[2]), \"assert_close failed\", a, n, 3); }\n");
+    add_part("small", "xs_test_assert_throws",
       "XS_FN(xs_test_assert_throws) {\n"
       "    int threw = 0;\n"
       "    if (!n) return XS_NULL;\n"
@@ -6016,8 +6035,8 @@ const CRuntimePart g_c_runtime[] = {
       "        if (xs_err) { threw = 1; xs_catch(); }\n"
       "    }\n"
       "    return xs_t_check(threw, \"assert_throws failed\", a, n, 1);\n"
-      "}\n" },
-    { "small", "xs_t_one",
+      "}\n");
+    add_part("small", "xs_t_one",
       "static int xs_t_one(const char *name, xs_val f) {\n"
       "    int before = xs_t_fail;\n"
       "    fflush(stdout);\n"
@@ -6032,8 +6051,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (xs_t_fail == before) fprintf(stderr, \"[PASS] %s\\n\", name);\n"
       "    return xs_t_fail == before;\n"
-      "}\n" },
-    { "small", "xs_test_run",
+      "}\n");
+    add_part("small", "xs_test_run",
       "XS_FN(xs_test_run) {\n"
       "    if (n && xs_is_map(a[0])) {\n"
       "        int p = 0, f = 0;\n"
@@ -6042,14 +6061,14 @@ const CRuntimePart g_c_runtime[] = {
       "        return XS_INT(f);\n"
       "    }\n"
       "    return n > 1 && xs_callable(a[1]) ? XS_BOOL(xs_t_one(a[0].tag == XT_STR ? a[0].s : \"test\", a[1])) : XS_NULL;\n"
-      "}\n" },
-    { "small", "xs_test_summary",
-      "XS_FN(xs_test_summary) { (void)a; (void)n; fflush(stdout); fprintf(stderr, \"[SUMMARY] %d passed, %d failed\\n\", xs_t_pass, xs_t_fail); return XS_INT(xs_t_fail); }\n" },
+      "}\n");
+    add_part("small", "xs_test_summary",
+      "XS_FN(xs_test_summary) { (void)a; (void)n; fflush(stdout); fprintf(stderr, \"[SUMMARY] %d passed, %d failed\\n\", xs_t_pass, xs_t_fail); return XS_INT(xs_t_fail); }\n");
     /* ---------------- time ---------------- */
-    { "time", "xs_time_now",
+    add_part("time", "xs_time_now",
       "/* ---- time ---- */\n"
-      "XS_FN(xs_time_now) { (void)a; (void)n; return XS_FLOAT(xs_now()); }\n" },
-    { "time", "xs_time_now_ns",
+      "XS_FN(xs_time_now) { (void)a; (void)n; return XS_FLOAT(xs_now()); }\n");
+    add_part("time", "xs_time_now_ns",
       "XS_FN(xs_time_now_ns) {\n"
       "    (void)a; (void)n;\n"
       "#if defined(_WIN32)\n"
@@ -6059,12 +6078,12 @@ const CRuntimePart g_c_runtime[] = {
       "    clock_gettime(CLOCK_REALTIME, &t);\n"
       "    return XS_INT((int64_t)t.tv_sec * 1000000000LL + t.tv_nsec);\n"
       "#endif\n"
-      "}\n" },
-    { "time", "xs_time_millis",
-      "XS_FN(xs_time_millis) { return XS_INT(xs_time_now_ns(a, n).i / 1000000); }\n" },
-    { "time", "xs_time_now_ms",
-      "#define xs_time_now_ms xs_time_millis\n" },
-    { "time", "xs_time_monotonic",
+      "}\n");
+    add_part("time", "xs_time_millis",
+      "XS_FN(xs_time_millis) { return XS_INT(xs_time_now_ns(a, n).i / 1000000); }\n");
+    add_part("time", "xs_time_now_ms",
+      "#define xs_time_now_ms xs_time_millis\n");
+    add_part("time", "xs_time_monotonic",
       "XS_FN(xs_time_monotonic) {\n"
       "    (void)a; (void)n;\n"
       "#if defined(_WIN32)\n"
@@ -6077,48 +6096,48 @@ const CRuntimePart g_c_runtime[] = {
       "    clock_gettime(CLOCK_MONOTONIC, &t);\n"
       "    return XS_FLOAT((double)t.tv_sec + (double)t.tv_nsec / 1e9);\n"
       "#endif\n"
-      "}\n" },
-    { "time", "xs_time_clock",
-      "#define xs_time_clock xs_time_monotonic\n" },
-    { "time", "xs_nap_for",
+      "}\n");
+    add_part("time", "xs_time_clock",
+      "#define xs_time_clock xs_time_monotonic\n");
+    add_part("time", "xs_nap_for",
       "static xs_val xs_nap_for(double s) {\n"
       "    xs_sleep(s);\n"
       "    return xs_cancelled() ? xs_fail(\"Cancelled\", \"task cancelled by sibling failure\") : XS_NULL;\n"
-      "}\n" },
-    { "time", "xs_time_sleep",
-      "XS_FN(xs_time_sleep) { return n ? xs_nap_for(xs_secs(a[0])) : XS_NULL; }\n" },
-    { "time", "xs_time_sleep_ms",
-      "XS_FN(xs_time_sleep_ms) { return n ? xs_nap_for(a[0].tag == XT_DUR ? xs_secs(a[0]) : xs_d(a[0]) / 1000.0) : XS_NULL; }\n" },
-    { "time", "xs_time_stopwatch",
-      "XS_FN(xs_time_stopwatch) { (void)a; (void)n; xs_val m = xs_map_new(); xs_set(m.m, \"_start\", XS_FLOAT(xs_now())); return m; }\n" },
-    { "time", "xs_tm",
+      "}\n");
+    add_part("time", "xs_time_sleep",
+      "XS_FN(xs_time_sleep) { return n ? xs_nap_for(xs_secs(a[0])) : XS_NULL; }\n");
+    add_part("time", "xs_time_sleep_ms",
+      "XS_FN(xs_time_sleep_ms) { return n ? xs_nap_for(a[0].tag == XT_DUR ? xs_secs(a[0]) : xs_d(a[0]) / 1000.0) : XS_NULL; }\n");
+    add_part("time", "xs_time_stopwatch",
+      "XS_FN(xs_time_stopwatch) { (void)a; (void)n; xs_val m = xs_map_new(); xs_set(m.m, \"_start\", XS_FLOAT(xs_now())); return m; }\n");
+    add_part("time", "xs_tm",
       "static struct tm xs_tm(xs_val *a, int n) {\n"
       "    time_t t = n && (a[0].tag == XT_INT || a[0].tag == XT_FLOAT) ? (time_t)xs_d(a[0]) : time(NULL);\n"
       "    struct tm *p = localtime(&t), z;\n"
       "    memset(&z, 0, sizeof z);\n"
       "    return p ? *p : z;\n"
-      "}\n" },
-    { "time", "xs_time_year",
-      "XS_FN(xs_time_year) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_year + 1900); }\n" },
-    { "time", "xs_time_month",
-      "XS_FN(xs_time_month) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_mon + 1); }\n" },
-    { "time", "xs_time_day",
-      "XS_FN(xs_time_day) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_mday); }\n" },
-    { "time", "xs_time_hour",
-      "XS_FN(xs_time_hour) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_hour); }\n" },
-    { "time", "xs_time_minute",
-      "XS_FN(xs_time_minute) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_min); }\n" },
-    { "time", "xs_time_second",
-      "XS_FN(xs_time_second) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_sec); }\n" },
-    { "time", "xs_time_format",
+      "}\n");
+    add_part("time", "xs_time_year",
+      "XS_FN(xs_time_year) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_year + 1900); }\n");
+    add_part("time", "xs_time_month",
+      "XS_FN(xs_time_month) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_mon + 1); }\n");
+    add_part("time", "xs_time_day",
+      "XS_FN(xs_time_day) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_mday); }\n");
+    add_part("time", "xs_time_hour",
+      "XS_FN(xs_time_hour) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_hour); }\n");
+    add_part("time", "xs_time_minute",
+      "XS_FN(xs_time_minute) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_min); }\n");
+    add_part("time", "xs_time_second",
+      "XS_FN(xs_time_second) { (void)a; (void)n; return XS_INT(xs_tm(NULL, 0).tm_sec); }\n");
+    add_part("time", "xs_time_format",
       "XS_FN(xs_time_format) {\n"
       "    char b[256] = \"\";\n"
       "    struct tm t = xs_tm(a, n);\n"
       "    if (!n) return XS_STR(\"\");\n"
       "    strftime(b, sizeof b, n > 1 && a[1].tag == XT_STR ? a[1].s : \"%Y-%m-%d %H:%M:%S\", &t);\n"
       "    return xs_str(b);\n"
-      "}\n" },
-    { "time", "xs_time_date",
+      "}\n");
+    add_part("time", "xs_time_date",
       "XS_FN(xs_time_date) {\n"
       "    struct tm t = xs_tm(a, n);\n"
       "    xs_val m = xs_map_new();\n"
@@ -6126,8 +6145,8 @@ const CRuntimePart g_c_runtime[] = {
       "    xs_set(m.m, \"hour\", XS_INT(t.tm_hour)); xs_set(m.m, \"minute\", XS_INT(t.tm_min)); xs_set(m.m, \"second\", XS_INT(t.tm_sec));\n"
       "    xs_set(m.m, \"weekday\", XS_INT(t.tm_wday));\n"
       "    return m;\n"
-      "}\n" },
-    { "time", "xs_time_to_iso",
+      "}\n");
+    add_part("time", "xs_time_to_iso",
       "XS_FN(xs_time_to_iso) {\n"
       "    char b[64];\n"
       "    if (!n || (a[0].tag != XT_INT && a[0].tag != XT_FLOAT)) return XS_STR(\"\");\n"
@@ -6136,8 +6155,8 @@ const CRuntimePart g_c_runtime[] = {
       "    if (!p) return XS_STR(\"\");\n"
       "    strftime(b, sizeof b, \"%Y-%m-%dT%H:%M:%SZ\", p);\n"
       "    return xs_str(b);\n"
-      "}\n" },
-    { "time", "xs_strptime",
+      "}\n");
+    add_part("time", "xs_strptime",
       "/* reads s by fmt, as strptime does where there is one */\n"
       "static const char *xs_strptime(const char *s, const char *fmt, struct tm *t) {\n"
       "    static const char *const mon[] = { \"january\", \"february\", \"march\", \"april\", \"may\", \"june\", \"july\", \"august\", \"september\", \"october\", \"november\", \"december\" };\n"
@@ -6196,8 +6215,8 @@ const CRuntimePart g_c_runtime[] = {
       "    }\n"
       "    if (pm >= 0) t->tm_hour = t->tm_hour % 12 + (pm ? 12 : 0);\n"
       "    return s;\n"
-      "}\n" },
-    { "time", "xs_time_parse",
+      "}\n");
+    add_part("time", "xs_time_parse",
       "XS_FN(xs_time_parse) {\n"
       "    struct tm t;\n"
       "    const char *f = n > 1 && a[1].tag == XT_STR ? a[1].s : NULL;\n"
@@ -6211,16 +6230,16 @@ const CRuntimePart g_c_runtime[] = {
       "    t.tm_isdst = -1;\n"
       "    time_t r = mktime(&t);\n"
       "    return r == (time_t)-1 ? XS_NULL : XS_INT((int64_t)r);\n"
-      "}\n" },
-    { "time", "xs_utc",
+      "}\n");
+    add_part("time", "xs_utc",
       "static int64_t xs_utc(const struct tm *t) {\n"
       "    int64_t y = t->tm_year + 1900, m = t->tm_mon + 1;\n"
       "    if (m <= 2) { y--; m += 12; }\n"
       "    int64_t era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;\n"
       "    int64_t days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * (m - 3) + 2) / 5 + t->tm_mday - 1 - 719468;\n"
       "    return days * 86400 + t->tm_hour * 3600 + t->tm_min * 60 + t->tm_sec;\n"
-      "}\n" },
-    { "time", "xs_time_from_iso",
+      "}\n");
+    add_part("time", "xs_time_from_iso",
       "XS_FN(xs_time_from_iso) {\n"
       "    struct tm t;\n"
       "    int oh, om = 0;\n"
@@ -6235,240 +6254,196 @@ const CRuntimePart g_c_runtime[] = {
       "        return XS_INT(xs_utc(&t) - (*r == '+' ? 1 : -1) * (oh * 60 + om) * 60);\n"
       "    t.tm_isdst = -1;\n"
       "    return XS_INT((int64_t)mktime(&t));\n"
-      "}\n" },
-    { NULL, NULL, NULL }
-};
+      "}\n");
+    add_part(NULL, NULL, NULL);
+    return g_parts;
+}
 
 /* the methods the runtime does itself */
-const char *const g_c_methods[] = {
-    "push", "append", "push_back", "add", "pop", "pop_back", "shift", "pop_front", "unshift",
-    "push_front", "prepend", "len", "size", "length", "byte_len", "bytes_len", "char_len", "get",
-    "get_or", "set", "insert", "has", "has_key", "contains_key", "contains", "includes", "delete",
-    "remove", "clear", "keys", "values", "entries", "items", "to_pairs", "to_array", "collect",
-    "to_list", "next", "map", "filter", "reduce", "fold", "each", "for_each", "any", "all", "count",
-    "find", "index_of", "find_index", "sort", "reverse", "slice", "concat", "extend", "join", "first",
-    "head", "last", "tail", "init", "clone", "copy", "is_empty", "sum", "total", "min", "max",
-    "enumerate", "flat", "flatten", "take", "skip", "unique", "step", "stride", "chunks", "windows",
-    "pairwise", "to_map", "avg", "mean", "cycle", "count_by", "sample", "shuffle", "sum_by",
-    "from_chars", "merge", "union", "intersection", "difference", "most_common", "start", "end",
-    "split", "chars", "graphemes", "to_chars", "bytes", "to_bytes", "starts_with", "startswith",
-    "ends_with", "endswith", "upper", "to_upper", "lower", "to_lower", "trim", "trim_start", "ltrim",
-    "trim_left", "trim_end", "rtrim", "trim_right", "replace", "replace_all", "replace_first",
-    "replace_one", "repeat", "rfind", "last_index_of", "substr", "substring", "to_int", "as_int",
-    "to_float", "as_float", "to_str", "to_string", "as_str", "abs", "floor", "ceil", "round", "trunc",
-    "is_a", "is_some", "is_none", "unwrap_or", "send", "recv", "try_recv", "recv_pair", "close",
-    "is_closed", "cap", "is_full", "test", "is_match", "match", "source", "pattern", "subscribe",
-    "update", "value", "elapsed", "elapsed_ms", "reset", "peek", "intersperse",
-    NULL
-};
+const char g_c_methods[] =
+    "push append push_back add pop pop_back shift pop_front unshift push_front prepend len "
+    "size length byte_len bytes_len char_len get get_or set insert has has_key contains_key "
+    "contains includes delete remove clear keys values entries items to_pairs to_array collect "
+    "to_list next map filter reduce fold each for_each any all count find index_of find_index "
+    "sort reverse slice concat extend join first head last tail init clone copy is_empty sum "
+    "total min max enumerate flat flatten take skip unique step stride chunks windows pairwise "
+    "to_map avg mean cycle count_by sample shuffle sum_by from_chars merge union intersection "
+    "difference most_common start end split chars graphemes to_chars bytes to_bytes "
+    "starts_with startswith ends_with endswith upper to_upper lower to_lower trim trim_start "
+    "ltrim trim_left trim_end rtrim trim_right replace replace_all replace_first replace_one "
+    "repeat rfind last_index_of substr substring to_int as_int to_float as_float to_str "
+    "to_string as_str abs floor ceil round trunc is_a is_some is_none unwrap_or send recv "
+    "try_recv recv_pair close is_closed cap is_full test is_match match source pattern "
+    "subscribe update value elapsed elapsed_ms reset peek intersperse";
 
 /* global names: a function, or (with none) a value */
-const CBuiltin g_c_builtins[] = {
-    { "println", "xs_b_println", "" },
-    { "print", "xs_b_print", "" },
-    { "eprint", "xs_b_eprint", "" },
-    { "eprintln", "xs_b_eprintln", "" },
-    { "print_no_nl", "xs_b_print_no_nl", "" },
-    { "pprint", "xs_b_pprint", "" },
-    { "clear", "xs_b_clear", "" },
-    { "len", "xs_b_len", "" },
-    { "str", "xs_b_str", "" },
-    { "repr", "xs_b_repr", "" },
-    { "int", "xs_b_int", "" },
-    { "float", "xs_b_float", "" },
-    { "bool", "xs_b_bool", "" },
-    { "range", "xs_b_range", "" },
-    { "abs", "xs_b_abs", "" },
-    { "min", "xs_b_min", "" },
-    { "max", "xs_b_max", "" },
-    { "sqrt", "xs_b_sqrt", "" },
-    { "sin", "xs_b_sin", "" },
-    { "cos", "xs_b_cos", "" },
-    { "tan", "xs_b_tan", "" },
-    { "pow", "xs_b_pow", "" },
-    { "log", "xs_b_log", "" },
-    { "floor", "xs_b_floor", "" },
-    { "ceil", "xs_b_ceil", "" },
-    { "round", "xs_b_round", "" },
-    { "assert", "xs_b_assert", "" },
-    { "assert_eq", "xs_b_assert_eq", "" },
-    { "panic", "xs_b_panic", "" },
-    { "todo", "xs_b_todo", "" },
-    { "unreachable", "xs_b_unreachable", "" },
-    { "exit", "xs_b_exit", "" },
-    { "input", "xs_b_input", "" },
-    { "contains", "xs_b_contains", "" },
-    { "sorted", "xs_b_sorted", "" },
-    { "reversed", "xs_b_reversed", "" },
-    { "enumerate", "xs_b_enumerate", "" },
-    { "zip", "xs_b_zip", "" },
-    { "sum", "xs_b_sum", "" },
-    { "map", "xs_b_map", "" },
-    { "filter", "xs_b_filter", "" },
-    { "reduce", "xs_b_reduce", "" },
-    { "keys", "xs_b_keys", "" },
-    { "values", "xs_b_values", "" },
-    { "entries", "xs_b_entries", "" },
-    { "chars", "xs_b_chars", "" },
-    { "flatten", "xs_b_flatten", "" },
-    { "is_null", "xs_b_is_null", "" },
-    { "copy", "xs_b_copy", "" },
-    { "Ok", "xs_b_Ok", "" },
-    { "Err", "xs_b_Err", "" },
-    { "Some", "xs_b_Some", "" },
-    { "None", "xs_b_None", "" },
-    { "vec", "xs_b_vec", "" },
-    { "is_int", "xs_b_is_int", "" },
-    { "is_float", "xs_b_is_float", "" },
-    { "is_str", "xs_b_is_str", "" },
-    { "is_bool", "xs_b_is_bool", "" },
-    { "is_array", "xs_b_is_array", "" },
-    { "is_fn", "xs_b_is_fn", "" },
-    { "char", "xs_b_char", "" },
-    { "ord", "xs_b_ord", "" },
-    { "bytes", "xs_b_bytes", "" },
-    { "format", "xs_b_format", "" },
-    { "__xs_try_is_err", "xs_b___xs_try_is_err", "" },
-    { "__xs_try_unwrap", "xs_b___xs_try_unwrap", "" },
-    { "__array_repeat", "xs_b___array_repeat", "" },
-    { "__super_of", "xs_b___super_of", "" },
-    { "__xs_call_with_array", "xs_b___xs_call_with_array", "" },
-    { "__xs_eff_arg", "xs_b___xs_eff_arg", "" },
-    { "__xs_method_kw", "xs_b___xs_method_kw", "" },
-    { "__xs_close", "xs_b___xs_close", "" },
-    { "__wrap_memoize", "xs_b___wrap_memoize", "" },
-    { "__wrap_retry", "xs_b___wrap_retry", "" },
-    { "__wrap_trace", "xs_b___wrap_trace", "" },
-    { "__wrap_timed", "xs_b___wrap_timed", "" },
-    { "__xs_fmt", "xs_b___xs_fmt", "" },
-    { "__xs_libm", "xs_b___xs_libm", "" },
-    { "__xs_b2s", "xs_b___xs_b2s", "" },
-    { "__pause", "xs_b___pause", "" },
-    { "__del_global", "xs_b___del_global", "" },
-    { "__register_decorator", "xs_b___register_decorator", "" },
-    { "__trigger_registry_size", "xs_b___trigger_registry_size", "" },
-    { "__trigger_registry_name", "xs_b___trigger_registry_name", "" },
-    { "type", "xs_b_type", "" },
-    { "typeof", "xs_b_type", "" },
-    { "type_of", "xs_b_type", "" },
-    { "dbg", "xs_b_repr", "" },
-    { "clone", "xs_b_copy", "" },
-    { "sprintf", "xs_b_format", "" },
-    { "__pure?", "xs_b_is_pure", "" },
-    { "i64", "xs_b_int", "" },
-    { "f64", "xs_b_float", "" },
-    { "chr", "xs_b_char", "" },
-    { "array", "xs_b_vec", "" },
-    { "channel", "xs_b_channel", "task" },
-    { "select", "xs_b_select", "task" },
-    { "PI", NULL, "XS_FLOAT(3.14159265358979323846)" },
-    { "__load_plugin", NULL, "XS_NULL" },
-    { "__use_file", NULL, "XS_NULL" },
-    { "E", NULL, "XS_FLOAT(2.71828182845904523536)" },
-    { "__xs_bits2f", "xs_b___xs_bits2f", "" },
-    { "__xs_f2bits", "xs_b___xs_f2bits", "" },
-    { NULL, NULL, NULL }
-};
+static CBuiltin g_builtins[104];
+static int g_n_builtins;
+static void add_builtin(const char *name, const char *fn, const char *parts) {
+    g_builtins[g_n_builtins++] = (CBuiltin){ name, fn, parts };
+}
+
+const CBuiltin *c_builtins(void) {
+    if (g_n_builtins) return g_builtins;
+    add_builtin("println", "xs_b_println", "");
+    add_builtin("print", "xs_b_print", "");
+    add_builtin("eprint", "xs_b_eprint", "");
+    add_builtin("eprintln", "xs_b_eprintln", "");
+    add_builtin("print_no_nl", "xs_b_print_no_nl", "");
+    add_builtin("pprint", "xs_b_pprint", "");
+    add_builtin("clear", "xs_b_clear", "");
+    add_builtin("len", "xs_b_len", "");
+    add_builtin("str", "xs_b_str", "");
+    add_builtin("repr", "xs_b_repr", "");
+    add_builtin("int", "xs_b_int", "");
+    add_builtin("float", "xs_b_float", "");
+    add_builtin("bool", "xs_b_bool", "");
+    add_builtin("range", "xs_b_range", "");
+    add_builtin("abs", "xs_b_abs", "");
+    add_builtin("min", "xs_b_min", "");
+    add_builtin("max", "xs_b_max", "");
+    add_builtin("sqrt", "xs_b_sqrt", "");
+    add_builtin("sin", "xs_b_sin", "");
+    add_builtin("cos", "xs_b_cos", "");
+    add_builtin("tan", "xs_b_tan", "");
+    add_builtin("pow", "xs_b_pow", "");
+    add_builtin("log", "xs_b_log", "");
+    add_builtin("floor", "xs_b_floor", "");
+    add_builtin("ceil", "xs_b_ceil", "");
+    add_builtin("round", "xs_b_round", "");
+    add_builtin("assert", "xs_b_assert", "");
+    add_builtin("assert_eq", "xs_b_assert_eq", "");
+    add_builtin("panic", "xs_b_panic", "");
+    add_builtin("todo", "xs_b_todo", "");
+    add_builtin("unreachable", "xs_b_unreachable", "");
+    add_builtin("exit", "xs_b_exit", "");
+    add_builtin("input", "xs_b_input", "");
+    add_builtin("contains", "xs_b_contains", "");
+    add_builtin("sorted", "xs_b_sorted", "");
+    add_builtin("reversed", "xs_b_reversed", "");
+    add_builtin("enumerate", "xs_b_enumerate", "");
+    add_builtin("zip", "xs_b_zip", "");
+    add_builtin("sum", "xs_b_sum", "");
+    add_builtin("map", "xs_b_map", "");
+    add_builtin("filter", "xs_b_filter", "");
+    add_builtin("reduce", "xs_b_reduce", "");
+    add_builtin("keys", "xs_b_keys", "");
+    add_builtin("values", "xs_b_values", "");
+    add_builtin("entries", "xs_b_entries", "");
+    add_builtin("chars", "xs_b_chars", "");
+    add_builtin("flatten", "xs_b_flatten", "");
+    add_builtin("is_null", "xs_b_is_null", "");
+    add_builtin("copy", "xs_b_copy", "");
+    add_builtin("Ok", "xs_b_Ok", "");
+    add_builtin("Err", "xs_b_Err", "");
+    add_builtin("Some", "xs_b_Some", "");
+    add_builtin("None", "xs_b_None", "");
+    add_builtin("vec", "xs_b_vec", "");
+    add_builtin("is_int", "xs_b_is_int", "");
+    add_builtin("is_float", "xs_b_is_float", "");
+    add_builtin("is_str", "xs_b_is_str", "");
+    add_builtin("is_bool", "xs_b_is_bool", "");
+    add_builtin("is_array", "xs_b_is_array", "");
+    add_builtin("is_fn", "xs_b_is_fn", "");
+    add_builtin("char", "xs_b_char", "");
+    add_builtin("ord", "xs_b_ord", "");
+    add_builtin("bytes", "xs_b_bytes", "");
+    add_builtin("format", "xs_b_format", "");
+    add_builtin("__xs_try_is_err", "xs_b___xs_try_is_err", "");
+    add_builtin("__xs_try_unwrap", "xs_b___xs_try_unwrap", "");
+    add_builtin("__array_repeat", "xs_b___array_repeat", "");
+    add_builtin("__super_of", "xs_b___super_of", "");
+    add_builtin("__xs_call_with_array", "xs_b___xs_call_with_array", "");
+    add_builtin("__xs_eff_arg", "xs_b___xs_eff_arg", "");
+    add_builtin("__xs_method_kw", "xs_b___xs_method_kw", "");
+    add_builtin("__xs_close", "xs_b___xs_close", "");
+    add_builtin("__wrap_memoize", "xs_b___wrap_memoize", "");
+    add_builtin("__wrap_retry", "xs_b___wrap_retry", "");
+    add_builtin("__wrap_trace", "xs_b___wrap_trace", "");
+    add_builtin("__wrap_timed", "xs_b___wrap_timed", "");
+    add_builtin("__xs_fmt", "xs_b___xs_fmt", "");
+    add_builtin("__xs_libm", "xs_b___xs_libm", "");
+    add_builtin("__xs_b2s", "xs_b___xs_b2s", "");
+    add_builtin("__pause", "xs_b___pause", "");
+    add_builtin("__del_global", "xs_b___del_global", "");
+    add_builtin("__register_decorator", "xs_b___register_decorator", "");
+    add_builtin("__trigger_registry_size", "xs_b___trigger_registry_size", "");
+    add_builtin("__trigger_registry_name", "xs_b___trigger_registry_name", "");
+    add_builtin("type", "xs_b_type", "");
+    add_builtin("typeof", "xs_b_type", "");
+    add_builtin("type_of", "xs_b_type", "");
+    add_builtin("dbg", "xs_b_repr", "");
+    add_builtin("clone", "xs_b_copy", "");
+    add_builtin("sprintf", "xs_b_format", "");
+    add_builtin("__pure?", "xs_b_is_pure", "");
+    add_builtin("i64", "xs_b_int", "");
+    add_builtin("f64", "xs_b_float", "");
+    add_builtin("chr", "xs_b_char", "");
+    add_builtin("array", "xs_b_vec", "");
+    add_builtin("channel", "xs_b_channel", "task");
+    add_builtin("select", "xs_b_select", "task");
+    add_builtin("PI", NULL, "XS_FLOAT(3.14159265358979323846)");
+    add_builtin("__load_plugin", NULL, "XS_NULL");
+    add_builtin("__use_file", NULL, "XS_NULL");
+    add_builtin("E", NULL, "XS_FLOAT(2.71828182845904523536)");
+    add_builtin("__xs_bits2f", "xs_b___xs_bits2f", "");
+    add_builtin("__xs_f2bits", "xs_b___xs_f2bits", "");
+    add_builtin(NULL, NULL, NULL);
+    return g_builtins;
+}
 
 /* standard modules, what they have here, and the part that has it */
-static const char *const g_mod_math[] = {
-    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh",
-    "atanh", "sqrt", "cbrt", "exp", "expm1", "log", "log2", "log10", "log1p", "pow", "hypot", "floor",
-    "ceil", "round", "trunc", "fmod", "modf", "abs", "gcd", "lcm", "factorial", "is_nan", "isnan",
-    "is_inf", "isinf", "clamp", "lerp", "sign", "degrees", "radians", "isclose", "copysign", "frexp",
-    "ldexp", "comb", "perm", "prod", "sum", "mean", "min", "max", "erf", "erfc", "gamma", "lgamma",
-    "=pi", "=PI", "=e", "=E", "=tau", "=TAU", "=inf", "=INF", "=nan", "=NAN",
-    NULL
-};
-static const char *const g_mod_json[] = {
-    "parse", "stringify", "pretty", "valid", "parse_safe", "encode", "decode", "dumps", "loads",
-    NULL
-};
-static const char *const g_mod_time[] = {
-    "now", "now_ms", "now_ns", "sleep", "sleep_ms", "stopwatch", "millis", "format", "monotonic",
-    "clock", "parse", "date", "to_iso", "from_iso", "year", "month", "day", "hour", "minute", "second",
-    NULL
-};
-static const char *const g_mod_fs[] = {
-    "read", "read_bytes", "write", "write_bytes", "append", "exists", "remove", "mkdir", "mkdir_p",
-    "rmdir", "list", "ls", "is_dir", "is_file", "size", "stat", "rename", "copy", "join", "basename",
-    "dirname", "ext", "abs", "temp_dir", "temp_file", "read_stream", "write_stream", "stream_read",
-    "stream_read_bytes", "stream_read_line", "stream_read_all", "stream_write", "stream_flush",
-    "stream_close", "read_lines", "walk", "glob", "chmod", "symlink", "readlink", "realpath",
-    NULL
-};
-static const char *const g_mod_os[] = {
-    "=args", "cwd", "chdir", "home", "tempdir", "mkdir", "rmdir", "remove", "rename", "exists",
-    "is_file", "is_dir", "cpu_count", "pid", "ppid", "exit", "list_dir", "glob", "=platform", "=sep",
-    "env", "getenv", "setenv", "hasenv", "environ",
-    NULL
-};
-static const char *const g_mod_random[] = {
-    "int", "float", "bool", "choice", "choices", "shuffle", "shuffled", "sample", "gauss", "uniform",
-    "bytes", "hex_str", "seed",
-    NULL
-};
-static const char *const g_mod_string[] = {
-    "pad_left", "pad_right", "center", "truncate", "camel_to_snake", "snake_to_camel", "escape_html",
-    "is_numeric", "words", "levenshtein", "similarity", "repeat", "chars", "bytes",
-    NULL
-};
-static const char *const g_mod_path[] = {
-    "basename", "dirname", "ext", "stem", "join", "=sep",
-    NULL
-};
-static const char *const g_mod_base64[] = {
-    "encode", "decode",
-    NULL
-};
-static const char *const g_mod_fmt[] = {
-    "sprintf", "pad_left", "pad_right", "center", "number", "hex", "bin", "oct", "pad", "comma",
-    "filesize", "ordinal", "pluralize",
-    NULL
-};
-static const char *const g_mod_reflect[] = {
-    "type_of", "fields", "methods", "is_instance",
-    NULL
-};
-static const char *const g_mod_cli[] = {
-    "parse", "flag", "option", "positional",
-    NULL
-};
-static const char *const g_mod_log[] = {
-    "debug", "info", "warn", "error", "fatal", "set_level",
-    NULL
-};
-static const char *const g_mod_test[] = {
-    "assert", "assert_eq", "assert_ne", "assert_gt", "assert_lt", "assert_close", "assert_throws",
-    "run", "summary",
-    NULL
-};
-static const char *const g_mod_re[] = {
-    "test", "is_match", "search", "match", "find_all", "findall", "replace", "replace_all", "split",
-    "groups",
-    NULL
-};
-static const char *const g_mod_collections[] = {
-    "Counter", "Stack", "PriorityQueue", "Deque", "Set", "OrderedMap", "set", "deque", "counter",
-    NULL
-};
-static const char *const g_mod_async[] = {
-    "spawn", "sleep", "channel", "select", "all", "race", "resolve", "reject",
-    NULL
-};
-static const char *const g_mod_db[] = {
-    "open", "exec", "query", "close",
-    NULL
-};
-static const char *const g_mod_process[] = {
-    "pid", "run", "exec", "spawn", "env", "cwd", "exit",
-    NULL
-};
-static const char *const g_mod_csv[] = {
-    "parse", "parse_with_headers", "stringify", "stringify_with_headers",
-    NULL
-};
-static const CModuleDef g_c_modules[] = {
+static const char g_mod_math[] =
+    "sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh sqrt cbrt exp expm1 log "
+    "log2 log10 log1p pow hypot floor ceil round trunc fmod modf abs gcd lcm factorial is_nan "
+    "isnan is_inf isinf clamp lerp sign degrees radians isclose copysign frexp ldexp comb perm "
+    "prod sum mean min max erf erfc gamma lgamma =pi =PI =e =E =tau =TAU =inf =INF =nan =NAN";
+static const char g_mod_json[] =
+    "parse stringify pretty valid parse_safe encode decode dumps loads";
+static const char g_mod_time[] =
+    "now now_ms now_ns sleep sleep_ms stopwatch millis format monotonic clock parse date "
+    "to_iso from_iso year month day hour minute second";
+static const char g_mod_fs[] =
+    "read read_bytes write write_bytes append exists remove mkdir mkdir_p rmdir list ls is_dir "
+    "is_file size stat rename copy join basename dirname ext abs temp_dir temp_file "
+    "read_stream write_stream stream_read stream_read_bytes stream_read_line stream_read_all "
+    "stream_write stream_flush stream_close read_lines walk glob chmod symlink readlink "
+    "realpath";
+static const char g_mod_os[] =
+    "=args cwd chdir home tempdir mkdir rmdir remove rename exists is_file is_dir cpu_count "
+    "pid ppid exit list_dir glob =platform =sep env getenv setenv hasenv environ";
+static const char g_mod_random[] =
+    "int float bool choice choices shuffle shuffled sample gauss uniform bytes hex_str seed";
+static const char g_mod_string[] =
+    "pad_left pad_right center truncate camel_to_snake snake_to_camel escape_html is_numeric "
+    "words levenshtein similarity repeat chars bytes";
+static const char g_mod_path[] =
+    "basename dirname ext stem join =sep";
+static const char g_mod_base64[] =
+    "encode decode";
+static const char g_mod_fmt[] =
+    "sprintf pad_left pad_right center number hex bin oct pad comma filesize ordinal pluralize";
+static const char g_mod_reflect[] =
+    "type_of fields methods is_instance";
+static const char g_mod_cli[] =
+    "parse flag option positional";
+static const char g_mod_log[] =
+    "debug info warn error fatal set_level";
+static const char g_mod_test[] =
+    "assert assert_eq assert_ne assert_gt assert_lt assert_close assert_throws run summary";
+static const char g_mod_re[] =
+    "test is_match search match find_all findall replace replace_all split groups";
+static const char g_mod_collections[] =
+    "Counter Stack PriorityQueue Deque Set OrderedMap set deque counter";
+static const char g_mod_async[] =
+    "spawn sleep channel select all race resolve reject";
+static const char g_mod_db[] =
+    "open exec query close";
+static const char g_mod_process[] =
+    "pid run exec spawn env cwd exit";
+static const char g_mod_csv[] =
+    "parse parse_with_headers stringify stringify_with_headers";
+static CModuleDef g_c_modules[] = {
     { "math", "core", g_mod_math },
     { "json", "json", g_mod_json },
     { "time", "time", g_mod_time },
@@ -6491,8 +6466,23 @@ static const CModuleDef g_c_modules[] = {
     { "csv", "csv", g_mod_csv },
     { NULL, NULL, NULL }
 };
+/* "a b c" as { "a", "b", "c", NULL } */
+const char *const *c_names(const char *list) {
+    int n = 1;
+    for (const char *p = list; *p; p++) n += *p == ' ';
+    const char **out = xs_malloc((size_t)(n + 1) * sizeof *out);
+    char *text = xs_strdup(list);
+    n = 0;
+    for (char *p = strtok(text, " "); p; p = strtok(NULL, " ")) out[n++] = p;
+    out[n] = NULL;
+    return out;
+}
+
 const CModuleDef *c_module_def(const char *name) {
     for (int i = 0; g_c_modules[i].name; i++)
-        if (strcmp(g_c_modules[i].name, name) == 0) return &g_c_modules[i];
+        if (strcmp(g_c_modules[i].name, name) == 0) {
+            if (!g_c_modules[i].names) g_c_modules[i].names = c_names(g_c_modules[i].list);
+            return &g_c_modules[i];
+        }
     return NULL;
 }

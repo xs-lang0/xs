@@ -3,15 +3,16 @@
 
 /* the C that --emit c puts in front of a program (c_runtime.c) */
 typedef struct { const char *part, *defs, *text; } CRuntimePart;
-extern const CRuntimePart g_c_runtime[];
+const CRuntimePart *c_runtime_parts(void);   /* ends with a NULL part */
 
-extern const char *const g_c_methods[];
+extern const char g_c_methods[];              /* names, with blanks between */
+const char *const *c_names(const char *list);
 
 /* parts: what a function needs, or a value's initializer */
 typedef struct { const char *name, *fn, *parts; } CBuiltin;
-extern const CBuiltin g_c_builtins[];
+const CBuiltin *c_builtins(void);
 
-typedef struct { const char *name, *part; const char *const *names; } CModuleDef;
+typedef struct { const char *name, *part, *list; const char *const *names; } CModuleDef;
 const CModuleDef *c_module_def(const char *name);
 
 #endif /* XS_C_RUNTIME_H */

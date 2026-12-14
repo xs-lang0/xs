@@ -1,11 +1,13 @@
--- skip-emit: c (no fs.temp_dir to write to everywhere)
+-- skip-emit: c (no io module)
 -- read_lines used to cut long lines in pieces, and a file written on
 -- Windows had more bytes in it than it was given
 
 import fs
 import io
 
-let path = fs.join(fs.temp_dir(), "xs_bug124.txt")
+-- a sandbox may have no temp dir
+let dir = if fs.exists(fs.temp_dir()) { fs.temp_dir() } else { "." }
+let path = fs.join(dir, "xs_bug124.txt")
 let long = "x".repeat(20000)
 let edge = "y".repeat(8191)
 fs.write(path, long ++ "\n" ++ edge ++ "\n\nend")

@@ -1,3 +1,4 @@
+-- skip-backend: xs.wasm (no threads: a task runs to its end where it's spawned)
 -- tasks and channels on --emit c: one waits while the others run
 import time
 

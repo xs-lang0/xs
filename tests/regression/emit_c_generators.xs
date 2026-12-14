@@ -1,3 +1,4 @@
+-- skip-backend: xs.wasm (its --interp works out an endless generator in full)
 -- generators on --emit c run as far as they're asked to, not to the end
 
 fn* nat() {

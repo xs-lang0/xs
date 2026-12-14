@@ -1590,15 +1590,15 @@ CkContext *ck_context_new(SymTab *st, SemaCtx *sema, int strict) {
     ck_env_bind(ctx->env, "contains", ck_function(
         (CkType *[]){ ck_any(), ck_any() }, 2, ck_bool()));
     ck_env_bind(ctx->env, "channel", ck_function(
-        (CkType *[]){}, 0, ck_any()));
+        NULL, 0, ck_any()));
     ck_env_bind(ctx->env, "signal", ck_function(
         (CkType *[]){ ck_any() }, 1, ck_any()));
     ck_env_bind(ctx->env, "derived", ck_function(
         (CkType *[]){ ck_any() }, 1, ck_any()));
     ck_env_bind(ctx->env, "todo", ck_function(
-        (CkType *[]){}, 0, ck_never()));
+        NULL, 0, ck_never()));
     ck_env_bind(ctx->env, "unreachable", ck_function(
-        (CkType *[]){}, 0, ck_never()));
+        NULL, 0, ck_never()));
     ck_env_bind(ctx->env, "is_null", ck_function(
         (CkType *[]){ ck_any() }, 1, ck_bool()));
     ck_env_bind(ctx->env, "is_int", ck_function(
@@ -1622,7 +1622,7 @@ CkContext *ck_context_new(SymTab *st, SemaCtx *sema, int strict) {
     ck_env_bind(ctx->env, "vec", ck_function(
         (CkType *[]){ ck_any() }, 1, ck_array(ck_any())));
     ck_env_bind(ctx->env, "clear", ck_function(
-        (CkType *[]){}, 0, ck_null()));
+        NULL, 0, ck_null()));
     ck_env_bind(ctx->env, "dbg", ck_function(
         (CkType *[]){ ck_any() }, 1, ck_any()));
     ck_env_bind(ctx->env, "pprint", ck_function(
