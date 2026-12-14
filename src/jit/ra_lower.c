@@ -1104,9 +1104,16 @@ IRFunc *ralow_lower(XSProto *proto) {
                 vstack_push(&vs, d);
                 break;
             }
-            case OP_ARG_GIVEN:
-            case OP_IMPORT:
             case OP_IMPORT_ITEM: {
+                /* the module in, the named item out */
+                IRVReg m = vstack_pop(&vs);
+                IRVReg d = new_vreg(f);
+                ir_emit(f, IR_VM_STEP, d, m, -1, 0, pc);
+                vstack_push(&vs, d);
+                break;
+            }
+            case OP_ARG_GIVEN:
+            case OP_IMPORT: {
                 /* zero stack inputs, one pushed result; the const
                  * index in Bx tells vm_step_jit which name to
                  * materialise from globals or the lazy stdlib. */

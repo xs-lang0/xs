@@ -3,6 +3,7 @@
 #include "core/xs_compat.h"
 #include "runtime/interp.h"
 #include "runtime/builtins.h"
+#include "core/xs_utils.h"
 #include "runtime/error.h"
 #include "core/xs_bigint.h"
 #ifdef XSC_ENABLE_VM
@@ -1877,6 +1878,65 @@ void stdlib_register(Interp *i) {
     /* Modules also gated on import; see stdlib_load_module below. */
 }
 
+/* name -> constructor, for the modules that need nothing more */
+static const struct StdMod { const char *n; Value *(*make)(void); } stdmods[] = {
+    { "math",        make_math_module },
+    { "time",        make_time_module },
+    { "string",      make_string_module },
+    { "path",        make_path_module },
+    { "base64",      make_base64_module },
+    { "hash",        make_hash_module },
+    { "uuid",        make_uuid_module },
+    { "collections", make_collections_module },
+    { "process",     make_process_module },
+    { "random",      make_random_module },
+    { "json",        make_json_module },
+    { "log",         make_log_module },
+    { "fmt",         make_fmt_module },
+    { "test",        make_test_module },
+    { "tracing",     make_tracing_module },
+    { "csv",         make_csv_module },
+    { "url",         make_url_module },
+    { "re",          make_re_module },
+    { "msgpack",     make_msgpack_module },
+    { "Promise",     make_promise_module },
+    { "async",       make_async_module },
+    { "net",         make_net_module },
+    { "crypto",      make_crypto_module },
+    { "thread",      make_thread_module },
+    { "buf",         make_buf_module },
+    { "encode",      make_encode_module },
+    { "db",          make_db_module },
+    { "cli",         make_cli_module },
+    { "ffi",         make_ffi_module },
+    { "reflect",     make_reflect_module },
+    { "gc",          make_gc_module },
+    { "toml",        make_toml_module },
+    { "http",        make_http_module },
+    { "fs",          make_fs_module },
+    { "gfx",         make_gfx_module },
+    { NULL,          NULL }
+};
+
+int stdlib_has_module(const char *name) {
+    if (!name) return 0;
+    if (strcmp(name, "io") == 0 || strcmp(name, "os") == 0) return 1;
+    for (const struct StdMod *m = stdmods; m->n; m++)
+        if (strcmp(m->n, name) == 0) return 1;
+    return 0;
+}
+
+/* the module a misspelt name was probably meant for, or NULL */
+const char *stdlib_closest_module(const char *name) {
+    const char *best = NULL;
+    int best_d = strlen(name) > 3 ? 3 : 2;
+    for (const struct StdMod *m = stdmods; m->n; m++) {
+        int d = xs_edit_distance(name, m->n);
+        if (d < best_d) { best_d = d; best = m->n; }
+    }
+    return best;
+}
+
 /* Lazy stdlib materialisation. The import statement (NODE_IMPORT in
    the interp, OP_IMPORT in the VM) calls in here when env_get
    doesn't find the name -- we either build the module fresh and
@@ -1900,47 +1960,6 @@ Value *stdlib_load_module(Interp *i, const char *name) {
        signature stays untouched. */
     if (strcmp(name, "os") == 0) return make_os_module(i);
 
-    /* Plain factories: name -> constructor. The list mirrors the
-       module set that stdlib_register / vm globals used to seed. */
-    struct StdMod { const char *n; Value *(*make)(void); };
-    static const struct StdMod stdmods[] = {
-        { "math",        make_math_module },
-        { "time",        make_time_module },
-        { "string",      make_string_module },
-        { "path",        make_path_module },
-        { "base64",      make_base64_module },
-        { "hash",        make_hash_module },
-        { "uuid",        make_uuid_module },
-        { "collections", make_collections_module },
-        { "process",     make_process_module },
-        { "random",      make_random_module },
-        { "json",        make_json_module },
-        { "log",         make_log_module },
-        { "fmt",         make_fmt_module },
-        { "test",        make_test_module },
-        { "tracing",     make_tracing_module },
-        { "csv",         make_csv_module },
-        { "url",         make_url_module },
-        { "re",          make_re_module },
-        { "msgpack",     make_msgpack_module },
-        { "Promise",     make_promise_module },
-        { "async",       make_async_module },
-        { "net",         make_net_module },
-        { "crypto",      make_crypto_module },
-        { "thread",      make_thread_module },
-        { "buf",         make_buf_module },
-        { "encode",      make_encode_module },
-        { "db",          make_db_module },
-        { "cli",         make_cli_module },
-        { "ffi",         make_ffi_module },
-        { "reflect",     make_reflect_module },
-        { "gc",          make_gc_module },
-        { "toml",        make_toml_module },
-        { "http",        make_http_module },
-        { "fs",          make_fs_module },
-        { "gfx",         make_gfx_module },
-        { NULL,          NULL }
-    };
     for (const struct StdMod *m = stdmods; m->n; m++) {
         if (strcmp(m->n, name) == 0) return m->make();
     }

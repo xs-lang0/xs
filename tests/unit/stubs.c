@@ -21,3 +21,11 @@ Node *parse_plugin_decl(Parser *p) {
     (void)p;
     return NULL;
 }
+
+/* From the runtime - sema asks whether an imported module exists. */
+int stdlib_has_module(const char *name) { (void)name; return 1; }
+const char *stdlib_closest_module(const char *name) { (void)name; return NULL; }
+int xs_package_path(const char *name, char *out, size_t cap) {
+    (void)name; (void)out; (void)cap;
+    return 0;
+}

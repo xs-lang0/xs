@@ -106,7 +106,7 @@ typedef enum {
     OP_MAKE_MODULE,   /* Bx=name_const */
     OP_END_MODULE,
     OP_IMPORT,        /* Bx=name_const */
-    OP_IMPORT_ITEM,   /* A=item_name Bx=module_name */
+    OP_IMPORT_ITEM,   /* Bx=item_name; pops the module, pushes the item */
 
     OP_DEFER_PUSH,    /* Bx=offset to deferred code */
     OP_DEFER_RUN,

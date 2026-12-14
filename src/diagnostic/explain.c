@@ -592,6 +592,25 @@ static const ErrorExplanation explanations[] = {
         "  fn bonus_score() { return 10 }\n"
         "  println(bonus_score())\n"
     },
+    {
+        "S0044",
+        "no such module",
+        "`import` takes a standard library module, a module declared in\n"
+        "the same file or an installed package, and there is none by\n"
+        "this name. It may be misspelt, or be part of a newer xs than\n"
+        "the one running (`xs --version`, `xs upgrade`).\n"
+        "\n"
+        "Incorrect:\n"
+        "\n"
+        "  import maths\n"
+        "\n"
+        "Corrected:\n"
+        "\n"
+        "  import math\n"
+        "\n"
+        "Another xs file is loaded with `use \"file.xs\"`. To go on without\n"
+        "a module that may be missing, import it inside `try`.\n"
+    },
 
     {NULL, NULL, NULL}
 };

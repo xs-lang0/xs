@@ -152,6 +152,17 @@ for b in --interp --vm --jit; do
     if [ "$got" = "4 6000" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "  FAIL  input() to end of input ($b): got '$got'"; fi
 done
 
+# import finds an installed package, the same on every backend
+mkdir -p build/cli_lib/cligreet
+printf 'fn hi() { return "hi from a package" }\nexport { hi }\n' > build/cli_lib/cligreet/main.xs
+printf 'import cligreet\nfrom cligreet import { hi }\nprintln(cligreet.hi(), hi())\n' > /tmp/xs_cli_pkg.xs
+for b in --interp --vm --jit; do
+    check_output "import of a package ($b)" "hi from a package hi from a package" \
+        env XS_LIB_PATH=build/cli_lib ./xs $b /tmp/xs_cli_pkg.xs
+done
+rm -rf build/cli_lib
+check_output "unknown module names the likely one" "did you mean" ./xs check tests/negative/unknown_module.xs
+
 # runtime errors caught
 echo 'assert(false, "boom")' > /tmp/xs_cli_rt_err.xs
 check_fail "runtime error exits nonzero" ./xs /tmp/xs_cli_rt_err.xs

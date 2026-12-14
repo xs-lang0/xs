@@ -2566,7 +2566,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             for (int ii = 0; ii < n->import.nitems; ii++) {
                 emit_a(c, OP_LOAD_LOCAL, mod_slot);
                 int ni = emit_global_name(c, n->import.items[ii]);
-                emit_a(c, OP_LOAD_FIELD, ni);
+                emit_a(c, OP_IMPORT_ITEM, ni);
                 compile_name_store(c, n->import.items[ii]);
             }
         } else if (n->import.alias) {

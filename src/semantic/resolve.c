@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdlib.h>
 
+#include "runtime/builtins.h"
 #include "core/xs.h"
 #include "core/xs_utils.h"
 #include "semantic/resolve.h"
@@ -204,6 +205,25 @@ static void collect_toplevel(Node *prog, SymTab *st) {
 
 // pass 2: resolve identifiers
 static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx);
+
+/* A module nobody has: not a standard one, not declared or imported in
+   this file, not an installed package. Plugins can make modules up, and
+   an import in a try is allowed to fail, so those wait for run time. */
+static void check_import(Node *n, SymTab *st, SemaCtx *ctx) {
+    const char *name = n->import.nparts > 0 ? n->import.path[0] : NULL;
+    char path[4096];
+    if (!name || ctx->lenient || ctx->has_plugin_load || ctx->in_try) return;
+    if (stdlib_has_module(name) || xs_package_path(name, path, sizeof path)) return;
+    Symbol *sym = sym_lookup(st, name);
+    if (sym && sym->decl) return;
+    Diagnostic *d = diag_new(DIAG_ERROR, DIAG_PHASE_SEMANTIC, "S0044", "no module named '%s'", name);
+    diag_annotate(d, n->span, 1, "imported here");
+    const char *close = stdlib_closest_module(name);
+    if (close) diag_hint(d, "did you mean `%s`?", close);
+    else diag_hint(d, "a file is loaded with `use \"%s.xs\"`, a package is added with `xs install %s`", name, name);
+    diag_emit(ctx->diag, d);
+    ctx->n_errors++;
+}
 
 /* Functions are hoisted, so one declared after a variable of the same
    name in the same block has already been replaced by that variable by
@@ -494,7 +514,9 @@ static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx) {
         break;
 
     case NODE_TRY:
+        ctx->in_try++;
         resolve_node(n->try_.body, st, ctx);
+        ctx->in_try--;
         for (int i = 0; i < n->try_.catch_arms.len; i++) {
             scope_push(st);
             define_pattern_bindings(n->try_.catch_arms.items[i].pattern, st);
@@ -702,6 +724,7 @@ static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx) {
     case NODE_PAT_EXPR:
         break;
     case NODE_IMPORT:
+        check_import(n, st, ctx);
         if (n->import.alias) {
             sym_define(st, n->import.alias, SYM_MODULE_ITEM, NULL, n, 0);
         } else if (n->import.nparts > 0 && n->import.path[0]) {

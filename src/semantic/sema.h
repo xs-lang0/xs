@@ -25,6 +25,9 @@ typedef struct {
        the top level is a sema error (you'd be returning from main, but
        its value goes nowhere). */
     int       in_function;
+    /* Nesting depth of try bodies: an import in one may be there to see
+       whether the module exists. */
+    int       in_try;
 } SemaCtx;
 
 void sema_init(SemaCtx *ctx, int lenient, int strict);

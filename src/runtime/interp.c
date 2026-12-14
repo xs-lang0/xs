@@ -8266,47 +8266,42 @@ Value *xs_load_user_module_file(const char *filepath) {
     return mod;
 }
 
-static Value *try_load_xs_module(Interp *i, const char *modname) {
-    char path[2048];
+int xs_package_path(const char *name, char *out, size_t cap) {
+    static const char *const entries[] = { "main.xs", "lib.xs", "src/lib.xs", "src/main.xs", NULL };
     struct stat st;
-
-    /* search both .xs_lib/ and xs_lib/ */
-    static const char *lib_dirs[] = { ".xs_lib", "xs_lib", NULL };
-    static const char *entry_files[] = { "main.xs", "lib.xs", "src/lib.xs", "src/main.xs", NULL };
-
-    for (int d = 0; lib_dirs[d]; d++) {
-        for (int e = 0; entry_files[e]; e++) {
-            snprintf(path, sizeof(path), "%s/%s/%s", lib_dirs[d], modname, entry_files[e]);
-            if (stat(path, &st) == 0) return load_xs_module_file(i, path);
-        }
-        /* try <lib>/<name>/<name>.xs */
-        snprintf(path, sizeof(path), "%s/%s/%s.xs", lib_dirs[d], modname, modname);
-        if (stat(path, &st) == 0) return load_xs_module_file(i, path);
-    }
-
-    /* fallback: global install dir ~/.xs/lib/ */
+    char home_lib[2048] = "";
     const char *home = getenv("HOME");
-    if (home) {
-        for (int e = 0; entry_files[e]; e++) {
-            snprintf(path, sizeof(path), "%s/.xs/lib/%s/%s", home, modname, entry_files[e]);
-            if (stat(path, &st) == 0) return load_xs_module_file(i, path);
+    if (home) snprintf(home_lib, sizeof home_lib, "%s/.xs/lib", home);
+    const char *dirs[] = { ".xs_lib", "xs_lib", home ? home_lib : NULL, getenv("XS_LIB_PATH") };
+    for (int d = 0; d < 4; d++) {
+        if (!dirs[d]) continue;
+        int n;
+        for (int e = 0; entries[e]; e++) {
+            n = snprintf(out, cap, "%s/%s/%s", dirs[d], name, entries[e]);
+            if (n > 0 && (size_t)n < cap && stat(out, &st) == 0) return 1;
         }
-        snprintf(path, sizeof(path), "%s/.xs/lib/%s/%s.xs", home, modname, modname);
-        if (stat(path, &st) == 0) return load_xs_module_file(i, path);
+        n = snprintf(out, cap, "%s/%s/%s.xs", dirs[d], name, name);
+        if (n > 0 && (size_t)n < cap && stat(out, &st) == 0) return 1;
     }
+    return 0;
+}
 
-    /* check XS_LIB_PATH env var */
-    const char *xs_lib_path = getenv("XS_LIB_PATH");
-    if (xs_lib_path) {
-        for (int e = 0; entry_files[e]; e++) {
-            snprintf(path, sizeof(path), "%s/%s/%s", xs_lib_path, modname, entry_files[e]);
-            if (stat(path, &st) == 0) return load_xs_module_file(i, path);
-        }
-        snprintf(path, sizeof(path), "%s/%s/%s.xs", xs_lib_path, modname, modname);
-        if (stat(path, &st) == 0) return load_xs_module_file(i, path);
-    }
+static Value *try_load_xs_module(Interp *i, const char *modname) {
+    char path[4096];
+    return xs_package_path(modname, path, sizeof path) ? load_xs_module_file(i, path) : NULL;
+}
 
-    return NULL;
+void xs_import_error(const char *name) {
+    const char *close = stdlib_closest_module(name);
+    if (close)
+        xs_runtime_error(span_zero(), "ImportError", NULL,
+                         "no module named '%s'; did you mean '%s'?", name, close);
+    else
+        xs_runtime_error(span_zero(), "ImportError", NULL, "no module named '%s'", name);
+}
+
+void xs_import_item_error(const char *item) {
+    xs_runtime_error(span_zero(), "ImportError", NULL, "the module has nothing called '%s'", item);
 }
 
 /* XS plugin system native functions */
@@ -10447,13 +10442,16 @@ void interp_exec(Interp *i, Node *stmt) {
                     Value *item = NULL;
                     if (VAL_TAG(mod)==XS_MODULE||VAL_TAG(mod)==XS_MAP)
                         item = map_get(mod->map, stmt->import.items[j]);
-                    if (item) env_define(i->env, stmt->import.items[j], item, 1);
+                    if (!item) { xs_import_item_error(stmt->import.items[j]); break; }
+                    env_define(i->env, stmt->import.items[j], item, 1);
                 }
             } else if (stmt->import.alias) {
                 env_define(i->env, stmt->import.alias, mod, 1);
             } else {
                 env_define(i->env, modname, mod, 1);
             }
+        } else if (!i->cf.signal) {
+            xs_import_error(modname);
         }
         break;
     }
@@ -10575,10 +10573,8 @@ void interp_exec(Interp *i, Node *stmt) {
             mod = try_load_xs_module(i, bare);
         }
         if (!mod) {
-            xs_runtime_error(stmt->span, "failed to load module", NULL,
-                "could not load '%s'", resolved);
-            i->cf.signal = CF_PANIC;
-            i->cf.value = xs_str("module load error");
+            if (!i->cf.signal)
+                xs_runtime_error(stmt->span, "ImportError", NULL, "could not load '%s'", use_path);
             break;
         }
 

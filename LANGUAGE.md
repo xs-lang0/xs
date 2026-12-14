@@ -2450,6 +2450,13 @@ println(sqrt(25))                -- 5.0
 println(PI)                      -- 3.141592653589793
 ```
 
+`import` takes a standard module, a module declared in the same file or an installed package. A name that is none of these is an error before the program runs (S0044), and so is picking something a module doesn't have once the import is reached. To manage without a module that may be missing, import it inside `try`; the `ImportError` can be caught there.
+
+```xs
+var fancy = true
+try { import sparkline } catch e { fancy = false }
+```
+
 ### Importing Files
 
 ```xs

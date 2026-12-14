@@ -1167,39 +1167,19 @@ static Value *vm_use_file(Interp *interp, Value **args, int argc) {
 
     /* Last resort: try the package search path with the bare name. */
     if (!strchr(use_path, '/')) {
-        char pkg[PATH_MAX];
-        const char *bare = use_path;
-        char bare_buf[256];
-        size_t blen = strlen(bare);
-        if (blen > 3 && strcmp(bare + blen - 3, ".xs") == 0 && blen - 3 < sizeof(bare_buf)) {
-            snprintf(bare_buf, sizeof(bare_buf), "%.*s", (int)(blen - 3), bare);
-            bare = bare_buf;
-        }
-        /* same places, same order as the interpreter's try_load_xs_module */
-        char home_lib[PATH_MAX] = "";
-        const char *home = getenv("HOME");
-        if (home) snprintf(home_lib, sizeof(home_lib), "%s/.xs/lib", home);
-        const char *lib_dirs[] = { ".xs_lib", "xs_lib", home ? home_lib : NULL,
-                                   getenv("XS_LIB_PATH"), NULL };
-        static const char *entries[]  = { "main.xs", "lib.xs", "src/lib.xs", "src/main.xs", NULL };
-        for (int d = 0; d < 4; d++) {
-            if (!lib_dirs[d]) continue;
-            for (int e = 0; entries[e]; e++) {
-                int n = snprintf(pkg, sizeof(pkg), "%s/%s/%s", lib_dirs[d], bare, entries[e]);
-                if (n > 0 && (size_t)n < sizeof(pkg) && stat(pkg, &st) == 0) {
-                    Value *m = vm_load_user_module_file(pkg);
-                    if (m) return m;
-                }
-            }
-            int n = snprintf(pkg, sizeof(pkg), "%s/%s/%s.xs", lib_dirs[d], bare, bare);
-            if (n > 0 && (size_t)n < sizeof(pkg) && stat(pkg, &st) == 0) {
-                Value *m = vm_load_user_module_file(pkg);
-                if (m) return m;
+        char bare[256], pkg[PATH_MAX];
+        size_t blen = strlen(use_path);
+        if (blen > 3 && strcmp(use_path + blen - 3, ".xs") == 0) blen -= 3;
+        if (blen < sizeof bare) {
+            snprintf(bare, sizeof bare, "%.*s", (int)blen, use_path);
+            if (xs_package_path(bare, pkg, sizeof pkg)) {
+                mod = vm_load_user_module_file(pkg);
+                if (mod) return mod;
             }
         }
     }
 
-    fprintf(stderr, "use: failed to load module '%s'\n", use_path);
+    xs_runtime_error(span_zero(), "ImportError", NULL, "could not load '%s'", use_path);
     return xs_null();
 }
 
@@ -2460,6 +2440,35 @@ static int vm_unwind_pending(VM *vm) {
         return 2;
     }
     return 0;
+}
+
+/* What `import name` gives: a module already there (declared, injected by
+   a plugin, imported before), a standard one, or an installed package. */
+static __attribute__((noinline, cold)) Value *vm_import(VM *vm, const char *name) {
+    Value *mod = map_get(vm->globals, name);
+    /* a builtin function can share a module's name; import means the module */
+    if (mod && (VAL_TAG(mod) == XS_MAP || VAL_TAG(mod) == XS_MODULE)) return value_incref(mod);
+    mod = stdlib_load_module(NULL, name);
+    if (!mod) {
+        char path[PATH_MAX];
+        if (xs_package_path(name, path, sizeof path)) mod = vm_load_user_module_file(path);
+    }
+    if (!mod) {
+        if (!g_xs_pending_throw) xs_import_error(name);
+        return value_incref(XS_NULL_VAL);
+    }
+    map_set(vm->globals, name, mod);
+    return mod;
+}
+
+/* one name out of `from module import { ... }`; takes mod */
+static __attribute__((noinline, cold)) Value *vm_import_item(Value *mod, const char *item) {
+    Value *v = NULL;
+    if (VAL_TAG(mod) == XS_MAP || VAL_TAG(mod) == XS_MODULE) v = map_get(mod->map, item);
+    if (v) value_incref(v);
+    else if (VAL_TAG(mod) != XS_NULL) xs_import_item_error(item);
+    value_decref(mod);
+    return v ? v : value_incref(XS_NULL_VAL);
 }
 
 /* A function kept on a map itself is the answer whatever the method cache
@@ -7851,45 +7860,15 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
 
         case OP_IMPORT: {
-            const char *mod_name = PROTO->chunk.consts[INSTR_Bx(instr)]->s;
-            Value *mod = map_get(vm->globals, mod_name);
-            /* If the existing global is not a module or map, it is a
-               builtin function that shares a name with a stdlib module.
-               Always prefer the module when an explicit import is used. */
-            if (!mod || (VAL_TAG(mod) != XS_MAP && VAL_TAG(mod) != XS_MODULE)) {
-                Value *built = stdlib_load_module(NULL, mod_name);
-                if (built) {
-                    map_set(vm->globals, mod_name, built);
-                    mod = map_get(vm->globals, mod_name);
-                    value_decref(built);
-                }
-            }
-            if (mod) {
-                PUSH(value_incref(mod));
-            } else {
-                PUSH(value_incref(XS_NULL_VAL));
-            }
+            Value *mod = vm_import(vm, PROTO->chunk.consts[INSTR_Bx(instr)]->s);
+            PUSH(mod);
             break;
         }
 
         case OP_IMPORT_ITEM: {
-            const char *item_name = PROTO->chunk.consts[INSTR_A(instr)]->s;
-            const char *mod_name  = PROTO->chunk.consts[INSTR_Bx(instr)]->s;
-            Value *mod = map_get(vm->globals, mod_name);
-            if (!mod || (VAL_TAG(mod) != XS_MAP && VAL_TAG(mod) != XS_MODULE)) {
-                Value *built = stdlib_load_module(NULL, mod_name);
-                if (built) {
-                    map_set(vm->globals, mod_name, built);
-                    mod = map_get(vm->globals, mod_name);
-                    value_decref(built);
-                }
-            }
-            if (mod && (VAL_TAG(mod) == XS_MAP || VAL_TAG(mod) == XS_MODULE)) {
-                Value *item = map_get(mod->map, item_name);
-                PUSH(item ? value_incref(item) : value_incref(XS_NULL_VAL));
-            } else {
-                PUSH(value_incref(XS_NULL_VAL));
-            }
+            Value *mod = POP();
+            Value *item = vm_import_item(mod, PROTO->chunk.consts[INSTR_Bx(instr)]->s);
+            PUSH(item);
             break;
         }
 

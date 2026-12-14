@@ -18,6 +18,14 @@ FILE *xs_stdin(void);
    ref), or NULL if the name isn't a stdlib module. Called by
    NODE_IMPORT and OP_IMPORT after env / globals lookup misses. */
 Value *stdlib_load_module(struct Interp *i, const char *name);
+int stdlib_has_module(const char *name);
+const char *stdlib_closest_module(const char *name);
+/* the entry file of an installed package, in any of the places packages
+   live; 0 if there is none by that name */
+int xs_package_path(const char *name, char *out, size_t cap);
+/* raise the catchable error for an import that found nothing */
+void xs_import_error(const char *name);
+void xs_import_item_error(const char *item);
 
 Value *call_value(struct Interp *i, Value *callee, Value **args, int argc,
                   const char *call_site);
