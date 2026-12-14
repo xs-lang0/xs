@@ -14,6 +14,13 @@ xs_tls_conn *xs_tls_connect(int fd, const char *hostname) { (void)fd; (void)host
 int xs_tls_read(xs_tls_conn *conn, void *buf, int len) { (void)conn; (void)buf; (void)len; return -1; }
 int xs_tls_write(xs_tls_conn *conn, const void *buf, int len) { (void)conn; (void)buf; (void)len; return -1; }
 void xs_tls_close(xs_tls_conn *conn) { (void)conn; }
+typedef struct xs_tls_opts xs_tls_opts;
+xs_tls_conn *xs_tls_connect_opts(int fd, const char *hostname, const xs_tls_opts *o, char *err, size_t n) {
+    (void)fd; (void)hostname; (void)o;
+    if (err && n) snprintf(err, n, "no TLS on this platform");
+    return NULL;
+}
+int xs_tls_pem_cert_count(const char *pem, size_t len) { (void)pem; (void)len; return 0; }
 
 /* LSP/DAP - need stdio/socket communication */
 int lsp_run(int argc, char **argv) { (void)argc; (void)argv; return 0; }

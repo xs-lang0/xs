@@ -365,7 +365,7 @@ UNIT_TESTS = tests/unit/lexer_test tests/unit/parser_test tests/unit/sema_test \
              tests/unit/value_test tests/unit/gc_test tests/unit/utf8_test \
              tests/unit/bigint_test tests/unit/regex_test tests/unit/msgpack_test \
              tests/unit/strbuf_test tests/unit/limits_test \
-             tests/unit/bytecode_buf_test tests/unit/self_test
+             tests/unit/bytecode_buf_test tests/unit/self_test tests/unit/tls_test
 
 tests/unit/%_test: tests/unit/%_test.c $(UNIT_LINK_SRCS)
 	$(CC) $(UNIT_CFLAGS) -o $@ $< $(UNIT_LINK_SRCS) $(UNIT_LDFLAGS)
@@ -388,6 +388,11 @@ tests/unit/bytecode_buf_test: tests/unit/bytecode_buf_test.c $(BYTECODE_BUF_TEST
 # stack, the bearssl object files, and the rest of the build.
 tests/unit/self_test: tests/unit/self_test.c src/pkg/self.c
 	$(CC) $(UNIT_CFLAGS) -o $@ $< src/pkg/self.c $(UNIT_LDFLAGS)
+
+# tls_test runs xs_tls against a BearSSL server on 127.0.0.1: just the
+# tls folder, no runtime.
+tests/unit/tls_test: tests/unit/tls_test.c $(TLS_SRCS)
+	$(CC) $(UNIT_CFLAGS) -Wno-unknown-pragmas -o $@ $< $(TLS_SRCS) $(UNIT_LDFLAGS)
 
 test-unit: $(TARGET) $(UNIT_TESTS)
 	@failed=0; for t in $(UNIT_TESTS); do \
