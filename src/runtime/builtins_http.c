@@ -16,120 +16,102 @@
 #include <errno.h>
 #include "net/sock_compat.h"
 
-extern Value *http_do_request(const char *method, const char *url,
-                              XSMap *extra_headers, const char *body,
-                              size_t body_len);
+#ifdef XS_HAS_SOCKETS
+#include "tls/xs_tls.h"
+
+extern Value *http_do_request_tls(const char *method, const char *url,
+                                  XSMap *extra_headers, const char *body,
+                                  size_t body_len, const xs_tls_opts *tls);
+
+/* An options map: headers, body (for http.request), and for https what
+   to trust: ca (PEM text, trusted instead of the system's roots) and
+   verify (false skips the check). For post, put and patch a map with
+   none of those keys is the headers themselves. */
+static int http_opts(Value *m, int bare_headers, int with_body, XSMap **hdrs,
+                     const char **body, size_t *body_len, xs_tls_opts *t) {
+    memset(t, 0, sizeof *t);
+    *hdrs = NULL;
+    if (!m || VAL_TAG(m) != XS_MAP) return 0;
+    Value *hv = map_get(m->map, "headers");
+    Value *ca = map_get(m->map, "ca");
+    Value *verify = map_get(m->map, "verify");
+    Value *bv = with_body ? map_get(m->map, "body") : NULL;
+    if (bare_headers && !hv && !ca && !verify) { *hdrs = m->map; return 0; }
+    if (hv && VAL_TAG(hv) == XS_MAP) *hdrs = hv->map;
+    if (bv && VAL_TAG(bv) == XS_STR) { *body = bv->s; *body_len = strlen(bv->s); }
+    if (verify && VAL_TAG(verify) != XS_NULL) {
+        if (VAL_TAG(verify) != XS_BOOL) {
+            xs_runtime_error(span_zero(), "TypeError", NULL,
+                "http: verify must be true or false");
+            return -1;
+        }
+        t->insecure = !value_truthy(verify);
+    }
+    if (ca && VAL_TAG(ca) != XS_NULL) {
+        if (VAL_TAG(ca) != XS_STR) {
+            xs_runtime_error(span_zero(), "TypeError", NULL,
+                "http: ca must be a string of PEM certificates");
+            return -1;
+        }
+        t->ca_pem = ca->s;
+        t->ca_len = strlen(ca->s);
+        if (xs_tls_pem_cert_count(t->ca_pem, t->ca_len) == 0) {
+            xs_runtime_error(span_zero(), "HttpError", NULL,
+                "http: the ca option has no certificates in it");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* get and delete: (url, opts?); post, put, patch: (url, body?, opts?) */
+static Value *http_simple(const char *method, Value **a, int n, int has_body) {
+    if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
+    const char *body=NULL; size_t body_len=0;
+    if (has_body&&n>=2&&VAL_TAG(a[1])==XS_STR) { body=a[1]->s; body_len=strlen(a[1]->s); }
+    int oi = has_body ? 2 : 1;
+    XSMap *hdrs; xs_tls_opts t;
+    if (http_opts(n>oi ? a[oi] : NULL, has_body, 0, &hdrs, NULL, NULL, &t) < 0)
+        return value_incref(XS_NULL_VAL);
+    return http_do_request_tls(method,a[0]->s,hdrs,body,body_len,&t);
+}
+#endif
+
+#ifdef XS_HAS_SOCKETS
+#define HTTP_METHOD(fname, method, has_body) \
+    static Value *fname(Interp *ig, Value **a, int n) { \
+        (void)ig; return http_simple(method, a, n, has_body); \
+    }
+#else
+#define HTTP_METHOD(fname, method, has_body) \
+    static Value *fname(Interp *ig, Value **a, int n) { \
+        (void)ig; (void)a; (void)n; \
+        xs_runtime_error(span_zero(), "HttpError", NULL, \
+            "http client not available on this platform"); \
+        return value_incref(XS_NULL_VAL); \
+    }
+#endif
 
 /* http high-level module */
-static Value *native_http_get(Interp *ig, Value **a, int n) {
-    (void)ig;
-#ifdef XS_HAS_SOCKETS
-    if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
-    XSMap *hdrs=NULL;
-    if (n>=2&&VAL_TAG(a[1])==XS_MAP) {
-        Value *hv=map_get(a[1]->map,"headers");
-        if (hv&&VAL_TAG(hv)==XS_MAP) hdrs=hv->map;
-    }
-    return http_do_request("GET",a[0]->s,hdrs,NULL,0);
-#else
-    (void)a;(void)n;
-    xs_runtime_error(span_zero(), "HttpError", NULL,
-        "http client not available on this platform");
-    return value_incref(XS_NULL_VAL);
-#endif
-}
-static Value *native_http_post(Interp *ig, Value **a, int n) {
-    (void)ig;
-#ifdef XS_HAS_SOCKETS
-    if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
-    const char *body=NULL; size_t body_len=0;
-    if (n>=2&&VAL_TAG(a[1])==XS_STR) { body=a[1]->s; body_len=strlen(a[1]->s); }
-    XSMap *hdrs=NULL;
-    if (n>=3&&VAL_TAG(a[2])==XS_MAP) {
-        Value *hv=map_get(a[2]->map,"headers");
-        if (hv&&VAL_TAG(hv)==XS_MAP) hdrs=hv->map; else hdrs=a[2]->map;
-    }
-    return http_do_request("POST",a[0]->s,hdrs,body,body_len);
-#else
-    (void)a;(void)n;
-    xs_runtime_error(span_zero(), "HttpError", NULL,
-        "http client not available on this platform");
-    return value_incref(XS_NULL_VAL);
-#endif
-}
-static Value *native_http_put(Interp *ig, Value **a, int n) {
-    (void)ig;
-#ifdef XS_HAS_SOCKETS
-    if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
-    const char *body=NULL; size_t body_len=0;
-    if (n>=2&&VAL_TAG(a[1])==XS_STR) { body=a[1]->s; body_len=strlen(a[1]->s); }
-    XSMap *hdrs=NULL;
-    if (n>=3&&VAL_TAG(a[2])==XS_MAP) {
-        Value *hv=map_get(a[2]->map,"headers");
-        if (hv&&VAL_TAG(hv)==XS_MAP) hdrs=hv->map; else hdrs=a[2]->map;
-    }
-    return http_do_request("PUT",a[0]->s,hdrs,body,body_len);
-#else
-    (void)a;(void)n;
-    xs_runtime_error(span_zero(), "HttpError", NULL,
-        "http client not available on this platform");
-    return value_incref(XS_NULL_VAL);
-#endif
-}
-static Value *native_http_delete(Interp *ig, Value **a, int n) {
-    (void)ig;
-#ifdef XS_HAS_SOCKETS
-    if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
-    XSMap *hdrs=NULL;
-    if (n>=2&&VAL_TAG(a[1])==XS_MAP) {
-        Value *hv=map_get(a[1]->map,"headers");
-        if (hv&&VAL_TAG(hv)==XS_MAP) hdrs=hv->map;
-    }
-    return http_do_request("DELETE",a[0]->s,hdrs,NULL,0);
-#else
-    (void)a;(void)n;
-    xs_runtime_error(span_zero(), "HttpError", NULL,
-        "http client not available on this platform");
-    return value_incref(XS_NULL_VAL);
-#endif
-}
-static Value *native_http_patch(Interp *ig, Value **a, int n) {
-    (void)ig;
-#ifdef XS_HAS_SOCKETS
-    if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
-    const char *body=NULL; size_t body_len=0;
-    if (n>=2&&VAL_TAG(a[1])==XS_STR) { body=a[1]->s; body_len=strlen(a[1]->s); }
-    XSMap *hdrs=NULL;
-    if (n>=3&&VAL_TAG(a[2])==XS_MAP) {
-        Value *hv=map_get(a[2]->map,"headers");
-        if (hv&&VAL_TAG(hv)==XS_MAP) hdrs=hv->map; else hdrs=a[2]->map;
-    }
-    return http_do_request("PATCH",a[0]->s,hdrs,body,body_len);
-#else
-    (void)a;(void)n;
-    xs_runtime_error(span_zero(), "HttpError", NULL,
-        "http client not available on this platform");
-    return value_incref(XS_NULL_VAL);
-#endif
-}
+HTTP_METHOD(native_http_get, "GET", 0)
+HTTP_METHOD(native_http_post, "POST", 1)
+HTTP_METHOD(native_http_put, "PUT", 1)
+HTTP_METHOD(native_http_delete, "DELETE", 0)
+HTTP_METHOD(native_http_patch, "PATCH", 1)
+#undef HTTP_METHOD
 
 /* http.request(method, url, opts) - full request with options map */
 static Value *native_http_request(Interp *ig, Value **a, int n) {
     (void)ig;
 #ifdef XS_HAS_SOCKETS
     if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_STR) return value_incref(XS_NULL_VAL);
-    const char *method = a[0]->s;
-    const char *url = a[1]->s;
-    XSMap *hdrs = NULL;
+    XSMap *hdrs;
     const char *body = NULL;
     size_t body_len = 0;
-    if (n >= 3 && VAL_TAG(a[2]) == XS_MAP) {
-        Value *hv = map_get(a[2]->map, "headers");
-        if (hv && VAL_TAG(hv) == XS_MAP) hdrs = hv->map;
-        Value *bv = map_get(a[2]->map, "body");
-        if (bv && VAL_TAG(bv) == XS_STR) { body = bv->s; body_len = strlen(bv->s); }
-    }
-    Value *result = http_do_request(method, url, hdrs, body, body_len);
+    xs_tls_opts t;
+    if (http_opts(n >= 3 ? a[2] : NULL, 0, 1, &hdrs, &body, &body_len, &t) < 0)
+        return value_incref(XS_NULL_VAL);
+    Value *result = http_do_request_tls(a[0]->s, a[1]->s, hdrs, body, body_len, &t);
     /* add 'ok' field for convenience */
     if (result && VAL_TAG(result) == XS_MAP) {
         Value *sv = map_get(result->map, "status");

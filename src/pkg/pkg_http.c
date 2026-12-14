@@ -148,8 +148,7 @@ static int request_once(const char *method, const char *url,
 
     if (io_send(&c, req.data, req.len) < 0) {
         free(req.data);
-        if (c.is_tls) xs_tls_close(c.tls);
-        close(fd);
+        if (c.is_tls) xs_tls_close(c.tls); else close(fd);
         return -1;
     }
     free(req.data);
@@ -161,8 +160,7 @@ static int request_once(const char *method, const char *url,
         if (r <= 0) break;
         sbuf_append(&resp, chunk, (size_t)r);
     }
-    if (c.is_tls) xs_tls_close(c.tls);
-    close(fd);
+    if (c.is_tls) xs_tls_close(c.tls); else close(fd);
 
     if (resp.len == 0) { free(resp.data); return -1; }
 

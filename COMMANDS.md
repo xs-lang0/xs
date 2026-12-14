@@ -800,6 +800,9 @@ These flags work with any subcommand or when running scripts directly.
 | `XS_GFX` | `headless` runs `gfx` windows without a screen: they draw as usual, `present()` doesn't wait and no input comes in. |
 | `XS_GFX_FRAMES` | Closes each `gfx` window after this many frames, so a graphical program ends on its own. |
 | `XS_GFX_SHOT` | Saves a `gfx` window's last frame to this PNG file when it closes. |
+| `SSL_CERT_FILE` | A PEM file of root certificates for HTTPS to trust in place of the system's (Mozilla's, which come with xs, are trusted either way). |
+| `SSL_CERT_DIR` | Folders of PEM files to trust as well, separated like `PATH`. |
+| `XS_TLS_INSECURE` | `1` stops HTTPS checking certificates at all, the registry commands included. For testing only. |
 
 **Flag placement:** Global flags like `--no-color`, `--vm`, and `--check` can
 appear anywhere in the argument list: before or after the filename or

@@ -991,16 +991,19 @@ println(top[0])                  -- (a, 3)
 println([1, 2, 3, 4].group_by((x) => if x % 2 == 0 { "even" } else { "odd" })) -- {odd: [1, 3], even: [2, 4]}
 ```
 
-Web requests and servers. `http.serve` doesn't return, so `spawn` it to do
-something else as well; a handler that throws answers 500. It listens on
-every interface; a third argument, such as `"127.0.0.1"`, keeps it to this
+Web requests and servers. A request that fails throws `HttpError`. Over
+`https://` the server's certificate has to check out against the system's
+trusted roots; `{ca: pem_text}` trusts your own authority instead, and
+`{verify: false}` checks nothing. `http.serve` doesn't return, so `spawn` it
+to do something else as well; a handler that throws answers 500. It listens
+on every interface; a third argument, such as `"127.0.0.1"`, keeps it to this
 machine.
 
 ```xs check
 import http
 import json
 
-let page = http.get("https://example.com")
+let page = http.get("https://example.com", {headers: {"Accept": "text/html"}})
 println(page.status, page.body.len())
 http.post("https://example.com/api", json.stringify({a: 1}))
 

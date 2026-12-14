@@ -3354,6 +3354,53 @@ println(rows[0])                 -- ["a", "b", "c"]
 
 ---
 
+### `http`
+
+| Function | Description |
+|----------|-------------|
+| `get(url, opts?)` | GET; the answer is `{status, headers, body}` |
+| `post(url, body?, opts?)` | POST a string body; also `put` and `patch` |
+| `delete(url, opts?)` | DELETE |
+| `request(method, url, opts?)` | Any method, the body in `opts.body`; the answer also has `ok` (a 2xx status) |
+| `serve(port, handler, host?)` | Answer requests; see below |
+
+`opts` is a map: `headers` (a map), and for `https://` what to trust. By
+default that's the system's root certificates (the Windows store, the
+macOS keychain, the distribution's bundle on Linux) plus a copy of
+Mozilla's that comes with xs, and a server whose certificate doesn't
+check out, or is for another host or has expired, isn't talked to. `ca`
+trusts only the PEM certificates in a string instead: a private
+authority, or a self-signed server's own certificate. `verify: false`
+checks nothing, for testing. For `post`, `put` and `patch`, a map with
+none of these keys is taken as the headers themselves.
+
+```xs
+import http
+import fs
+
+let r = http.get("https://example.com", {headers: {"Accept": "text/html"}})
+println(r.status, r.body.len())
+http.post("https://example.com/api", "{}", {"Content-Type": "application/json"})
+http.get("https://build.internal", {ca: fs.read("internal-ca.pem")})
+```
+
+A connection that fails, a certificate that doesn't check out or a URL
+that doesn't parse throws `HttpError`, with the reason in its message.
+xs speaks TLS 1.0 to 1.2 (BearSSL has no 1.3), which nearly every server
+still accepts. `SSL_CERT_FILE` names a PEM file to use in place of the
+system's roots, and `SSL_CERT_DIR` adds folders of them;
+`XS_TLS_INSECURE=1` turns checking off for the whole program.
+
+`serve(port, handler)` doesn't return. `handler` is a function from a
+request `{method, path, query, headers, body}` to a response
+`{status?, headers?, body}`, or a router
+`{routes: [{method, pattern, handler}], middleware?, not_found?}` where
+a pattern can capture `:name` segments into `req.params` and end in `*`.
+A handler that throws answers 500. It listens on every interface; `host`,
+such as `"127.0.0.1"`, keeps it to this machine.
+
+---
+
 ### `net`
 
 | Function | Description |

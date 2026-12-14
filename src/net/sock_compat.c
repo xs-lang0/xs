@@ -14,9 +14,11 @@ void xs_sock_init(void) {
     WSAStartup(MAKEWORD(2, 2), &wsa);
 }
 
-const char *xs_sock_error(void) {
+const char *xs_sock_error(void) { return xs_sock_strerror(WSAGetLastError()); }
+
+const char *xs_sock_strerror(int err) {
     static _Thread_local char buf[256];
-    DWORD code = (DWORD)WSAGetLastError();
+    DWORD code = (DWORD)err;
     DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                              NULL, code, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
                              buf, sizeof buf, NULL);
@@ -27,6 +29,7 @@ const char *xs_sock_error(void) {
 #elif defined(XS_HAS_SOCKETS)
 #include <string.h>
 const char *xs_sock_error(void) { return strerror(errno); }
+const char *xs_sock_strerror(int code) { return strerror(code); }
 #endif
 
 #ifdef XS_HAS_SOCKETS

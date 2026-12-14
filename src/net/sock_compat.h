@@ -47,8 +47,10 @@ static inline void xs_sock_init(void) { }
 #    define MSG_NOSIGNAL 0
 #  endif
 
-/* a message for the last socket call that failed */
+/* a message for the last socket call that failed, or for an error code
+   saved from one (closing a socket or taking a lock can clear it) */
 const char *xs_sock_error(void);
+const char *xs_sock_strerror(int code);
 
 static inline ssize_t sock_recv(int fd, void *buf, size_t n) {
 #  if defined(_WIN32)

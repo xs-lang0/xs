@@ -52,7 +52,7 @@ AST-level runtime hooks. Pass `--interp` to force it.
 | Gradual typing (--check, --strict) | works |
 | Plugin system | works |
 | Standard library (36 modules) | works |
-| HTTPS client via embedded BearSSL | works |
+| HTTPS client via embedded BearSSL, certificates checked against the system's roots and Mozilla's | works |
 | Generational refcount GC + concurrent cycle collector | works |
 | First-class `Duration` type (`5s`, `100ms`, `1ns`, `2m30s`) | works |
 | Temporal primitives (every, after, timeout, debounce) | works |
@@ -420,10 +420,10 @@ starts itself, on Windows and macOS only under CI.
   time. Mutable heap state (arrays, maps, closures) is shared by
   reference between resumes, not deep-cloned. Matches the "values
   capture, references share" rule in `LANGUAGE.md`.
-- HTTPS server uses BearSSL termination. Call
-  `http_server_use_tls(server, cert_pem, key_pem)` before
-  `http_server_start`. SSE / WebSocket helpers go through the same
-  bridge.
+- `http.serve` speaks plain HTTP. TLS for a server is there only from
+  C, for programs embedding xs: `http_server_use_tls(server, cert_pem,
+  key_pem)` before `http_server_start`, which SSE and WebSocket go
+  through too.
 - `http.serve(port, ...)` takes either a single handler or a
   router map with `routes`, `middleware`, `not_found`. Patterns
   support `:name` captures and trailing `*`.
@@ -431,6 +431,6 @@ starts itself, on Windows and macOS only under CI.
   `login`, `logout`) talks to `https://reg.xslang.org`. Windows
   goes through a raw-socket + BearSSL client to avoid MinGW pulling
   in the full async stack.
-- HTTPS client throws `HttpError` on connect / TLS / parse failure
-  rather than returning a sentinel. Wrap in `try/catch` if you want
-  to recover.
+- The HTTPS client speaks TLS 1.0 to 1.2; BearSSL has no 1.3. It
+  checks a certificate's chain, dates and host name, but doesn't ask
+  whether it was revoked (no CRL or OCSP).

@@ -55,7 +55,9 @@ UNLOCKED(ssize_t, unlocked_recvfrom, (int fd, void *b, size_t n, int f, struct s
          recvfrom(fd, (char *)b, n, f, a, l))
 UNLOCKED(int, unlocked_tls_read, (xs_tls_conn *c, void *b, int n), xs_tls_read(c, b, n))
 UNLOCKED(int, unlocked_tls_write, (xs_tls_conn *c, const void *b, int n), xs_tls_write(c, b, n))
-UNLOCKED(xs_tls_conn *, unlocked_tls_connect, (int fd, const char *host), xs_tls_connect(fd, host))
+UNLOCKED(xs_tls_conn *, unlocked_tls_connect,
+         (int fd, const char *host, const xs_tls_opts *o, char *err, size_t errlen),
+         xs_tls_connect_opts(fd, host, o, err, errlen))
 #undef UNLOCKED
 #endif
 
@@ -247,23 +249,44 @@ static int http_parse_url(const char *url, char *host, int hostlen,
     return 0;
 }
 
-/* Connect to host:port via TCP. Returns fd or -1. */
-static int http_connect(const char *host, int port) {
+/* connect, keeping the reason it failed before anything can clear it */
+static int unlocked_connect_err(int fd, const struct sockaddr *a, socklen_t n, int *err) {
+    xs_gil_release();
+    int r = connect(fd, a, n);
+    *err = r < 0 ? errno : 0;
+    xs_gil_acquire();
+    return r;
+}
+
+/* Tries every address the host has, the IPv4 ones first (a broken IPv6
+   route can take a long time to fail). On failure err says why. */
+static int http_connect(const char *host, int port, char *err, size_t errlen) {
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     char port_str[16];
     snprintf(port_str, sizeof port_str, "%d", port);
-    if (unlocked_getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
-
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (fd < 0) { freeaddrinfo(res); return -1; }
-    if (unlocked_connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
-        close(fd); freeaddrinfo(res); return -1;
+    if (unlocked_getaddrinfo(host, port_str, &hints, &res) != 0) {
+        snprintf(err, errlen, "could not find the host %s", host);
+        return -1;
+    }
+    int code = 0;
+    for (int pass = 0; pass < 2; pass++)
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if ((ai->ai_family == AF_INET) != (pass == 0)) continue;
+        int fd = (int)socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { code = errno; continue; }
+        if (unlocked_connect_err(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen, &code) == 0) {
+            freeaddrinfo(res);
+            return fd;
+        }
+        close(fd);
     }
     freeaddrinfo(res);
-    return fd;
+    snprintf(err, errlen, "could not connect to %s:%d: %s", host, port,
+             code ? xs_sock_strerror(code) : "no address to connect to");
+    return -1;
 }
 
 /* Dynamic buffer for reading response */
@@ -568,9 +591,11 @@ static int http_send(int fd, xs_tls_conn *tls, const char *data, size_t len) {
     return 1;
 }
 
-Value *http_do_request(const char *method, const char *url,
-                              XSMap *extra_headers, const char *body,
-                              size_t body_len) {
+/* tls is what an https connection trusts; NULL for the default. Only
+   connections with the default trust go back to the pool. */
+Value *http_do_request_tls(const char *method, const char *url,
+                           XSMap *extra_headers, const char *body,
+                           size_t body_len, const xs_tls_opts *tls_opts) {
     char host[512], path[2048];
     int port;
     if (http_parse_url(url, host, sizeof host, &port, path, sizeof path) < 0) {
@@ -585,21 +610,22 @@ Value *http_do_request(const char *method, const char *url,
 
     int fd = -1;
     xs_tls_conn *tls = NULL;
-    int from_pool = pool_check_out(host, port, use_tls, &fd, &tls);
+    int poolable = !tls_opts || (!tls_opts->insecure && !tls_opts->ca_pem);
+    int from_pool = poolable && pool_check_out(host, port, use_tls, &fd, &tls);
 
     if (!from_pool) {
-        fd = http_connect(host, port);
+        char cerr[512];
+        fd = http_connect(host, port, cerr, sizeof cerr);
         if (fd < 0) {
-            xs_runtime_error(span_zero(), "HttpError", NULL,
-                "could not connect to %s:%d: %s", host, port, xs_sock_error());
+            xs_runtime_error(span_zero(), "HttpError", NULL, "%s", cerr);
             return value_incref(XS_NULL_VAL);
         }
         if (use_tls) {
-            tls = unlocked_tls_connect(fd, host);
+            char err[256];
+            tls = unlocked_tls_connect(fd, host, tls_opts, err, sizeof err);
             if (!tls) {
                 close(fd);
-                xs_runtime_error(span_zero(), "HttpError", NULL,
-                    "TLS handshake failed for %s", host);
+                xs_runtime_error(span_zero(), "HttpError", NULL, "%s", err);
                 return value_incref(XS_NULL_VAL);
             }
         }
@@ -674,7 +700,7 @@ Value *http_do_request(const char *method, const char *url,
         else if (fd >= 0) close(fd);
         httpbuf_free(&resp);
         if (from_pool) {
-            return http_do_request(method, url, extra_headers, body, body_len);
+            return http_do_request_tls(method, url, extra_headers, body, body_len, tls_opts);
         }
         xs_runtime_error(span_zero(), "HttpError", NULL,
             "%s:%d closed the connection without answering", host, port);
@@ -735,7 +761,7 @@ Value *http_do_request(const char *method, const char *url,
      * or framing forced it. TLS conns are pooled too. */
     int reusable = !server_close &&
                    (chunked || content_length >= 0);
-    if (reusable) {
+    if (reusable && poolable) {
         pool_release(host, port, use_tls, fd, tls);
     } else {
         if (tls) xs_tls_close(tls);
@@ -745,6 +771,12 @@ Value *http_do_request(const char *method, const char *url,
     Value *result = http_parse_response(&resp);
     httpbuf_free(&resp);
     return result;
+}
+
+Value *http_do_request(const char *method, const char *url,
+                       XSMap *extra_headers, const char *body,
+                       size_t body_len) {
+    return http_do_request_tls(method, url, extra_headers, body, body_len, NULL);
 }
 
 #endif /* XS_HAS_SOCKETS */
