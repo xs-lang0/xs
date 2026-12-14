@@ -5079,6 +5079,7 @@ char *transpile_js(Node *program, const char *filename) {
     sb_add(&s, "        const t = x == null ? 'null' : typeof x === 'boolean' ? 'bool' : typeof x === 'function' ? 'fn' : Number.isInteger(x) || typeof x === 'bigint' ? 'int' : 'float';\n");
     sb_add(&s, "        throw __xs_err(\"no method 'len' on type '\" + t + \"'\", \"value of type '\" + t + \"' has no method 'len'\");\n");
     sb_add(&s, "    }\n");
+    sb_add(&s, "    if (x instanceof Map && typeof x.get('len') === 'function') return x.get('len')();\n");
     sb_add(&s, "    return __xs_len(x);\n");
     sb_add(&s, "};\n");
     sb_add(&s, "const __xs_len = (x) => {\n");

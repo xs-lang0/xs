@@ -862,6 +862,22 @@ static void scan_top_level_vars(Node *program) {
 /* Does the program contain `import <name>` at top level? Used to gate
  * prelude helpers so files that never touch the db / process / http
  * polyfills don't pay the size cost. */
+/* method names the C output turns into built-ins at compile time */
+static int c_builtin_method_name(const char *m) {
+    static const char *const names[] = {
+        "get", "get_or", "set", "put", "has", "contains", "keys", "values",
+        "entries", "items", "remove", "delete", "len", "size", "is_empty",
+        "push", "pop", "first", "head", "last", "tail", "init", "sort",
+        "sort_by", "map", "filter", "reduce", "fold", "each", "find", "join",
+        "clear", "copy", "update", "merge", "insert", "count", "sum", NULL
+    };
+    for (int i = 0; names[i]; i++) if (strcmp(m, names[i]) == 0) return 1;
+    return 0;
+}
+
+/* the method call being emitted as the fallback of that check */
+static Node *g_c_own_checked = NULL;
+
 static int program_imports_module(Node *program, const char *name) {
     if (!program || VAL_TAG(program) != NODE_PROGRAM) return 0;
     for (int i = 0; i < program->program.stmts.len; i++) {
@@ -2620,6 +2636,47 @@ static void emit_expr(SB *s, Node *n, int depth) {
     }
     case NODE_METHOD_CALL: {
         const char *meth = n->method_call.method;
+        /* A map holding a function under a built-in method's name (`get`,
+           `push`, ...) calls that function, as on every other backend;
+           those names otherwise compile straight to the built-in. The
+           receiver has to be a plain variable so it's read only once. */
+        if (meth && n != g_c_own_checked && n->method_call.obj &&
+            VAL_TAG(n->method_call.obj) == NODE_IDENT && n->method_call.obj->ident.name &&
+            !c_type_kind(n->method_call.obj->ident.name) && c_builtin_method_name(meth)) {
+            int gid = defer_label_counter++;
+            int an = n->method_call.args.len;
+            sb_printf(s, "({ xs_val __of_%d = xs_own_fn(", gid);
+            emit_expr(s, n->method_call.obj, depth);
+            sb_printf(s, ", \"%s\");\n", meth);
+            sb_indent(s, depth + 1);
+            sb_printf(s, "xs_val __or_%d;\n", gid);
+            sb_indent(s, depth + 1);
+            sb_printf(s, "if (__of_%d.tag == 8) {\n", gid);
+            sb_indent(s, depth + 2);
+            sb_printf(s, "xs_val __oa_%d[%d];\n", gid, an > 0 ? an : 1);
+            for (int i = 0; i < an; i++) {
+                sb_indent(s, depth + 2);
+                sb_printf(s, "__oa_%d[%d] = ", gid, i);
+                emit_expr(s, n->method_call.args.items[i], depth + 2);
+                sb_add(s, ";\n");
+            }
+            sb_indent(s, depth + 2);
+            sb_printf(s, "__or_%d = xs_call(__of_%d, __oa_%d, %d);\n", gid, gid, gid, an);
+            sb_indent(s, depth + 1);
+            sb_printf(s, "} else {\n");
+            sb_indent(s, depth + 2);
+            sb_printf(s, "__or_%d = ", gid);
+            Node *saved = g_c_own_checked;
+            g_c_own_checked = n;
+            emit_expr(s, n, depth + 2);
+            g_c_own_checked = saved;
+            sb_add(s, ";\n");
+            sb_indent(s, depth + 1);
+            sb_printf(s, "}\n");
+            sb_indent(s, depth);
+            sb_printf(s, "__or_%d; })", gid);
+            break;
+        }
         /* Type.method(...): through its type, a method taking self gets
            the first argument as self; a static one gets null there */
         if (meth && n->method_call.obj && VAL_TAG(n->method_call.obj) == NODE_IDENT &&
@@ -8724,7 +8781,7 @@ char *transpile_c(Node *program, const char *filename) {
         "                 int is_range; int64_t range_start; int64_t range_end; int range_inclusive;\n"
         "                 int ch_closed; /* a channel (tag 7) that close() was called on */\n"
         "               } xs_arr;\n"
-        "typedef struct { char **keys; xs_val *vals; int len; int cap; } xs_hmap;\n\n"
+        "typedef struct { char **keys; xs_val *vals; int len; int cap; int has_fn; } xs_hmap;\n\n"
         "static const char *xs_to_str(xs_val v);\n"
         "static void xs_throw_arith(const char *kind, const char *msg);\n\n"
         "static const char *xs_bi_str(xs_val v);\n"
@@ -10232,6 +10289,7 @@ char *transpile_c(Node *program, const char *filename) {
         "}\n\n"
         "static xs_val xs_map(int n, ...) {\n"
         "    xs_hmap *m = (xs_hmap*)malloc(sizeof(xs_hmap));\n"
+        "    m->has_fn = 0;\n"
         "    m->cap = n > 4 ? n : 4;\n"
         "    m->keys = (char**)malloc(sizeof(char*) * m->cap);\n"
         "    m->vals = (xs_val*)malloc(sizeof(xs_val) * m->cap);\n"
@@ -10243,6 +10301,7 @@ char *transpile_c(Node *program, const char *filename) {
         "        const char *ks = k.tag == 2 ? k.s : xs_to_str(k);\n"
         "        m->keys[m->len] = strdup(ks);\n"
         "        m->vals[m->len] = v;\n"
+        "        if (v.tag == 8) m->has_fn = 1;\n"
         "        m->len++;\n"
         "    }\n"
         "    va_end(ap);\n"
@@ -10274,6 +10333,7 @@ char *transpile_c(Node *program, const char *filename) {
         "    if (map->tag != 6) return val;\n"
         "    xs_hmap *m = (xs_hmap*)map->p;\n"
         "    const char *ks = key.tag == 2 ? key.s : xs_to_str(key);\n"
+        "    if (val.tag == 8) m->has_fn = 1;\n"
         "    for (int i = 0; i < m->len; i++) {\n"
         "        if (strcmp(m->keys[i], ks) == 0) { m->vals[i] = val; return val; }\n"
         "    }\n"
@@ -10286,6 +10346,15 @@ char *transpile_c(Node *program, const char *filename) {
         "    m->vals[m->len] = val;\n"
         "    m->len++;\n"
         "    return val;\n"
+        "}\n\n"
+        "/* a function the map holds under k, which wins over the built-in\n"
+        "   method of that name; maps that never held one skip the search */\n"
+        "static inline xs_val xs_own_fn(xs_val o, const char *k) {\n"
+        "    if (o.tag != 6 || !o.p || !((xs_hmap*)o.p)->has_fn) return XS_NULL;\n"
+        "    xs_hmap *m = (xs_hmap*)o.p;\n"
+        "    for (int i = 0; i < m->len; i++)\n"
+        "        if (strcmp(m->keys[i], k) == 0) return m->vals[i].tag == 8 ? m->vals[i] : XS_NULL;\n"
+        "    return XS_NULL;\n"
         "}\n\n"
         "static xs_val xs_map_has(xs_val map, xs_val key) {\n"
         "    if (map.tag != 6 || !map.p) return XS_BOOL(0);\n"
@@ -10915,7 +10984,7 @@ char *transpile_c(Node *program, const char *filename) {
         "    if (v.tag == 6 && v.p) {\n"
         "        xs_hmap *sm = (xs_hmap*)v.p;\n"
         "        xs_hmap *rm = (xs_hmap*)malloc(sizeof(xs_hmap));\n"
-        "        rm->len = sm->len; rm->cap = sm->cap > 4 ? sm->cap : 4;\n"
+        "        rm->len = sm->len; rm->cap = sm->cap > 4 ? sm->cap : 4; rm->has_fn = sm->has_fn;\n"
         "        rm->keys = (char**)malloc(sizeof(char*) * rm->cap);\n"
         "        rm->vals = (xs_val*)malloc(sizeof(xs_val) * rm->cap);\n"
         "        for (int i = 0; i < sm->len; i++) {\n"

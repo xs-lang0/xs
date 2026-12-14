@@ -1843,6 +1843,25 @@ static int wasm_is_builtin_method(const char *m) {
 static int g_wasm_builtin_call = 0;
 static int g_wasm_mcall_ctr = 0;
 
+/* names the program keeps something other than a literal under in a map:
+   a call by one of them may be meant for a function the map holds */
+static const char **g_wasm_own_names = NULL;
+static int g_wasm_n_own_names = 0;
+/* the call being compiled as the other side of that check */
+static Node *g_wasm_own_checked = NULL;
+
+static int wasm_is_own_name(const char *m) {
+    for (int i = 0; i < g_wasm_n_own_names; i++)
+        if (strcmp(g_wasm_own_names[i], m) == 0) return 1;
+    return 0;
+}
+
+static Node *wasm_ident(const char *name) {
+    Node *id = node_new(NODE_IDENT, span_zero());
+    id->ident.name = xs_strdup(name);
+    return id;
+}
+
 /* the arguments on the stack: what the method takes, whatever was passed */
 static int wasm_method_args(CompilerCtx *ctx, MethodEntry *e) {
     return e->n_params - (wasm_method_takes_self(ctx, e->fn_idx) ? 1 : 0);
@@ -3718,6 +3737,72 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
                 emit_call(code, USER_FUNC_BASE + e->fn_idx);
                 break;
             }
+        }
+
+        /* A function the map itself holds wins over any other method of
+           that name. The receiver and arguments go through locals so
+           they're worked out once, whichever side runs. */
+        if (method && node != g_wasm_own_checked && !g_wasm_builtin_call &&
+            node->method_call.obj && wasm_is_own_name(method) &&
+            (VAL_TAG(node->method_call.obj) != NODE_IDENT ||
+             locals_find(locals, node->method_call.obj->ident.name) >= 0 ||
+             (ctx->top_bindings &&
+              top_bindings_find(ctx->top_bindings, node->method_call.obj->ident.name) >= 0))) {
+            int oid = g_wasm_mcall_ctr++;
+            char rn[40], fnn[40], an[40];
+            snprintf(rn, sizeof rn, "__orecv%d", oid);
+            snprintf(fnn, sizeof fnn, "__ofn%d", oid);
+            int rl = locals_add(locals, rn);
+            compile_expr(node->method_call.obj, code, locals, ctx);
+            emit_local_set(code, rl);
+            Node *own = node_new(NODE_CALL, node->span);
+            own->call.callee = wasm_ident(fnn);
+            own->call.args = nodelist_new();
+            own->call.kwargs = nodepairlist_new();
+            Node *rest = node_new(NODE_METHOD_CALL, node->span);
+            rest->method_call.obj = wasm_ident(rn);
+            rest->method_call.method = xs_strdup(method);
+            rest->method_call.args = nodelist_new();
+            rest->method_call.kwargs = node->method_call.kwargs;
+            rest->method_call.optional = node->method_call.optional;
+            for (int i = 0; i < nargs; i++) {
+                snprintf(an, sizeof an, "__oarg%d_%d", oid, i);
+                int al = locals_add(locals, an);
+                compile_expr(node->method_call.args.items[i], code, locals, ctx);
+                emit_local_set(code, al);
+                nodelist_push(&own->call.args, wasm_ident(an));
+                nodelist_push(&rest->method_call.args, wasm_ident(an));
+            }
+            int fl = locals_add(locals, fnn);
+            emit_null(code);
+            emit_local_set(code, fl);
+            emit_local_get(code, rl);
+            emit_call(code, RT_VAL_TAG);
+            emit_i32(code, TAG_MAP);
+            buf_byte(code, OP_I32_EQ);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_VOID);
+            emit_local_get(code, rl);
+            {
+                int kl = 0;
+                int koff = strtab_add_with_len(ctx->strtab, method, &kl);
+                emit_str_val(code, koff, kl);
+            }
+            emit_call(code, RT_VAL_FIELD);
+            emit_local_set(code, fl);
+            buf_byte(code, OP_END);
+            emit_local_get(code, fl);
+            emit_call(code, RT_VAL_TAG);
+            emit_i32(code, TAG_FUNC);
+            buf_byte(code, OP_I32_EQ);
+            buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
+            compile_expr(own, code, locals, ctx);
+            buf_byte(code, OP_ELSE);
+            Node *saved = g_wasm_own_checked;
+            g_wasm_own_checked = rest;
+            compile_expr(rest, code, locals, ctx);
+            g_wasm_own_checked = saved;
+            buf_byte(code, OP_END);
+            break;
         }
 
         /* Check user-defined methods. Multiple impls of the same method
@@ -5664,13 +5749,12 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
         }
 
         /* Unknown method - try the map-field-as-callable fallback so
-           `obj.handle(x)` finds a stored `handle` function. Only one or
-           two arity to keep it within RT_CALL1 / RT_CALL2's reach. */
-        if (nargs <= 2) {
-            int recv = locals_temp(locals, "__mxr");
-            int fn_v = locals_temp(locals, "__mxfn");
+           `obj.handle(x)` finds a stored `handle` function. */
+        {
+            char fnn[40];
+            snprintf(fnn, sizeof fnn, "__mxfn%d", g_wasm_mcall_ctr++);
+            int fn_v = locals_add(locals, fnn);
             compile_expr(node->method_call.obj, code, locals, ctx);
-            emit_local_tee(code, recv);
             /* key = method name as a string val */
             {
                 int kl = 0;
@@ -5683,20 +5767,11 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             emit_i32(code, TAG_FUNC);
             buf_byte(code, OP_I32_EQ);
             buf_byte(code, OP_IF); buf_byte(code, WASM_TYPE_I32);
-            emit_local_get(code, fn_v);
-            if (nargs == 0) {
-                /* zero-arg call: emit null and use RT_CALL1 (the helper
-                   isn't picky about being called with null args). */
-                emit_null(code);
-                emit_call(code, RT_CALL1);
-            } else if (nargs == 1) {
-                compile_expr(node->method_call.args.items[0], code, locals, ctx);
-                emit_call(code, RT_CALL1);
-            } else {
-                compile_expr(node->method_call.args.items[0], code, locals, ctx);
-                compile_expr(node->method_call.args.items[1], code, locals, ctx);
-                emit_call(code, RT_CALL2);
-            }
+            Node *call = node_new(NODE_CALL, node->span);
+            call->call.callee = wasm_ident(fnn);
+            call->call.args = node->method_call.args;
+            call->call.kwargs = node->method_call.kwargs;
+            compile_expr(call, code, locals, ctx);
             buf_byte(code, OP_ELSE);
             /* Drop any unused arg expressions for stack discipline. */
             for (int i = 0; i < nargs; i++) {
@@ -5715,21 +5790,6 @@ static void compile_expr_raw(Node *node, WasmBuf *code, LocalMap *locals, Compil
             buf_byte(code, OP_END);
             break;
         }
-        compile_expr(node->method_call.obj, code, locals, ctx);
-        buf_byte(code, OP_DROP);
-        for (int i = 0; i < nargs; i++) {
-            compile_expr(node->method_call.args.items[i], code, locals, ctx);
-            buf_byte(code, OP_DROP);
-        }
-        {
-            char msg[200];
-            snprintf(msg, sizeof msg, "no method '%s'", method);
-            int ml = 0;
-            int mo = strtab_add_with_len(ctx->strtab, msg, &ml);
-            emit_str_val(code, mo, ml);
-            emit_call(code, RT_RT_ERR);
-        }
-        break;
     }
 
     /* ---- Index access ---- */
@@ -16442,6 +16502,38 @@ static void wasm_count_fns_cb(Node **slot, void *ud) {
     wv_children(n, wasm_count_fns_cb, ud);
 }
 
+static void wasm_own_name(const char *name, Node *val) {
+    if (!name || !val || wasm_is_own_name(name)) return;
+    switch (VAL_TAG(val)) {
+    case NODE_LIT_INT: case NODE_LIT_BIGINT: case NODE_LIT_FLOAT: case NODE_LIT_STRING:
+    case NODE_LIT_BOOL: case NODE_LIT_NULL: case NODE_LIT_CHAR: case NODE_LIT_ARRAY:
+    case NODE_LIT_MAP: case NODE_BINOP:
+        return;
+    default: break;
+    }
+    g_wasm_own_names = xs_realloc(g_wasm_own_names, sizeof(char *) * (size_t)(g_wasm_n_own_names + 1));
+    g_wasm_own_names[g_wasm_n_own_names++] = name;
+}
+
+/* fills g_wasm_own_names from map literals and field assignments */
+static void wasm_own_names_cb(Node **slot, void *ud) {
+    Node *n = *slot;
+    if (!n) return;
+    if (VAL_TAG(n) == NODE_LIT_MAP) {
+        for (int i = 0; i < n->lit_map.keys.len && i < n->lit_map.vals.len; i++) {
+            Node *k = n->lit_map.keys.items[i];
+            if (k && VAL_TAG(k) == NODE_LIT_STRING) wasm_own_name(k->lit_string.sval, n->lit_map.vals.items[i]);
+            else if (k && VAL_TAG(k) == NODE_IDENT) wasm_own_name(k->ident.name, n->lit_map.vals.items[i]);
+        }
+    } else if (VAL_TAG(n) == NODE_ASSIGN && n->assign.target) {
+        Node *t = n->assign.target;
+        if (VAL_TAG(t) == NODE_FIELD) wasm_own_name(t->field.name, n->assign.value);
+        else if (VAL_TAG(t) == NODE_INDEX && t->index.index && VAL_TAG(t->index.index) == NODE_LIT_STRING)
+            wasm_own_name(t->index.index->lit_string.sval, n->assign.value);
+    }
+    wv_children(n, wasm_own_names_cb, ud);
+}
+
 static void collect_free_vars(Node *node, ParamList *params, FuncMap *funcs,
                               char **out, int *n, int max) {
     if (!node || *n >= max) return;
@@ -23988,6 +24080,8 @@ int transpile_wasm(Node *program, const char *filename, const char *out_path) {
     /* Collect user function declarations */
     int fn_infos_max = 1;
     wv_children(program, wasm_count_fns_cb, &fn_infos_max);
+    g_wasm_n_own_names = 0;
+    wv_children(program, wasm_own_names_cb, NULL);
     FuncInfo *fn_infos = calloc((size_t)fn_infos_max, sizeof(FuncInfo));
     int n_funcs = collect_functions(program, fn_infos, fn_infos_max, &funcs, &methods);
     {
