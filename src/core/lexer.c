@@ -1193,9 +1193,10 @@ static void lex_next(Lexer *l) {
             int prev_is_value = 0;
             if (l->tokens.len > 0) {
                 TokenKind pk = l->tokens.items[l->tokens.len-1].kind;
+                /* after fn it's the name of a / method, not a regex */
                 prev_is_value = (pk == TK_INT || pk == TK_FLOAT ||
                                  pk == TK_IDENT || pk == TK_RPAREN || pk == TK_RBRACKET ||
-                                 pk == TK_BOOL || pk == TK_CHAR);
+                                 pk == TK_BOOL || pk == TK_CHAR || pk == TK_FN);
             }
             if (!prev_is_value && nx != '\0' && nx != ' ' && nx != '\n') {
                 /* lex regex body (opening / already consumed by ladvance above) */
@@ -1404,6 +1405,7 @@ const char *token_kind_name(TokenKind k) {
     case TK_RBRACKET: return "]"; case TK_ARROW: return "->";
     case TK_FAT_ARROW: return "=>"; case TK_PIPE: return "|";
     case TK_OP_AND: return "&&"; case TK_OP_OR: return "||";
+    case TK_CONCAT: return "++";
     case TK_OP_NOT: return "!"; case TK_NULL_COALESCE: return "??";
     case TK_EOF: return "EOF";
     case TK_EFFECT: return "effect"; case TK_PERFORM: return "perform";

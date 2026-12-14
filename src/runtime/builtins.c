@@ -1278,23 +1278,8 @@ static Value *builtin_clear(Interp *i, Value **args, int argc) {
     return value_incref(XS_NULL_VAL);
 }
 
-/* sorted(arr [, key_fn]): returns a sorted copy */
-static int cmp_values(const void *a, const void *b) {
-    Value *va = *(Value **)a;
-    Value *vb = *(Value **)b;
-    if (VAL_TAG(va) == XS_INT && VAL_TAG(vb) == XS_INT)
-        return (VAL_INT(va) > VAL_INT(vb)) - (VAL_INT(va) < VAL_INT(vb));
-    if ((VAL_TAG(va) == XS_FLOAT || VAL_TAG(va) == XS_INT) &&
-        (VAL_TAG(vb) == XS_FLOAT || VAL_TAG(vb) == XS_INT)) {
-        double fa = VAL_TAG(va)==XS_FLOAT ? va->f : (double)VAL_INT(va);
-        double fb = VAL_TAG(vb)==XS_FLOAT ? vb->f : (double)VAL_INT(vb);
-        return (fa > fb) - (fa < fb);
-    }
-    char *sa = value_str(va); char *sb = value_str(vb);
-    int r = strcmp(sa, sb); free(sa); free(sb);
-    return r;
-}
-/* stable, as .sorted() is; with cmp, cmp(a, b) < 0 puts a first */
+/* sorted(arr [, cmp]): a sorted copy, stable as .sorted() is; cmp(a, b) < 0
+   (or true) puts a first */
 static int sort_less(Interp *i, Value *cmp, Value *a, Value *b) {
     if (!cmp) return value_cmp(a, b) < 0;
     if ((i && i->cf.signal) || (!i && g_xs_pending_throw)) return 0;

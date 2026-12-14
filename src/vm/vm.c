@@ -168,6 +168,8 @@ static Value *iter_map_item(Value *m, int64_t i, int want_pairs);
 static void vm_trait_apply(Value *cls, Value *trait);
 static __attribute__((noinline)) int vm_await_settled(VM *vm, Value **task);
 static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc);
+static Value *vm_concat_take(Value *a, Value *b);
+static __attribute__((noinline)) Value *vm_concat_slow(VM *vm, Value *a, Value *b);
 
 /* --jit: a call the VM makes to a fn that has compiled code runs that
    code (tier2_run_until drives it, and any frame it hands back, until
@@ -3650,54 +3652,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
         }
         case OP_CONCAT: {
             Value *b=POP(), *a=POP();
-            if (VAL_TAG(a) == XS_ARRAY && VAL_TAG(b) == XS_ARRAY) {
-                Value *r = xs_array_new();
-                int alen = a->arr ? a->arr->len : 0;
-                int blen = b->arr ? b->arr->len : 0;
-                for (int k = 0; k < alen; k++)
-                    array_push(r->arr, a->arr->items[k]);
-                for (int k = 0; k < blen; k++)
-                    array_push(r->arr, b->arr->items[k]);
-                value_decref(a); value_decref(b);
-                PUSH(r); break;
-            }
-            /* ++ on two plain maps merges the right side onto the left,
-               matching .merge() semantics. Skip when either side carries
-               a _type tag (Set / Deque / Counter / class instance) so
-               typed wrappers don't silently lose their identity. */
-            if (VAL_TAG(a) == XS_MAP && VAL_TAG(b) == XS_MAP &&
-                a->map && b->map &&
-                !map_get_lit(a->map, "_type") && !map_get_lit(b->map, "_type")) {
-                Value *r = xs_map_new();
-                int nk = 0;
-                char **keys = map_keys(a->map, &nk);
-                for (int j = 0; j < nk; j++) {
-                    Value *v = map_get(a->map, keys[j]);
-                    if (v) map_set(r->map, keys[j], v);
-                    free(keys[j]);
-                }
-                free(keys);
-                keys = map_keys(b->map, &nk);
-                for (int j = 0; j < nk; j++) {
-                    Value *v = map_get(b->map, keys[j]);
-                    if (v) map_set(r->map, keys[j], v);
-                    free(keys[j]);
-                }
-                free(keys);
-                value_decref(a); value_decref(b);
-                PUSH(r); break;
-            }
-            Value *r;
-            if (VAL_TAG(a) == XS_STR || VAL_TAG(b) == XS_STR || VAL_TAG(a) == XS_CHAR || VAL_TAG(b) == XS_CHAR)
-                r = xs_str_cat(a, b);
-            else if (VAL_TAG(a) == XS_MAP && (r = vm_try_map_op(vm, a, "++", b)) != NULL) {
-            } else {
-                xs_runtime_error(vm_current_span(vm), "type mismatch", NULL,
-                                 "operator '++' is not defined for these operands");
-                r = value_incref(XS_NULL_VAL);
-            }
-            value_decref(a); value_decref(b);
-            PUSH(r); break;
+            PUSH(VAL_TAG(a) == XS_STR && VAL_TAG(b) == XS_STR ? vm_concat_take(a, b) : vm_concat_slow(vm, a, b));
+            break;
         }
 
         // --- comparisons
@@ -4971,10 +4927,6 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 }
             }
 
-            if (mc_argc >= 1 && !xs_is_smi(mc_obj) && VAL_TAG(mc_obj) == XS_MAP && VAL_TAG(mc_args[0]) != XS_STR) {
-                Value *key = xs_map_key_arg(mc_obj, mc_name, mc_args[0]);
-                if (key) { value_decref(mc_args[0]); mc_args[0] = key; }
-            }
             if (VAL_TAG(mc_obj) == XS_MAP || VAL_TAG(mc_obj) == XS_MODULE) {
                 /* hot path: the cache already has the resolved callable
                    and the dispatch flags (module-vs-self, self arity)
@@ -5029,6 +4981,10 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                                     VAL_TAG(user_fn) == XS_FUNC)) {
                         goto map_generic_method;
                     }
+                }
+                if (mc_argc >= 1 && VAL_TAG(mc_args[0]) != XS_STR) {
+                    Value *key = xs_map_key_arg(mc_obj, mc_name, mc_args[0]);
+                    if (key) { value_decref(mc_args[0]); mc_args[0] = key; }
                 }
                 Value *_gen_type = map_get_lit(mc_obj->map, "__type");
                 if (_gen_type && VAL_TAG(_gen_type) == XS_STR &&
@@ -8302,26 +8258,58 @@ int vm_str_eq_branch(Value *a, Value *b, int take_when_equal) {
     return eq == take_when_equal;
 }
 
-/* JIT helper for OP_CONCAT: stringifies both operands, concatenates,
-   returns a fresh +1 string. Both inputs are decref'd. Mirror of
-   the OP_CONCAT case body in vm_dispatch with the operand pop and
-   stack push factored out -- the JIT calls this directly so the
-   per-instr vm_step_jit setup (limits tick, instr fetch, switch
-   dispatch) is skipped on every concat. Hot on json/string-heavy
-   workloads where it eats 30-40% of vm_step dispatches. */
-Value *vm_concat_fast(Value *a, Value *b) {
+static Value *vm_concat_take(Value *a, Value *b) {
+    Value *r = xs_str_cat(a, b);
+    value_decref(a); value_decref(b);
+    return r;
+}
+
+/* a ++ b: two arrays join, a type's own ++ is used, two plain maps
+   merge (the right side wins), a string or char on either side joins
+   as text; anything else is an error. Takes a and b. */
+static __attribute__((noinline)) Value *vm_concat_slow(VM *vm, Value *a, Value *b) {
+    Value *r = NULL;
     if (VAL_TAG(a) == XS_ARRAY && VAL_TAG(b) == XS_ARRAY) {
-        Value *r = xs_array_new();
+        r = xs_array_new();
         int alen = a->arr ? a->arr->len : 0;
         int blen = b->arr ? b->arr->len : 0;
         for (int k = 0; k < alen; k++) array_push(r->arr, a->arr->items[k]);
         for (int k = 0; k < blen; k++) array_push(r->arr, b->arr->items[k]);
-        value_decref(a); value_decref(b);
-        return r;
+    } else if (VAL_TAG(a) == XS_MAP && vm && (r = vm_try_map_op(vm, a, "++", b)) != NULL) {
+    } else if (VAL_TAG(a) == XS_MAP && VAL_TAG(b) == XS_MAP && a->map && b->map &&
+               !map_get_lit(a->map, "_type") && !map_get_lit(b->map, "_type")) {
+        r = xs_map_new();
+        int nk = 0;
+        char **keys = map_keys(a->map, &nk);
+        for (int j = 0; j < nk; j++) {
+            Value *v = map_get(a->map, keys[j]);
+            if (v) map_set(r->map, keys[j], v);
+            free(keys[j]);
+        }
+        free(keys);
+        keys = map_keys(b->map, &nk);
+        for (int j = 0; j < nk; j++) {
+            Value *v = map_get(b->map, keys[j]);
+            if (v) map_set(r->map, keys[j], v);
+            free(keys[j]);
+        }
+        free(keys);
+    } else if (VAL_TAG(a) == XS_STR || VAL_TAG(b) == XS_STR || VAL_TAG(a) == XS_CHAR || VAL_TAG(b) == XS_CHAR) {
+        r = xs_str_cat(a, b);
+    } else {
+        xs_runtime_error(vm ? vm_current_span(vm) : span_zero(), "type mismatch", NULL,
+                         "operator '++' is not defined for these operands");
+        r = value_incref(XS_NULL_VAL);
     }
-    Value *r = xs_str_cat(a, b);
     value_decref(a); value_decref(b);
     return r;
+}
+
+/* JIT helper for OP_CONCAT: the same as the VM's, operands given and a
+   fresh +1 value back */
+Value *vm_concat_fast(Value *a, Value *b) {
+    if (VAL_TAG(a) == XS_STR && VAL_TAG(b) == XS_STR) return vm_concat_take(a, b);
+    return vm_concat_slow(g_vm_for_invoke, a, b);
 }
 
 /* JIT helper for OP_ITER_GET: returns the i-th element of an

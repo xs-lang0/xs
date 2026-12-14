@@ -3,6 +3,7 @@
 #if defined(_WIN32)
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdint.h>
 
 static atomic_int g_init = 0;
 

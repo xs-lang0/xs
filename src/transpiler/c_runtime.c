@@ -1053,7 +1053,10 @@ const CRuntimePart *c_runtime_parts(void) {
       "XS_ORD(xs_ge, >=, XO_GE)\n");
     add_part("core", "xs_concat",
       "static xs_val xs_concat(xs_val a, xs_val b) {\n"
+      "    xs_val r;\n"
       "    if (a.tag == XT_ARR && b.tag == XT_ARR) return xs_arr_cat(a, b);\n"
+      "    /* a type's own ++ before two maps merge */\n"
+      "    if (a.tag == XT_MAP && xs_overloaded(a, b, NULL, \"++\", 0, &r)) return r;\n"
       "    if (a.tag == XT_MAP && b.tag == XT_MAP && !xs_get(a.m, \"_type\") && !xs_get(b.m, \"_type\")) {\n"
       "        xs_val r = xs_map_new();\n"
       "        XS_EACH(a.m, k, v) xs_set(r.m, k, v);\n"
@@ -1061,8 +1064,6 @@ const CRuntimePart *c_runtime_parts(void) {
       "        return r;\n"
       "    }\n"
       "    if (a.tag == XT_STR || b.tag == XT_STR || a.tag == XT_CHAR || b.tag == XT_CHAR) return xs_cat(a, b);\n"
-      "    xs_val r;\n"
-      "    if (a.tag == XT_MAP && xs_overloaded(a, b, NULL, \"++\", 0, &r)) return r;\n"
       "    return xs_fail(\"type mismatch\", \"operator '++' is not defined for these operands\");\n"
       "}\n");
     add_part("core", "xs_dur_text",
