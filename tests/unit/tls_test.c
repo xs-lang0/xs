@@ -168,7 +168,7 @@ static int dial(void) {
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons((unsigned short)g_port);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_addr.s_addr = htonl(0x7f000001UL); /* 127.0.0.1 */
     if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { sock_close(fd); return -1; }
     return fd;
 }
@@ -295,7 +295,7 @@ int main(void) {
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_addr.s_addr = htonl(0x7f000001UL); /* 127.0.0.1 */
     socklen_t alen = sizeof a;
     if (bind(g_srv.listen_fd, (struct sockaddr *)&a, sizeof a) < 0 ||
         listen(g_srv.listen_fd, 4) < 0 ||
