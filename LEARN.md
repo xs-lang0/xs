@@ -4,7 +4,7 @@ All of XS on one page: the basics first, then everything else. Read the
 first half in order and you can write real programs; the second half is
 there for when you need it.
 
-Reviewed for xs 1.3.3. Every example here is run on every backend before a
+Reviewed for xs 1.3.4. Every example here is run on every backend before a
 release, and has to print what its comments say.
 
 **What XS is.** One language for scripts, servers, command-line tools, games
@@ -334,10 +334,11 @@ println([1, 2].map(double), add(1, 2)) -- [2, 4] 3
 println(5 |> double |> str)      -- 10
 ```
 
-Any argument can be given by name, in methods and constructors too. `=>` is for
-functions that take something and have no defaults or types; otherwise write
-`fn() { ... }`. An argument you leave out is `null`, and extra ones are ignored. `x |> f` is `f(x)`, and `f(...list)` passes a list's items one
-by one. Functions at the top level can be called before the line that defines
+Any argument can be given by name, in methods and constructors too. `=>` is
+for functions that take something and have no defaults or types; otherwise
+write `fn() { ... }`. An argument you leave out is `null`, and extra ones are
+ignored. `x |> f` is `f(x)`, and `f(...list)` passes a list's items one by
+one. Functions at the top level can be called before the line that defines
 them, and can call each other. Two with the same name and different numbers of
 parameters are both kept, and the call picks.
 
@@ -953,9 +954,10 @@ println(opts.port, opts.fast, opts.file, opts.args) -- 90 false a.txt [a.txt]
 ```
 
 An option whose text doesn't fit the default's type stays text, and one you
-didn't declare is kept too, so check what matters. `os.args` is what came after the file name, `os.env("HOME")` reads a variable,
-`exit(1)` sets the exit code, and `input("name? ")` reads a line, or `null` at
-the end of input. Run another program with `process.run`:
+didn't declare is kept too, so check what matters. `os.args` is what came
+after the file name, `os.env("HOME")` reads a variable, `exit(1)` sets the
+exit code, and `input("name? ")` reads a line, or `null` at the end of input.
+Run another program with `process.run`:
 
 ```xs
 import process
