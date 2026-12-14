@@ -102,11 +102,8 @@ static Value *native_net_tcp_listen(Interp *ig, Value **a, int n) {
     sock_server_port(fd);
 
     struct sockaddr_in addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr*)&addr, sizeof addr) < 0) {
+    if (sock_listen_addr(&addr, n >= 2 && VAL_TAG(a[1]) == XS_STR ? a[1]->s : NULL, port) < 0 ||
+        bind(fd, (struct sockaddr*)&addr, sizeof addr) < 0) {
         close(fd); return value_incref(XS_NULL_VAL);
     }
     if (listen(fd, 128) < 0) {
@@ -818,11 +815,8 @@ static Value *native_net_udp_bind(Interp *ig, Value **a, int n) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return value_incref(XS_NULL_VAL);
     struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+    if (sock_listen_addr(&addr, n >= 2 && VAL_TAG(a[1]) == XS_STR ? a[1]->s : NULL, port) < 0 ||
+        bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         close(fd); return value_incref(XS_NULL_VAL);
     }
     XSMap *m = map_new();

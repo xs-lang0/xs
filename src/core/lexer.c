@@ -314,7 +314,24 @@ static char *lex_string_body(Lexer *l, char quote, int *out_interp) {
     }
 
     int terminated = 0;
+    int open_line = 0, open_col = 0;   /* of the { of the expression we're in */
     while (l->pos < (int)strlen(l->source)) {
+        if (interp_depth > 0 && !triple && lpeek(l, 0) == '\n') {
+            /* "a { b": the brace starts an expression, and the string's own
+               closing quote got read as part of it */
+            Span espan = {0};
+            espan.file = l->filename;
+            espan.line = open_line; espan.col = open_col;
+            espan.end_line = open_line; espan.end_col = open_col + 1;
+            Diagnostic *d = diag_new(DIAG_ERROR, DIAG_PHASE_LEXER,
+                "L0001", "'{' in a string starts an expression, and this one never closes");
+            diag_annotate(d, espan, 1, "the expression starts here");
+            diag_hint(d, "write \\{ for a literal brace, or close the expression with }");
+            diag_render_one(d, l->source, l->filename);
+            diag_free(d);
+            l->n_errors++;
+            break;
+        }
         if (interp_depth == 0) {
             if (triple) {
                 if (lpeek(l,0)==quote && lpeek(l,1)==quote && lpeek(l,2)==quote) {
@@ -359,7 +376,7 @@ static char *lex_string_body(Lexer *l, char quote, int *out_interp) {
             else if (c == '}') { interp_depth--; }
             else if (!quote_was_escaped && (c == '"' || c == '\'')) {
                 char iq = c;
-                while (l->pos < (int)strlen(l->source)) {
+                while (l->pos < (int)strlen(l->source) && (triple || lpeek(l, 0) != '\n')) {
                     char nc = ladvance(l);
                     sb_push(&sb, nc);
                     if (nc == '\\') { sb_push(&sb, ladvance(l)); }
@@ -449,7 +466,7 @@ static char *lex_string_body(Lexer *l, char quote, int *out_interp) {
                     continue;
                 }
                 *out_interp = 1;
-                interp_depth++;
+                if (interp_depth++ == 0) { open_line = l->line; open_col = l->col - 1; }
                 sb_push(&sb, c);
             } else if (c == '\\') {
                 char esc = lpeek(l, 0);

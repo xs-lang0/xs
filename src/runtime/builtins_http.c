@@ -314,11 +314,9 @@ static Value *native_http_serve(Interp *ig, Value **a, int n) {
     if (lfd < 0) return serve_failed(lfd, port);
     sock_server_port(lfd);
 
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(lfd, 64) < 0)
+    struct sockaddr_in addr;
+    if (sock_listen_addr(&addr, n >= 3 && VAL_TAG(a[2]) == XS_STR ? a[2]->s : NULL, port) < 0 ||
+        bind(lfd, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(lfd, 64) < 0)
         return serve_failed(lfd, port);
     fprintf(stderr, "http.serve: listening on :%d\n", port);
 

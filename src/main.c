@@ -454,7 +454,9 @@ static Node *parse_file(const char *path, DiagContext *dctx) {
        the parser to succeed; treat that as a fatal parse failure too. */
     if (!prog || p.had_error ||
         diag_context_error_count(dctx) > 0 || lex.n_errors > 0) {
-        diag_render_all(dctx);
+        /* the lexer has said what's wrong; what the parser makes of the
+           pieces would only bury it */
+        if (lex.n_errors == 0) diag_render_all(dctx);
         free(src);
         if (prog) node_free(prog);
         if (own_dctx) diag_context_free(dctx);

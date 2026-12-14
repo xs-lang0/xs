@@ -68,7 +68,15 @@ int     value_in_range(Value *v, Value *lo, Value *hi, int inclusive);
 /* method helpers the interpreter and the VM share */
 Value  *xs_str_char_at(const char *s, int slen, int64_t idx);
 Value  *xs_str_truncate(const char *s, int slen, int64_t maxlen, const char *suffix);
+Value  *xs_str_pad(const char *s, int64_t width, Value *fill, int where);   /* where: 0 left, 1 right, 2 both */
 Value  *xs_str_from_chars(XSArray *a);
+Value *xs_num_radix_str(Value *v, int radix);
+Value *xs_str_chars(Value *v);   /* of a string: its characters */
+int64_t xs_str_char_pos(const char *s, const char *at);   /* -1 for NULL */
+Value *xs_str_slice_chars(const char *s, int64_t start, int64_t end, int has_end);
+Value *xs_str_range_chars(const char *s, XSRange *r);
+Value *xs_map_key_arg(Value *m, const char *method, Value *k);
+int    value_in_nothing(Value *v);   /* `x in v` is an error */   /* of an int, a big one too */
 Value  *xs_int_radix_str(int64_t v, int radix);
 Value  *range_to_array(XSRange *r);
 int64_t range_count(XSRange *r);

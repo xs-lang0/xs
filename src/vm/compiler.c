@@ -2334,9 +2334,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
                                   mem->fn_decl.body);
             emit_make_closure(c, fidx);
             emit(c, MAKE_A(OP_IMPL_METHOD, 0, 0));
-
-            emit_make_closure(c, fidx);
-            compile_name_store(c, mem->fn_decl.name);
+            /* only the type gets it: a method named sum isn't sum() */
         }
         /* impl T for C: fold trait default methods into C's method map */
         if (n->impl_decl.trait_name) {

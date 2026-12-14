@@ -2362,8 +2362,8 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             int seplen = (int)strlen(sep);
             const char *cur = s;
             if (seplen == 0) {
-                for (int j = 0; j < slen; j++)
-                    array_take(arr->arr, xs_str_n(s+j, 1));
+                value_decref(arr);
+                return xs_str_chars(obj);
             } else {
                 while (1) {
                     const char *pos = strstr(cur, sep);
@@ -2446,8 +2446,18 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             r[pos]='\0';
             Value *v=xs_str(r); free(r); return v;
         }
+        if (strcmp(method, "join") == 0 && argc >= 1 && VAL_TAG(args[0]) == XS_STR) {
+            Value *cs = xs_str_chars(args[0]);
+            Value *r = eval_method(i, obj, "join", &cs, 1);
+            value_decref(cs);
+            return r;
+        }
         if (strcmp(method, "join") == 0) {
-            if (argc<1||VAL_TAG(args[0])!=XS_ARRAY) return value_incref(obj);
+            if (argc<1||(VAL_TAG(args[0])!=XS_ARRAY&&VAL_TAG(args[0])!=XS_TUPLE)) {
+                xs_runtime_error(span_zero(), "TypeError", NULL, "join() expected an array, got %s",
+                                 argc < 1 ? "nothing" : value_type_str(args[0]));
+                return value_incref(XS_NULL_VAL);
+            }
             /* s.join(arr) → join arr elements with sep=s */
             XSArray *arr2 = args[0]->arr;
             int total=0;
@@ -2467,19 +2477,13 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         }
         /* substr/slice: str.slice(start, end) or str[i..j] */
         if (strcmp(method, "slice") == 0 || strcmp(method, "substr") == 0 || strcmp(method, "substring") == 0) {
-            int start2=0, end2=slen;
-            if (argc>0&&VAL_TAG(args[0])==XS_INT) start2=(int)VAL_INT(args[0]);
-            if (argc>1&&VAL_TAG(args[1])==XS_INT) end2=(int)VAL_INT(args[1]);
-            if (start2<0) start2=slen+start2;
-            if (end2<0)   end2=slen+end2;
-            if (start2<0) start2=0;
-            if (end2>slen) end2=slen;
-            return (start2>=end2)?xs_str(""):xs_str_n(s+start2,end2-start2);
+            int has_end = argc>1&&VAL_TAG(args[1])==XS_INT;
+            return xs_str_slice_chars(s, argc>0&&VAL_TAG(args[0])==XS_INT ? VAL_INT(args[0]) : 0,
+                                      has_end ? VAL_INT(args[1]) : 0, has_end);
         }
         if (strcmp(method, "find") == 0 || strcmp(method, "index_of") == 0) {
             if (argc<1||VAL_TAG(args[0])!=XS_STR) return xs_int(-1);
-            const char *pos=strstr(s,args[0]->s);
-            return xs_int(pos?pos-s:-1);
+            return xs_int(xs_str_char_pos(s, strstr(s,args[0]->s)));
         }
         /* to_str / to_string */
         if (strcmp(method, "to_str") == 0 || strcmp(method, "to_string") == 0)
@@ -2520,8 +2524,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             return arr;
         }
         /* count(substr) */
-        if (strcmp(method, "count") == 0) {
-            if (argc<1||VAL_TAG(args[0])!=XS_STR) return xs_int(0);
+        if (strcmp(method, "count") == 0 && argc >= 1 && VAL_TAG(args[0]) == XS_STR) {
             const char *sub=args[0]->s; int sublen=(int)strlen(sub);
             if (sublen==0) return xs_int(0);
             int cnt=0; const char *p=s;
@@ -2546,39 +2549,15 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         }
         /* center(width, ch) */
         if (strcmp(method, "center") == 0) {
-            int width=(argc>0&&VAL_TAG(args[0])==XS_INT)?(int)VAL_INT(args[0]):slen;
-            char ch=(argc>1&&VAL_TAG(args[1])==XS_STR&&args[1]->s[0])?args[1]->s[0]:' ';
-            if (width<=slen) return value_incref(obj);
-            int total=width-slen; int left=total/2; int right=total-left;
-            char *r=xs_malloc(width+1);
-            for(int j=0;j<left;j++) r[j]=ch;
-            memcpy(r+left,s,slen);
-            for(int j=0;j<right;j++) r[left+slen+j]=ch;
-            r[width]='\0';
-            Value *v=xs_str(r); free(r); return v;
+            return xs_str_pad(s, (argc>0&&VAL_TAG(args[0])==XS_INT)?VAL_INT(args[0]):0, argc>1?args[1]:NULL, 2);
         }
         /* pad_left / lpad */
         if (strcmp(method, "pad_left") == 0 || strcmp(method, "lpad") == 0 || strcmp(method, "pad_start") == 0) {
-            int width=(argc>0&&VAL_TAG(args[0])==XS_INT)?(int)VAL_INT(args[0]):slen;
-            char ch=(argc>1 && (VAL_TAG(args[1])==XS_STR || VAL_TAG(args[1])==XS_CHAR) && args[1]->s && args[1]->s[0])?args[1]->s[0]:' ';
-            if (width<=slen) return value_incref(obj);
-            int pad=width-slen;
-            char *r=xs_malloc(width+1);
-            for(int j=0;j<pad;j++) r[j]=ch;
-            memcpy(r+pad,s,slen); r[width]='\0';
-            Value *v=xs_str(r); free(r); return v;
+            return xs_str_pad(s, (argc>0&&VAL_TAG(args[0])==XS_INT)?VAL_INT(args[0]):0, argc>1?args[1]:NULL, 0);
         }
         /* pad_right / rpad */
         if (strcmp(method, "pad_right") == 0 || strcmp(method, "rpad") == 0 || strcmp(method, "pad_end") == 0) {
-            int width=(argc>0&&VAL_TAG(args[0])==XS_INT)?(int)VAL_INT(args[0]):slen;
-            char ch=(argc>1 && (VAL_TAG(args[1])==XS_STR || VAL_TAG(args[1])==XS_CHAR) && args[1]->s && args[1]->s[0])?args[1]->s[0]:' ';
-            if (width<=slen) return value_incref(obj);
-            int pad=width-slen;
-            char *r=xs_malloc(width+1);
-            memcpy(r,s,slen);
-            for(int j=0;j<pad;j++) r[slen+j]=ch;
-            r[width]='\0';
-            Value *v=xs_str(r); free(r); return v;
+            return xs_str_pad(s, (argc>0&&VAL_TAG(args[0])==XS_INT)?VAL_INT(args[0]):0, argc>1?args[1]:NULL, 1);
         }
         /* remove_prefix */
         if (strcmp(method, "remove_prefix") == 0) {
@@ -2675,7 +2654,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             if (argc<1||VAL_TAG(args[0])!=XS_STR||!args[0]->s[0]) return xs_int(-1);
             size_t sl2=strlen(args[0]->s);
             for (int j=slen-(int)sl2;j>=0;j--)
-                if (strncmp(s+j,args[0]->s,sl2)==0) return xs_int(j);
+                if (strncmp(s+j,args[0]->s,sl2)==0) return xs_int(xs_str_char_pos(s, s+j));
             return xs_int(-1);
         }
         /* reverse / reversed: walk codepoints backward so multi-byte
@@ -2707,76 +2686,31 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             int last=-1;
             const char *p=s;
             while ((p=strstr(p,args[0]->s))) { last=(int)(p-s); p+=sublen; }
-            return xs_int(last);
+            return xs_int(last < 0 ? -1 : xs_str_char_pos(s, s + last));
         }
         /* split_at */
         if (strcmp(method, "split_at") == 0) {
-            int idx=(argc>0&&VAL_TAG(args[0])==XS_INT)?(int)VAL_INT(args[0]):0;
-            if (idx<0) idx=slen+idx;
+            int64_t idx=(argc>0&&VAL_TAG(args[0])==XS_INT)?VAL_INT(args[0]):0, nch=utf8_strlen(s, slen);
+            if (idx<0) idx=nch+idx;
             if (idx<0) idx=0;
-            if (idx>slen) idx=slen;
             Value *tup=xs_tuple_new();
-            array_take(tup->arr, xs_str_n(s,idx));
-            array_take(tup->arr, xs_str(s+idx));
+            array_take(tup->arr, xs_str_slice_chars(s, 0, idx, 1));
+            array_take(tup->arr, xs_str_slice_chars(s, idx, 0, 0));
             return tup;
         }
         /* to_chars (alias for chars) */
         if (strcmp(method, "to_chars") == 0) {
-            Value *arr = xs_array_new();
-            for (int j=0;j<slen;j++) array_take(arr->arr, xs_str_n(s+j,1));
-            return arr;
+            return xs_str_chars(obj);
         }
         /* format: "Hello {} and {}".format(a, b): substitute {} placeholders */
         if (strcmp(method, "format") == 0) {
-            /* {} consumes args in order; {N} pulls a specific
-               positional arg (allowing repeats and reordering). {{
-               and }} are the literal-brace escapes. Useful on raw
-               strings so the regular interpolation pass doesn't eat
-               the placeholders first. */
-            int cap = slen + 256;
-            char *res = xs_malloc(cap); int ri = 0; int ai = 0;
-            for (int j = 0; j < slen; j++) {
-                if (s[j] == '{' && j+1 < slen && s[j+1] == '{') {
-                    if (ri + 2 >= cap) { cap *= 2; res = realloc(res, cap); }
-                    res[ri++] = '{'; j++;
-                } else if (s[j] == '}' && j+1 < slen && s[j+1] == '}') {
-                    if (ri + 2 >= cap) { cap *= 2; res = realloc(res, cap); }
-                    res[ri++] = '}'; j++;
-                } else if (s[j] == '{' && j+1 < slen) {
-                    /* find matching '}' so we can read an optional
-                       index. Stay at depth 1: we don't recurse. */
-                    int k = j + 1;
-                    while (k < slen && s[k] != '}') k++;
-                    if (k >= slen) {
-                        if (ri + 2 >= cap) { cap *= 2; res = realloc(res, cap); }
-                        res[ri++] = s[j];
-                        continue;
-                    }
-                    int idx = -1;
-                    if (k > j + 1) {
-                        char ibuf[32]; int il = k - j - 1;
-                        if (il < (int)sizeof(ibuf)) {
-                            memcpy(ibuf, s + j + 1, il); ibuf[il] = '\0';
-                            char *endp = NULL;
-                            long v = strtol(ibuf, &endp, 10);
-                            if (endp && *endp == '\0') idx = (int)v;
-                        }
-                    }
-                    if (idx < 0) idx = ai++;
-                    char *rep = (idx >= 0 && idx < argc) ?
-                                 value_str(args[idx]) : xs_strdup("");
-                    int rlen = (int)strlen(rep);
-                    while (ri + rlen + 1 >= cap) { cap *= 2; res = realloc(res, cap); }
-                    memcpy(res + ri, rep, rlen); ri += rlen;
-                    free(rep);
-                    j = k;
-                } else {
-                    if (ri + 2 >= cap) { cap *= 2; res = realloc(res, cap); }
-                    res[ri++] = s[j];
-                }
-            }
-            res[ri] = '\0';
-            Value *v = xs_str(res); free(res); return v;
+            /* "{} is {:.2f}".format(a, b): the same as format(s, a, b) */
+            Value **fa = xs_malloc((size_t)(argc + 1) * sizeof *fa);
+            fa[0] = obj;
+            for (int j = 0; j < argc; j++) fa[j + 1] = args[j];
+            Value *r = builtin_format(i, fa, argc + 1);
+            free(fa);
+            return r;
         }
         /* byte_len: number of bytes in string */
         if (strcmp(method, "byte_len") == 0) {
@@ -3234,14 +3168,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             }
             return res;
         }
-        if (strcmp(method, "sum") == 0) {
-            int64_t si=0; double sf=0; int is_f=0;
-            for (int j=0;j<arr->len;j++) {
-                if (VAL_TAG(arr->items[j])==XS_FLOAT){is_f=1;sf+=arr->items[j]->f;}
-                else if(VAL_TAG(arr->items[j])==XS_INT) si+=VAL_INT(arr->items[j]);
-            }
-            return is_f?xs_float(sf+(double)si):xs_int(si);
-        }
+        if (strcmp(method, "sum") == 0) return xs_fold_numbers(arr->items, arr->len, 0, ".sum()");
         if (strcmp(method, "to_map") == 0) {
             /* Array of (key, value) tuples -> map. zip().to_map() is
                the natural way to build a map from two parallel arrays. */
@@ -3283,15 +3210,8 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             }
             return res;
         }
-        if (strcmp(method, "avg") == 0 || strcmp(method, "mean") == 0) {
-            if (arr->len == 0) return xs_float(0.0);
-            double s = 0;
-            for (int j = 0; j < arr->len; j++) {
-                if (VAL_TAG(arr->items[j]) == XS_FLOAT) s += arr->items[j]->f;
-                else if (VAL_TAG(arr->items[j]) == XS_INT) s += (double)VAL_INT(arr->items[j]);
-            }
-            return xs_float(s / (double)arr->len);
-        }
+        if (strcmp(method, "avg") == 0 || strcmp(method, "mean") == 0)
+            return xs_mean_numbers(arr->items, arr->len, ".avg()");
         if (strcmp(method, "cycle") == 0) {
             int n = (argc > 0 && VAL_TAG(args[0]) == XS_INT) ? (int)VAL_INT(args[0]) : 1;
             if (n < 0) n = 0;
@@ -3487,18 +3407,16 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         /* sum_by(fn) */
         if (strcmp(method, "sum_by") == 0) {
             if (argc<1) return xs_int(0);
-            double sf=0; int64_t si=0; int is_f=0;
+            Value *got = xs_array_new();
             for (int j=0;j<arr->len;j++) {
                 Value *a[1]={arr->items[j]};
                 Value *r=call_value(i, args[0], a, 1, "sum_by");
-                if (!i->cf.signal) {
-                    if (VAL_TAG(r)==XS_FLOAT){is_f=1;sf+=r->f;}
-                    else if(VAL_TAG(r)==XS_INT) si+=VAL_INT(r);
-                }
-                value_decref(r);
-                if (i->cf.signal) break;
+                if (i->cf.signal) { value_decref(r); value_decref(got); return value_incref(XS_NULL_VAL); }
+                array_take(got->arr, r);
             }
-            return is_f?xs_float(sf+(double)si):xs_int(si);
+            Value *r = xs_fold_numbers(got->arr->items, got->arr->len, 0, ".sum_by()");
+            value_decref(got);
+            return r;
         }
         /* min_by(fn) */
         if (strcmp(method, "min_by") == 0) {
@@ -3614,13 +3532,7 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
         }
         /* product */
         if (strcmp(method, "product") == 0) {
-            if (arr->len==0) return xs_int(1);
-            int64_t pi=1; double pf=1.0; int is_f=0;
-            for (int j=0;j<arr->len;j++) {
-                if (VAL_TAG(arr->items[j])==XS_FLOAT){is_f=1;pf*=arr->items[j]->f;}
-                else if(VAL_TAG(arr->items[j])==XS_INT) pi*=VAL_INT(arr->items[j]);
-            }
-            return is_f?xs_float(pf*(double)pi):xs_int(pi);
+            return xs_fold_numbers(arr->items, arr->len, 1, ".product()");
         }
         /* prepend(val) */
         if (strcmp(method, "prepend") == 0) {
@@ -3715,6 +3627,16 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
     // --- map methods
     if (VAL_TAG(obj) == XS_MAP || VAL_TAG(obj) == XS_MODULE) {
         XSMap *m = obj->map;
+        Value *key = argc >= 1 ? xs_map_key_arg(obj, method, args[0]) : NULL;
+        if (key) {
+            Value *a2[8];
+            int n2 = argc < 8 ? argc : 8;
+            for (int k = 0; k < n2; k++) a2[k] = args[k];
+            a2[0] = key;
+            Value *r = eval_method(i, obj, method, a2, n2);
+            value_decref(key);
+            return r;
+        }
         /* Generator: .next() drives the worker via the resume channel
            and reads one value. End-of-stream is signaled by a
            {_gen_eos: true} sentinel sent by the worker. */
@@ -4768,13 +4690,11 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             return xs_int_from_double(trunc(obj->f));
         }
         if (strcmp(method, "sqrt") == 0) return xs_float(sqrt(num_f));
-        if (strcmp(method, "min") == 0) {
-            if (argc<1) return value_incref(obj);
+        if (strcmp(method, "min") == 0 && argc >= 1) {
             if (value_cmp(obj, args[0])<=0) return value_incref(obj);
             return value_incref(args[0]);
         }
-        if (strcmp(method, "max") == 0) {
-            if (argc<1) return value_incref(obj);
+        if (strcmp(method, "max") == 0 && argc >= 1) {
             if (value_cmp(obj, args[0])>=0) return value_incref(obj);
             return value_incref(args[0]);
         }
@@ -4887,37 +4807,8 @@ static Value *eval_method(Interp *i, Value *obj, const char *method,
             }
             return arr;
         }
-        if (strcmp(method, "to_hex") == 0) {
-            char buf[32];
-            if (num_i < 0)
-                snprintf(buf, sizeof(buf), "-0x%llx", (unsigned long long)(-num_i));
-            else
-                snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)num_i);
-            return xs_str(buf);
-        }
-        if (strcmp(method, "to_bin") == 0) {
-            char buf[80]; /* enough for 64-bit + "0b" + sign */
-            uint64_t val = (uint64_t)(num_i < 0 ? -num_i : num_i);
-            int pos = 0;
-            if (num_i < 0) buf[pos++] = '-';
-            buf[pos++] = '0'; buf[pos++] = 'b';
-            if (val == 0) { buf[pos++] = '0'; buf[pos] = '\0'; }
-            else {
-                char tmp[65]; int tlen = 0;
-                while (val > 0) { tmp[tlen++] = '0' + (val & 1); val >>= 1; }
-                for (int j = tlen - 1; j >= 0; j--) buf[pos++] = tmp[j];
-                buf[pos] = '\0';
-            }
-            return xs_str(buf);
-        }
-        if (strcmp(method, "to_oct") == 0) {
-            char buf[32];
-            if (num_i < 0)
-                snprintf(buf, sizeof(buf), "-0o%llo", (unsigned long long)(-num_i));
-            else
-                snprintf(buf, sizeof(buf), "0o%llo", (unsigned long long)num_i);
-            return xs_str(buf);
-        }
+        if (strcmp(method, "to_hex") == 0 || strcmp(method, "to_oct") == 0 || strcmp(method, "to_bin") == 0)
+            return xs_num_radix_str(obj, method[3] == 'h' ? 16 : method[3] == 'o' ? 8 : 2);
         (void)num_f; (void)num_i;
     }
 
@@ -5276,6 +5167,22 @@ static Value *eval_binop(Interp *i, Node *n) {
         goto done;
     }
 
+    /* ++ joins strings (with anything), arrays and maps; a number never
+       gets near the + below */
+    if (op[0]=='+' && op[1]=='+' && !op[2]) {
+        int ls = VAL_TAG(left) == XS_STR || VAL_TAG(left) == XS_CHAR;
+        int rs = VAL_TAG(right) == XS_STR || VAL_TAG(right) == XS_CHAR;
+        if (ls || rs) { result = xs_str_cat(left, right); goto done; }
+        int lt = VAL_TAG(left), rt = VAL_TAG(right);
+        int ok = (lt == XS_ARRAY && rt == XS_ARRAY) || (lt == XS_MAP && rt == XS_MAP) ||
+                 lt == XS_STRUCT_VAL || lt == XS_ENUM_VAL || lt == XS_INST;
+        if (!ok) {
+            xs_runtime_error(n->span, "type mismatch", NULL, "operator '++' is not defined for these operands");
+            result = value_incref(XS_NULL_VAL);
+            goto done;
+        }
+    }
+
     /* struct/class operator overloading: check before numeric paths */
     if (VAL_TAG(left) == XS_STRUCT_VAL || VAL_TAG(left) == XS_ENUM_VAL) {
         Value *op_fn = env_get(i->env, op);
@@ -5290,7 +5197,8 @@ static Value *eval_binop(Interp *i, Node *n) {
        directly. dur*scalar / scalar*dur / dur/scalar scale ns. dur/dur
        is a unitless float ratio. Anything else with a duration is a
        type error. */
-    if (VAL_TAG(left) == XS_DURATION || VAL_TAG(right) == XS_DURATION) {
+    if ((VAL_TAG(left) == XS_DURATION || VAL_TAG(right) == XS_DURATION) &&
+        !(op[0]=='+' && !op[1] && (VAL_TAG(left) == XS_STR || VAL_TAG(right) == XS_STR))) {   /* "took " + 5s */
         int ld = VAL_TAG(left) == XS_DURATION;
         int rd = VAL_TAG(right) == XS_DURATION;
         int ls = VAL_TAG(left) == XS_INT || VAL_TAG(left) == XS_FLOAT;
@@ -5498,8 +5406,8 @@ static Value *eval_binop(Interp *i, Node *n) {
         if (VAL_TAG(right) == XS_STR) {
         if (op[0]=='<' && op[1]=='=') { result=value_cmp(left,right)<=0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
         if (op[0]=='>' && op[1]=='=') { result=value_cmp(left,right)>=0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
-        if (op[0]=='<') { result=value_cmp(left,right)<0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
-        if (op[0]=='>') { result=value_cmp(left,right)>0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
+        if (op[0]=='<' && !op[1]) { result=value_cmp(left,right)<0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
+        if (op[0]=='>' && !op[1]) { result=value_cmp(left,right)>0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
         }
         if (op[0]=='*' && VAL_TAG(right)==XS_INT) {
             int n2 = (int)VAL_INT(right); if (n2<0) n2=0;
@@ -5511,7 +5419,7 @@ static Value *eval_binop(Interp *i, Node *n) {
         }
     }
 
-    if (VAL_TAG(left) == XS_CHAR && VAL_TAG(right) == XS_CHAR && (op[0]=='<' || op[0]=='>')) {
+    if (VAL_TAG(left) == XS_CHAR && VAL_TAG(right) == XS_CHAR && (op[0]=='<' || op[0]=='>') && (!op[1] || op[1]=='=')) {
         int c = value_cmp(left, right);
         result = xs_bool(op[1]=='=' ? (op[0]=='<' ? c <= 0 : c >= 0) : (op[0]=='<' ? c < 0 : c > 0));
         goto done;
@@ -5595,6 +5503,11 @@ static Value *eval_binop(Interp *i, Node *n) {
     }
 
     if (strcmp(op,"in")==0) {
+        if (value_in_nothing(right)) {
+            xs_runtime_error(n->span, "type mismatch", NULL, "operator 'in' is not defined for these operands");
+            result = value_incref(XS_NULL_VAL);
+            goto done;
+        }
         result = value_incref(value_in(right, left) ? XS_TRUE_VAL : XS_FALSE_VAL);
         goto done;
     }
@@ -5814,7 +5727,13 @@ static Value *comp_items(Interp *i, Value *v, Node *pat) {
         return arr;
     }
     Value *arr = spread_source(i, v);
-    return arr ? arr : xs_array_new();
+    if (arr) return arr;
+    if (VAL_TAG(v) != XS_NULL || !i->cf.signal) {
+        char *s = value_str(v);
+        xs_runtime_error(span_zero(), "TypeError", NULL, "for-in expected an iterable, got %s", s ? s : "<unprintable>");
+        free(s);
+    }
+    return xs_array_new();
 }
 
 static void list_comp_recurse(Interp *i, Node *n, Value *result, int cl) {
@@ -7398,16 +7317,7 @@ Value *interp_eval(Interp *i, Node *n) {
                 if (ai<0) ai=slen+ai;
                 result=(ai>=0&&ai<slen)?xs_str_n(obj->s+ai,1):value_incref(XS_NULL_VAL);
             } else if (VAL_TAG(idx) == XS_RANGE) {
-                int slen = (int)strlen(obj->s);
-                int64_t start = idx->range->start;
-                int64_t end = idx->range->end;
-                if (start < 0) start = slen + start;
-                if (end < 0) end = slen + end;
-                if (idx->range->inclusive) end++;
-                if (start < 0) start = 0;
-                if (end > slen) end = slen;
-                if (start >= end) result = xs_str("");
-                else result = xs_str_n(obj->s + start, (int)(end - start));
+                result = xs_str_range_chars(obj->s, idx->range);
             } else result = value_incref(XS_NULL_VAL);
         } else if (VAL_TAG(obj) == XS_RANGE) {
             /* range[int] → range.start + int */
@@ -10508,8 +10418,6 @@ void interp_exec(Interp *i, Node *stmt) {
                     map_set(cls->methods, mem->fn_decl.name, fv);
                 if (enum_impl && mem->fn_decl.name)
                     map_set(enum_impl, mem->fn_decl.name, fv);
-                if (mem->fn_decl.name)
-                    env_define(i->env, mem->fn_decl.name, fv, 1);
                 value_decref(fv);
             }
         }

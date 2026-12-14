@@ -27,3 +27,14 @@ const char *xs_sock_error(void) {
 #include <string.h>
 const char *xs_sock_error(void) { return strerror(errno); }
 #endif
+
+#ifdef XS_HAS_SOCKETS
+int sock_listen_addr(struct sockaddr_in *addr, const char *host, int port) {
+    memset(addr, 0, sizeof *addr);
+    addr->sin_family = AF_INET;
+    addr->sin_port = htons((uint16_t)port);
+    if (!host || !*host || strcmp(host, "0.0.0.0") == 0) { addr->sin_addr.s_addr = htonl(INADDR_ANY); return 0; }
+    if (strcmp(host, "localhost") == 0) host = "127.0.0.1";
+    return inet_pton(AF_INET, host, &addr->sin_addr) == 1 ? 0 : -1;
+}
+#endif

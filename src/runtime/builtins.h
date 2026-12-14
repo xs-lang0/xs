@@ -112,4 +112,10 @@ Value *xs_result_method(Value *obj, const char *name, Value **args, int argc,
 int    xs_result_is_err(Value *v);
 Value *xs_result_unwrap_ok(Value *v);
 
+/* sum / product / mean of numbers, past 64 bits; an error names who */
+Value *builtin_format(Interp *i, Value **args, int argc);
+Value *xs_fold_numbers(Value **items, int n, int mul, const char *who);
+Value *xs_mean_numbers(Value **items, int n, const char *who);
+int    xs_num_arg(Value **args, int argc, int k, const char *fn, double *out);
+
 #endif

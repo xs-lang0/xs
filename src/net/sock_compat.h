@@ -98,4 +98,11 @@ static inline void sock_server_port(int fd) {
 }
 #endif
 
+/* the address a server listens on: every interface, or only the one
+   named ("127.0.0.1", "localhost"); 0, or -1 for a name that isn't one */
+#ifdef XS_HAS_SOCKETS
+struct sockaddr_in;
+int sock_listen_addr(struct sockaddr_in *addr, const char *host, int port);
+#endif
+
 #endif /* XS_SOCK_COMPAT_H */

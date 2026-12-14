@@ -104,9 +104,9 @@ static Value *native_url_parse(Interp *ig, Value **a, int n) {
         Value *v=xs_str(""); map_set(m->map,"scheme",v); value_decref(v);
     }
     /* host */
-    const char *slash=strchr(url,'/');
-    const char *qmark=strchr(url,'?');
-    const char *end_host=slash?(qmark&&qmark<slash?qmark:slash):qmark;
+    /* the host ends at the first of / ? # */
+    const char *end_host=NULL;
+    for (const char *c = url; *c; c++) if (*c == '/' || *c == '?' || *c == '#') { end_host = c; break; }
     if (end_host){
         Value *v=xs_str_n(url,(int)(end_host-url)); map_set(m->map,"host",v); value_decref(v);
         url=end_host;

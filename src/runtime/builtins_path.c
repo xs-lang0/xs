@@ -38,7 +38,8 @@ static Value *native_path_ext(Interp *i, Value **a, int n) {
     const char *last=sl>bs?sl:bs;
     const char *base=last?last+1:s;
     const char *dot=strrchr(base,'.');
-    return xs_str(dot?dot:"");
+    /* .bashrc is a name with no extension */
+    return xs_str(dot&&dot>base?dot:"");
 }
 static Value *native_path_stem(Interp *i, Value **a, int n) {
     (void)i;
@@ -47,7 +48,7 @@ static Value *native_path_stem(Interp *i, Value **a, int n) {
     const char *sl=strrchr(s,'/'); const char *bs=strrchr(s,'\\');
     const char *last=sl>bs?sl:bs; const char *base=last?last+1:s;
     const char *dot=strrchr(base,'.');
-    if (!dot) return xs_str(base);
+    if (!dot || dot == base) return xs_str(base);
     char *r=xs_strndup(base,(int)(dot-base)); Value *v=xs_str(r); free(r); return v;
 }
 static Value *native_path_join(Interp *i, Value **a, int argc) {

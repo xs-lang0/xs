@@ -190,7 +190,9 @@ println("{1234567:,} {0.256:.1%} {255:x} {255:#b}") -- 1,234,567 25.6% ff 0b1111
 ```
 
 The full form is `[fill][align][sign][#][0][width][,][.precision][type]`,
-with types `f` `e` `g` `%` `d` `x` `b` `o`.
+with types `f` `e` `g` `%` `d` `x` `b` `o`. `format(s, args...)`, or
+`s.format(args...)`, fills `{}` and `{:spec}` in order; those two stay as
+text in a string literal for it.
 
 Triple quotes hold several lines and drop the shared indentation and the first
 newline, but keep the last one, so `.trim()` before `.lines()`. `c"red;bold;text"`
@@ -990,7 +992,9 @@ println([1, 2, 3, 4].group_by((x) => if x % 2 == 0 { "even" } else { "odd" })) -
 ```
 
 Web requests and servers. `http.serve` doesn't return, so `spawn` it to do
-something else as well; a handler that throws answers 500.
+something else as well; a handler that throws answers 500. It listens on
+every interface; a third argument, such as `"127.0.0.1"`, keeps it to this
+machine.
 
 ```xs check
 import http

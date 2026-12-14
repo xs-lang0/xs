@@ -4,6 +4,7 @@
 #include "runtime/interp.h"
 #include "runtime/builtins.h"
 #include "core/value.h"
+#include "runtime/error.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -54,25 +55,31 @@ static Value *native_fmt_pad(Interp *ig, Value **a, int n) {
     memcpy(r+pad,s,slen); r[width]='\0';
     Value *v=xs_str(r); free(r); return v;
 }
+/* 1234567.5 -> "1,234,567.5": the digits before the point grouped in
+   threes, an int of any size, the rest as str() shows it */
 static Value *native_fmt_comma(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<1) return xs_str("0");
-    char buf[64];
-    if (VAL_TAG(a[0])==XS_INT) snprintf(buf,sizeof(buf),"%lld",(long long)VAL_INT(a[0]));
-    else snprintf(buf,sizeof(buf),"%.0f",(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:0.0);
-    /* Insert commas */
-    int len2=(int)strlen(buf);
-    int neg=(buf[0]=='-'); int start=neg?1:0;
-    int digits=len2-start;
-    int commas=(digits-1)/3;
-    char *r=xs_malloc(len2+commas+1); int ri=0;
-    if (neg) r[ri++]='-';
-    int first=digits%3; if(first==0)first=3;
-    for(int j=start;j<len2;j++){
-        if(j>start&&(j-start)%3==first%3&&commas>0){r[ri++]=',';commas--;}
-        r[ri++]=buf[j];
+    if (VAL_TAG(a[0]) != XS_INT && VAL_TAG(a[0]) != XS_BIGINT && VAL_TAG(a[0]) != XS_FLOAT) {
+        xs_runtime_error(span_zero(), "TypeError", NULL, "fmt.comma() expected a number, got %s", value_type_str(a[0]));
+        return value_incref(XS_NULL_VAL);
     }
-    r[ri]='\0'; Value *v=xs_str(r); free(r); return v;
+    char *buf = value_str(a[0]);
+    int len2 = (int)strlen(buf);
+    int start = buf[0] == '-' ? 1 : 0, end = start;
+    while (end < len2 && buf[end] >= '0' && buf[end] <= '9') end++;
+    int digits = end - start;
+    char *r = xs_malloc((size_t)len2 + (size_t)digits / 3 + 2);
+    int ri = 0;
+    for (int j = 0; j < start; j++) r[ri++] = buf[j];
+    for (int j = start; j < end; j++) {
+        if (j > start && (end - j) % 3 == 0) r[ri++] = ',';
+        r[ri++] = buf[j];
+    }
+    for (int j = end; j < len2; j++) r[ri++] = buf[j];
+    r[ri] = '\0';
+    free(buf);
+    Value *v = xs_str(r); free(r); return v;
 }
 static Value *native_fmt_filesize(Interp *ig, Value **a, int n) {
     (void)ig;

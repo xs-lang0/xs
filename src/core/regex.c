@@ -409,6 +409,32 @@ static RENode *make_shorthand_class(ParseCtx *p, int esc_ch) {
     return n;
 }
 
+/* The matcher steps a byte at a time. A class that takes bytes past
+   ASCII (., [^a], \D) would take half a character; this makes it take a
+   lead byte and then the continuation bytes that follow it, so it
+   matches whole UTF-8 characters. */
+static RENode *whole_char(ParseCtx *p, RENode *cls) {
+    XSCharClass eff;
+    xs_cc_clear(&eff);
+    for (int ch = 0; ch < 256; ch++)
+        if (xs_cc_test(&cls->cc, ch) && !(ch >= 0x80 && ch <= 0xBF)) xs_cc_set(&eff, ch);
+    int multi = 0;
+    for (int ch = 0xC0; ch < 256 && !multi; ch++) multi = xs_cc_test(&eff, ch);
+    cls->cc = eff;
+    if (!multi) return cls;
+    RENode *cont = alloc_node(p);
+    cont->type = RE_CCLASS;
+    xs_cc_clear(&cont->cc);
+    xs_cc_add_range(&cont->cc, 0x80, 0xBF);
+    RENode *sp = alloc_node(p);
+    sp->type = RE_SPLIT;
+    sp->out1 = cont;        /* take the next continuation byte first */
+    sp->out2 = NULL;        /* the way out, patched by whoever follows */
+    cont->out1 = sp;
+    cls->out1 = sp;
+    return cls;
+}
+
 static RENode *parse_atom(ParseCtx *p) {
     int c = peek(p);
     if (c == -1 || c == ')' || c == '|') return NULL;
@@ -488,23 +514,18 @@ static RENode *parse_atom(ParseCtx *p) {
     /* character class */
     if (c == '[') {
         next_ch(p);
-        return parse_char_class(p);
+        return whole_char(p, parse_char_class(p));
     }
 
     /* dot (any char) */
     if (c == '.') {
         next_ch(p);
-        if (p->flags & RE_FLAG_DOTALL) {
-            /* match anything including newline */
-            RENode *n = alloc_node(p);
-            n->type = RE_CCLASS;
-            xs_cc_clear(&n->cc);
-            xs_cc_add_range(&n->cc, 0, 255);
-            return n;
-        }
         RENode *n = alloc_node(p);
-        n->type = RE_DOT;
-        return n;
+        n->type = RE_CCLASS;
+        xs_cc_clear(&n->cc);
+        xs_cc_add_range(&n->cc, 0, 255);
+        if (!(p->flags & RE_FLAG_DOTALL)) n->cc.negated = 0, n->cc.bits['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
+        return whole_char(p, n);
     }
 
     /* anchors */
@@ -531,7 +552,7 @@ static RENode *parse_atom(ParseCtx *p) {
         if (ec == 'd' || ec == 'D' || ec == 'w' || ec == 'W' ||
             ec == 's' || ec == 'S') {
             next_ch(p);
-            return make_shorthand_class(p, ec);
+            return whole_char(p, make_shorthand_class(p, ec));
         }
 
         /* word boundary */

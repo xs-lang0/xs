@@ -349,6 +349,9 @@ Color strings support interpolation in the text part: `c"bold;x = {x}"`.
 
 Strings concatenate with either `++` or `+`; `++` is the canonical
 form so it's clear at the call site that the operands are strings.
+With a string (or a char) on one side, `++` turns the other side into
+text; it also joins two arrays or two maps. Anything else, such as
+`1 ++ 2` or `[1] ++ 2`, is a type mismatch error.
 
 ---
 
@@ -779,6 +782,10 @@ player.score *= 2
 16. Unary: `-` `!` `not` `~` (prefix)
 17. Postfix: `?.` `.` `[]` `()` (access, call)
 
+`x in v` looks in an array, tuple, string, map (its keys), range or
+set; `x in null` is false, and a number, bool or duration on the right
+is a type mismatch error.
+
 One exception: a range right after `in` or `not in` is its operand, so
 `x in 0..10` tests the range, as it reads.
 
@@ -1094,7 +1101,7 @@ The semantic analyzer checks that `match` covers all cases. A wildcard `_` or va
 
 ```xs
 -- basic function
-fn greet(name) {
+fn hello(name) {
     println("Hello, {name}!")
 }
 
@@ -2647,8 +2654,9 @@ loop {
 | `float(val)` / `f64(val)` | Convert to float |
 | `str(val)` | Convert to string |
 | `bool(val)` | Convert to boolean |
-| `char(n)` / `chr(n)` | Integer to single-character string |
-| `ord(ch)` | Character (first byte) to integer |
+| `chr(n)` | The character with Unicode code point `n`, as a string; not an int is a `TypeError`, outside 0..0x10FFFF a `ValueError` |
+| `char(x)` | `chr(x)` for an int; for a string, its first character |
+| `ord(ch)` | The code point of a string's (or char's) first character: `ord("é")` is 233 |
 
 ```xs
 println(int(3.9))                -- 3  (toward zero)
@@ -2684,7 +2692,7 @@ println(float(10))               -- 10.0
 | `range(n)` | Create range `0..n` |
 | `array()` | Empty array |
 | `map()` | Empty map |
-| `sorted(arr)` | Sorted copy of array |
+| `sorted(x)` / `sorted(x, cmp)` | Sorted copy of an array or tuple, or a string's characters; stable. With `cmp(a, b)`, a negative number (or `true`) puts `a` first |
 | `sum(arr)` | Sum of numeric array |
 | `enumerate(arr)` | Array of `(index, value)` tuples |
 | `zip(a, b)` | Zip two arrays into tuples |
@@ -2788,12 +2796,17 @@ println(address("localhost", "99999"))  -- Err(bad port 99999)
 ### String Formatting
 
 ```xs
--- positional placeholders
-println(format("hello {} you are {}", "world", 42))
--- hello world you are 42
+-- positional placeholders, with or without a format after the colon
+println(format("hello {} you are {}", "world", 42))   -- hello world you are 42
+println("{:>6}|{:.2f}".format("ab", 3.14159))         -- "    ab|3.14"
+println(r"{1} {0}".format("a", "b"))                  -- b a
 ```
 
-`sprintf` is an alias for `format`.
+`s.format(args)` is `format(s, args)`, and `sprintf` is another name for
+it. The part after a colon is the same format language as in `"{x:spec}"`.
+In a string literal, braces with nothing before the colon (`"{:>6}"`)
+and empty ones (`"{}"`) are kept as text for `format` to fill; `"{1}"`
+is the number 1, so write those in a raw string.
 
 ### Constants
 
@@ -3030,6 +3043,10 @@ println(m["a"])                  -- 1
 println(json.valid("[1,2,3]"))   -- true
 println(json.parse_safe("xxx"))  -- null (no throw)
 ```
+
+Numbers go through exactly: a float is written with every digit it
+needs to read back the same (`0.30000000000000004`), and ints past 64
+bits are written and read as ints.
 
 ---
 
@@ -3342,7 +3359,8 @@ println(rows[0])                 -- ["a", "b", "c"]
 | Function | Description |
 |----------|-------------|
 | `tcp_connect(host, port)` | Open a TCP connection |
-| `tcp_listen(port)` | Listen on a TCP port |
+| `tcp_listen(port, host?)` | Listen on a TCP port; on every interface, or only `host` ("127.0.0.1" for this machine) |
+| `udp_bind(port, host?)` | A UDP socket on a port, with the same `host` |
 | `resolve(host)` | DNS lookup |
 
 ---

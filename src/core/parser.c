@@ -736,9 +736,11 @@ static Node *parse_string_literal(Parser *p, Token *tok) {
             /* raw[i+1 .. j] is the expression source */
             int elen = j - i - 1;
 
-            if (elen == 0) {
-                /* Empty {}: treat as literal '{' '}' */
-                piece[pi++] = '{'; piece[pi++] = '}';
+            int blank = 1;
+            for (int k = i + 1; k < j && blank; k++) blank = raw[k] == ' ' || raw[k] == '\t';
+            if (blank) {
+                /* {} and { } are literal text, not an expression */
+                for (int k = i; k <= j && k < len; k++) piece[pi++] = raw[k];
                 i = j + 1;
                 continue;
             }
@@ -790,6 +792,17 @@ static Node *parse_string_literal(Parser *p, Token *tok) {
                     expr_src[k] = '\0';
                     break;
                 }
+            }
+
+            int no_expr = 1;
+            for (const char *q = expr_src; *q && no_expr; q++) no_expr = *q == ' ' || *q == '\t';
+            if (fmt_spec && no_expr) {
+                /* "{:>5}": a placeholder for .format(), kept as text */
+                for (int k = i; k <= j && k < len; k++) piece[pi++] = raw[k];
+                free(expr_src);
+                free(fmt_spec);
+                i = j + 1;
+                continue;
             }
 
             Lexer sub_lex;

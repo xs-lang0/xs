@@ -5,6 +5,7 @@
 #include "runtime/builtins.h"
 #include "runtime/error.h"
 #include "core/value.h"
+#include "core/xs_bigint.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,11 +90,18 @@ static Value *json_parse_number(JsonParser *p) {
     if (p->s[p->pos]=='.'){is_float=1;p->pos++;while(isdigit((unsigned char)p->s[p->pos]))p->pos++;}
     if (p->s[p->pos]=='e'||p->s[p->pos]=='E'){is_float=1;p->pos++;if(p->s[p->pos]=='+'||p->s[p->pos]=='-')p->pos++;while(isdigit((unsigned char)p->s[p->pos]))p->pos++;}
     if (is_float) return xs_float(strtod(start,NULL));
-    /* Detect overflow: strtoll silently clamps to LLONG_MAX/MIN. Fall
-       back to a float so callers don't see truncated values. */
+    /* past 64 bits an int stays exact, as it does everywhere else */
     errno = 0;
     long long iv = strtoll(start, NULL, 10);
-    if (errno == ERANGE) return xs_float(strtod(start, NULL));
+    if (errno == ERANGE) {
+        int n = (int)(p->s + p->pos - start);
+        char *digits = xs_malloc((size_t)n + 1);
+        memcpy(digits, start, (size_t)n);
+        digits[n] = '\0';
+        XSBigInt *b = bigint_from_str(digits, 10);
+        free(digits);
+        return xs_bigint_val(b);
+    }
     return xs_int((int64_t)iv);
 }
 static Value *json_parse_array(JsonParser *p) {
@@ -210,8 +218,18 @@ static void json_stringify_val(Value *v, int indent, int depth, char **out, int 
             json_append(out,len,cap,"null",4);
             return;
         }
-        char buf[64]; int bl=snprintf(buf,sizeof(buf),"%g",v->f);
-        json_append(out,len,cap,buf,bl); return;
+        /* the shortest text that reads back as the same double; %g
+           kept 6 digits, so 0.1 + 0.2 came back as 0.3 */
+        char *s = value_str(v);
+        json_append(out,len,cap,s,(int)strlen(s));
+        free(s);
+        return;
+    }
+    if (VAL_TAG(v)==XS_BIGINT){
+        char *s = bigint_to_str(v->bigint, 10);
+        json_append(out,len,cap,s,(int)strlen(s));
+        free(s);
+        return;
     }
     if (VAL_TAG(v)==XS_STR){json_append_str_escaped(v->s,out,len,cap);return;}
     if (VAL_TAG(v)==XS_CHAR){

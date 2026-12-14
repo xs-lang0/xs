@@ -58,11 +58,15 @@ static Value *native_time_millis(Interp *i, Value **a, int n) {
     struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts);
     return xs_int((int64_t)(ts.tv_sec*1000 + ts.tv_nsec/1000000));
 }
+/* year(t) and the rest: of the time t (seconds since 1970, local time,
+   as date(t) gives it), or of now without one */
 #define TIME_COMPONENT(name, field) \
     static Value *native_time_##name(Interp *i, Value **a, int n) { \
-        (void)i;(void)a;(void)n; \
-        time_t t=time(NULL); struct tm *tm=localtime(&t); \
-        return xs_int(tm->field); }
+        (void)i; \
+        time_t t = n >= 1 && VAL_TAG(a[0]) == XS_INT ? (time_t)VAL_INT(a[0]) \
+                 : n >= 1 && VAL_TAG(a[0]) == XS_FLOAT ? (time_t)a[0]->f : time(NULL); \
+        struct tm *tm=localtime(&t); \
+        return tm ? xs_int(tm->field) : value_incref(XS_NULL_VAL); }
 TIME_COMPONENT(year,   tm_year+1900)
 TIME_COMPONENT(month,  tm_mon+1)
 TIME_COMPONENT(day,    tm_mday)

@@ -4,6 +4,7 @@
 #include "runtime/interp.h"
 #include "runtime/builtins.h"
 #include "core/value.h"
+#include "core/utf8.h"
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -12,54 +13,24 @@
 /* string module */
 static Value *native_str_pad_left(Interp *i, Value **a, int n) {
     (void)i;
-    if (n<2||VAL_TAG(a[0])!=XS_STR) return n>0?value_incref(a[0]):value_incref(XS_NULL_VAL);
-    const char *s=a[0]->s; int width=(int)VAL_INT(a[1]); char fill=' ';
-    if (n>=3 && (VAL_TAG(a[2])==XS_STR || VAL_TAG(a[2])==XS_CHAR) && a[2]->s && a[2]->s[0]) fill=a[2]->s[0];
-    int slen=(int)strlen(s);
-    if (slen>=width) return value_incref(a[0]);
-    char *r=xs_malloc(width+1);
-    int pad=width-slen;
-    for(int j=0;j<pad;j++) r[j]=fill;
-    memcpy(r+pad,s,slen); r[width]='\0';
-    Value *v=xs_str(r); free(r); return v;
+    if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_INT) return n>0?value_incref(a[0]):value_incref(XS_NULL_VAL);
+    return xs_str_pad(a[0]->s, VAL_INT(a[1]), n >= 3 ? a[2] : NULL, 0);
 }
 static Value *native_str_pad_right(Interp *i, Value **a, int n) {
     (void)i;
-    if (n<2||VAL_TAG(a[0])!=XS_STR) return n>0?value_incref(a[0]):value_incref(XS_NULL_VAL);
-    const char *s=a[0]->s; int width=(int)VAL_INT(a[1]); char fill=' ';
-    if (n>=3 && (VAL_TAG(a[2])==XS_STR || VAL_TAG(a[2])==XS_CHAR) && a[2]->s && a[2]->s[0]) fill=a[2]->s[0];
-    int slen=(int)strlen(s);
-    if (slen>=width) return value_incref(a[0]);
-    char *r=xs_malloc(width+1);
-    memcpy(r,s,slen);
-    for(int j=slen;j<width;j++) r[j]=fill;
-    r[width]='\0'; Value *v=xs_str(r); free(r); return v;
+    if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_INT) return n>0?value_incref(a[0]):value_incref(XS_NULL_VAL);
+    return xs_str_pad(a[0]->s, VAL_INT(a[1]), n >= 3 ? a[2] : NULL, 1);
 }
 static Value *native_str_center(Interp *i, Value **a, int n) {
     (void)i;
-    if (n<2||VAL_TAG(a[0])!=XS_STR) return n>0?value_incref(a[0]):value_incref(XS_NULL_VAL);
-    const char *s=a[0]->s; int width=(int)VAL_INT(a[1]); char fill=' ';
-    if (n>=3 && (VAL_TAG(a[2])==XS_STR || VAL_TAG(a[2])==XS_CHAR) && a[2]->s && a[2]->s[0]) fill=a[2]->s[0];
-    int slen=(int)strlen(s);
-    if (slen>=width) return value_incref(a[0]);
-    int pad=width-slen; int lpad=pad/2; int rpad=pad-lpad;
-    char *r=xs_malloc(width+1);
-    for(int j=0;j<lpad;j++) r[j]=fill;
-    memcpy(r+lpad,s,slen);
-    for(int j=0;j<rpad;j++) r[lpad+slen+j]=fill;
-    r[width]='\0'; Value *v=xs_str(r); free(r); return v;
+    if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_INT) return n>0?value_incref(a[0]):value_incref(XS_NULL_VAL);
+    return xs_str_pad(a[0]->s, VAL_INT(a[1]), n >= 3 ? a[2] : NULL, 2);
 }
 static Value *native_str_truncate(Interp *i, Value **a, int n) {
     (void)i;
-    if (n<2||VAL_TAG(a[0])!=XS_STR) return n>0?value_incref(a[0]):value_incref(XS_NULL_VAL);
-    const char *s=a[0]->s; int width=(int)VAL_INT(a[1]);
-    const char *suf=(n>=3&&VAL_TAG(a[2])==XS_STR)?a[2]->s:"...";
-    int slen=(int)strlen(s); int suflen=(int)strlen(suf);
-    if (slen<=width) return value_incref(a[0]);
-    int keep=width-suflen; if(keep<0)keep=0;
-    char *r=xs_malloc(keep+suflen+1);
-    memcpy(r,s,keep); memcpy(r+keep,suf,suflen); r[keep+suflen]='\0';
-    Value *v=xs_str(r); free(r); return v;
+    if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_INT) return n>0?value_incref(a[0]):value_incref(XS_NULL_VAL);
+    return xs_str_truncate(a[0]->s, (int)strlen(a[0]->s), VAL_INT(a[1]),
+                           (n>=3&&VAL_TAG(a[2])==XS_STR)?a[2]->s:"...");
 }
 static Value *native_str_camel_to_snake(Interp *i, Value **a, int n) {
     (void)i;
@@ -128,8 +99,22 @@ static Value *native_str_words(Interp *i, Value **a, int n) {
     }
     return arr;
 }
-static int levenshtein_dist(const char *s1, const char *s2) {
-    int l1=(int)strlen(s1), l2=(int)strlen(s2);
+/* edit distance in characters, not bytes: é to e is one edit */
+static int *code_points(const char *s, int *n) {
+    int len = (int)strlen(s), k = 0;
+    int *cp = xs_malloc(((size_t)len + 1) * sizeof(int));
+    for (int at = 0; at < len; ) {
+        int c = 0, used = utf8_decode(s + at, len - at, &c);
+        cp[k++] = c;
+        at += used > 0 ? used : 1;
+    }
+    *n = k;
+    return cp;
+}
+
+static int levenshtein_dist(const char *a, const char *b) {
+    int l1, l2;
+    int *s1 = code_points(a, &l1), *s2 = code_points(b, &l2);
     int *dp=xs_malloc((l2+1)*sizeof(int));
     for(int j=0;j<=l2;j++) dp[j]=j;
     for(int i=1;i<=l1;i++){
@@ -140,7 +125,7 @@ static int levenshtein_dist(const char *s1, const char *s2) {
             prev=old;
         }
     }
-    int r=dp[l2]; free(dp); return r;
+    int r=dp[l2]; free(dp); free(s1); free(s2); return r;
 }
 static Value *native_str_levenshtein(Interp *i, Value **a, int n) {
     (void)i;
@@ -150,7 +135,7 @@ static Value *native_str_levenshtein(Interp *i, Value **a, int n) {
 static Value *native_str_similarity(Interp *i, Value **a, int n) {
     (void)i;
     if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_STR) return xs_float(0.0);
-    int l1=(int)strlen(a[0]->s), l2=(int)strlen(a[1]->s);
+    int l1=utf8_strlen(a[0]->s,(int)strlen(a[0]->s)), l2=utf8_strlen(a[1]->s,(int)strlen(a[1]->s));
     int maxlen=l1>l2?l1:l2;
     if (maxlen==0) return xs_float(1.0);
     int d=levenshtein_dist(a[0]->s,a[1]->s);
@@ -171,15 +156,7 @@ static Value *native_str_repeat(Interp *i, Value **a, int n) {
 static Value *native_str_chars(Interp *i, Value **a, int n) {
     (void)i;
     if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
-    const char *s=a[0]->s; int slen=(int)strlen(s);
-    Value *arr=xs_array_new();
-    char buf[2]; buf[1]='\0';
-    for(int j=0;j<slen;j++){
-        buf[0]=s[j];
-        Value *ch=xs_str(buf);
-        array_push(arr->arr,ch);
-    }
-    return arr;
+    return xs_str_chars(a[0]);
 }
 static Value *native_str_bytes(Interp *i, Value **a, int n) {
     (void)i;

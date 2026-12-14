@@ -228,8 +228,9 @@ static Value *native_fs_ext(Interp *ig, Value **a, int n) {
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return xs_str("");
     const char *s = a[0]->s;
     const char *base = strrchr(s, '/');
-    const char *dot = strrchr(base ? base : s, '.');
-    return dot ? xs_str(dot) : xs_str("");
+    const char *name = base ? base + 1 : s;
+    const char *dot = strrchr(name, '.');
+    return dot && dot > name ? xs_str(dot) : xs_str("");
 }
 
 static Value *native_fs_abs(Interp *ig, Value **a, int n) {

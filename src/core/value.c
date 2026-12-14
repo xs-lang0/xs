@@ -1059,6 +1059,12 @@ Value *collection_items(Value *v) {
     return d && (VAL_TAG(d) == XS_MAP || VAL_TAG(d) == XS_ARRAY) ? d : NULL;
 }
 
+/* what `x in v` can't look into: a number, a bool, a duration */
+int value_in_nothing(Value *v) {
+    ValueTag t = VAL_TAG(v);
+    return t == XS_INT || t == XS_BIGINT || t == XS_FLOAT || t == XS_BOOL || t == XS_DURATION;
+}
+
 int value_in(Value *coll, Value *x) {
     switch (VAL_TAG(coll)) {
     case XS_ARRAY: case XS_TUPLE:
@@ -1076,8 +1082,8 @@ int value_in(Value *coll, Value *x) {
         free(k);
         return found;
     }
-    case XS_STR:
-        return VAL_TAG(x) == XS_STR && strstr(coll->s, x->s) != NULL;
+    case XS_STR: case XS_CHAR:
+        return (VAL_TAG(x) == XS_STR || VAL_TAG(x) == XS_CHAR) && strstr(coll->s, x->s) != NULL;
     case XS_RANGE: {
         if (VAL_TAG(x) != XS_INT || !coll->range) return 0;
         int64_t v = VAL_INT(x), s = coll->range->start, e = coll->range->end;
@@ -1127,16 +1133,37 @@ Value *xs_str_char_at(const char *s, int slen, int64_t idx) {
 }
 
 /* at most maxlen bytes, the suffix counted in them */
+/* at most maxlen characters, the end given up for the suffix */
 Value *xs_str_truncate(const char *s, int slen, int64_t maxlen, const char *suffix) {
     if (maxlen < 0) maxlen = 0;
-    if (slen <= maxlen) return xs_str(s);
-    int suflen = (int)strlen(suffix);
-    int64_t cut = maxlen - suflen;
+    int64_t n = utf8_strlen(s, slen), sn = utf8_strlen(suffix, (int)strlen(suffix));
+    if (n <= maxlen) return xs_str(s);
+    int64_t cut = maxlen - sn;
     if (cut < 0) cut = 0;
-    char *r = xs_malloc((size_t)maxlen + 1);
-    memcpy(r, s, (size_t)cut);
-    memcpy(r + cut, suffix, (size_t)(maxlen - cut));
-    r[maxlen] = '\0';
+    Value *head = xs_str_slice_chars(s, 0, cut, 1);
+    Value *tail = xs_str_slice_chars(suffix, 0, maxlen - cut, 1);
+    Value *v = xs_str_cat(head, tail);
+    value_decref(head);
+    value_decref(tail);
+    return v;
+}
+
+/* s padded to width characters with the first character of fill (a
+   blank when there's none): on the left (where 0), right (1) or both (2) */
+Value *xs_str_pad(const char *s, int64_t width, Value *fill, int where) {
+    const char *f = fill && (VAL_TAG(fill) == XS_STR || VAL_TAG(fill) == XS_CHAR) && fill->s[0] ? fill->s : " ";
+    const char *fe = f;
+    utf8_next(&fe, f + strlen(f));
+    size_t fl = (size_t)(fe - f), sl = strlen(s);
+    int64_t n = utf8_strlen(s, (int)sl);
+    if (width <= n) return xs_str(s);
+    int64_t pad = width - n;
+    int64_t left = where == 0 ? pad : where == 2 ? pad / 2 : 0, right = pad - left;
+    char *r = xs_malloc((size_t)pad * fl + sl + 1), *w = r;
+    for (int64_t k = 0; k < left; k++) { memcpy(w, f, fl); w += fl; }
+    memcpy(w, s, sl); w += sl;
+    for (int64_t k = 0; k < right; k++) { memcpy(w, f, fl); w += fl; }
+    *w = '\0';
     Value *v = xs_str(r);
     free(r);
     return v;
@@ -1166,6 +1193,95 @@ Value *xs_str_from_chars(XSArray *a) {
 }
 
 /* 0x / 0o / 0b form, the sign in front */
+/* m.get(1) means m["1"], as m[1] does: a key that isn't a string is
+   replaced by its text for the methods that take a key */
+Value *xs_map_key_arg(Value *m, const char *method, Value *k) {
+    /* only a plain map: an instance, a typed collection or a map holding
+       a function of that name has a method of its own */
+    if (VAL_TAG(m) != XS_MAP || !m->map || m->map->proto || map_get_lit(m->map, "__type") ||
+        map_get_lit(m->map, "_type") || map_get(m->map, method)) return NULL;
+    static const char *const takes_key[] = { "get", "get_or", "has", "has_key", "contains_key",
+        "contains", "includes", "delete", "remove", "set", "insert", NULL };
+    ValueTag t = VAL_TAG(k);
+    if (t != XS_INT && t != XS_BIGINT && t != XS_FLOAT && t != XS_BOOL && t != XS_NULL && t != XS_CHAR) return NULL;
+    for (int i = 0; takes_key[i]; i++)
+        if (strcmp(method, takes_key[i]) == 0) {
+            char *s = value_str(k);
+            Value *r = xs_str(s);
+            free(s);
+            return r;
+        }
+    return NULL;
+}
+
+/* Strings count by character everywhere but s[i] and .bytes(): these
+   turn character positions into bytes and back. */
+static size_t char_byte(const char *s, size_t blen, int64_t i) {
+    size_t at = 0;
+    while (i-- > 0 && at < blen) {
+        at++;
+        while (at < blen && ((unsigned char)s[at] & 0xC0) == 0x80) at++;
+    }
+    return at;
+}
+
+int64_t xs_str_char_pos(const char *s, const char *at) {
+    return at ? utf8_strlen(s, (int)(at - s)) : -1;
+}
+
+/* characters start..end (end left out with has_end 0); negative ones count
+   from the end */
+Value *xs_str_slice_chars(const char *s, int64_t start, int64_t end, int has_end) {
+    size_t blen = strlen(s);
+    int64_t n = utf8_strlen(s, (int)blen);
+    if (start < 0) start += n;
+    if (!has_end) end = n;
+    else if (end < 0) end += n;
+    if (start < 0) start = 0;
+    if (end > n) end = n;
+    if (start >= end) return xs_str("");
+    size_t a = char_byte(s, blen, start);
+    size_t b = a + char_byte(s + a, blen - a, end - start);
+    return xs_str_n(s + a, b - a);
+}
+
+/* s[a..b] and s[a..=b]: the bounds wrap first, then ..= takes one more */
+Value *xs_str_range_chars(const char *s, XSRange *r) {
+    int64_t n = utf8_strlen(s, (int)strlen(s));
+    int64_t start = r->start, end = r->end;
+    if (start < 0) start += n;
+    if (end < 0) end += n;
+    if (r->inclusive && end < INT64_MAX) end++;
+    return xs_str_slice_chars(s, start < 0 ? 0 : start, end < 0 ? 0 : end, 1);
+}
+
+/* a string's characters, each a string */
+Value *xs_str_chars(Value *v) {
+    Value *arr = xs_array_new();
+    const char *s = v->s, *end = s + strlen(s);
+    while (s < end) {
+        const char *at = s;
+        utf8_next(&s, end);
+        array_take(arr->arr, xs_str_n(at, (size_t)(s - at)));
+    }
+    return arr;
+}
+
+/* 0x / 0o / 0b form of an int, a big one too */
+Value *xs_num_radix_str(Value *v, int radix) {
+    if (VAL_TAG(v) != XS_BIGINT) return xs_int_radix_str(VAL_TAG(v) == XS_INT ? VAL_INT(v) : 0, radix);
+    XSBigInt *m = bigint_abs(v->bigint);
+    char *digits = bigint_to_str(m, radix);
+    bigint_free(m);
+    size_t n = strlen(digits);
+    char *s = xs_malloc(n + 4);
+    snprintf(s, n + 4, "%s0%c%s", v->bigint->sign ? "-" : "", radix == 16 ? 'x' : radix == 8 ? 'o' : 'b', digits);
+    free(digits);
+    Value *r = xs_str(s);
+    free(s);
+    return r;
+}
+
 Value *xs_int_radix_str(int64_t v, int radix) {
     char tmp[72];
     int n = 0;

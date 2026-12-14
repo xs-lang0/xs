@@ -5,6 +5,7 @@
 #include "runtime/builtins.h"
 #include "core/value.h"
 #include "core/xs_bigint.h"
+#include "runtime/error.h"
 #include <math.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -28,11 +29,26 @@ Value *builtin_sin(Interp *, Value **, int);
 Value *builtin_cos(Interp *, Value **, int);
 Value *builtin_tan(Interp *, Value **, int);
 
+/* an argument read as a number; anything else is a TypeError, not a 0
+   made up from it */
+static double num_d(Value *v) {
+    if (VAL_TAG(v) == XS_FLOAT) return v->f;
+    if (VAL_TAG(v) == XS_INT) return (double)VAL_INT(v);
+    if (VAL_TAG(v) == XS_BIGINT) return bigint_to_double(v->bigint);
+    xs_runtime_error(span_zero(), "TypeError", NULL, "math: expected a number, got %s", value_type_str(v));
+    return NAN;
+}
+static int64_t num_i(Value *v) {
+    if (VAL_TAG(v) == XS_INT) return VAL_INT(v);
+    double d = num_d(v);
+    return d != d ? 0 : (int64_t)d;
+}
+
 /* Math.* one-arg wrappers */
 #define MATH1(fname, cfunc) \
 static Value *native_math_##fname(Interp *ig, Value **a, int n) { \
     (void)ig; \
-    double v=(n>0&&VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(n>0&&VAL_TAG(a[0])==XS_INT)?(double)VAL_INT(a[0]):0.0; \
+    double v=(n>0?num_d(a[0]):0.0); \
     return xs_float(cfunc(v)); \
 }
 MATH1(cbrt, cbrt)
@@ -50,8 +66,8 @@ MATH1(exp_fn, exp)
 static Value *native_math_gcd(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return xs_int(0);
-    int64_t x=(VAL_TAG(a[0])==XS_INT)?VAL_INT(a[0]):(int64_t)a[0]->f;
-    int64_t y=(VAL_TAG(a[1])==XS_INT)?VAL_INT(a[1]):(int64_t)a[1]->f;
+    int64_t x=num_i(a[0]);
+    int64_t y=num_i(a[1]);
     if (x<0) x=-x;
     if (y<0) y=-y;
     while (y) { int64_t t=y; y=x%y; x=t; }
@@ -60,8 +76,8 @@ static Value *native_math_gcd(Interp *ig, Value **a, int n) {
 static Value *native_math_lcm(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return xs_int(0);
-    int64_t x=(VAL_TAG(a[0])==XS_INT)?VAL_INT(a[0]):(int64_t)a[0]->f;
-    int64_t y=(VAL_TAG(a[1])==XS_INT)?VAL_INT(a[1]):(int64_t)a[1]->f;
+    int64_t x=num_i(a[0]);
+    int64_t y=num_i(a[1]);
     if (x<0) x=-x;
     if (y<0) y=-y;
     if (x==0||y==0) return xs_int(0);
@@ -72,7 +88,7 @@ static Value *native_math_lcm(Interp *ig, Value **a, int n) {
 static Value *native_math_factorial(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<1) return xs_int(1);
-    int64_t k=(VAL_TAG(a[0])==XS_INT)?VAL_INT(a[0]):(int64_t)a[0]->f;
+    int64_t k=num_i(a[0]);
     if (k<0) return xs_int(0);
     /* 20! still fits in int64; from 21! we promote to bigint so the
        result stays correct instead of silently wrapping into the
@@ -95,37 +111,37 @@ static Value *native_math_sign(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<1) return xs_int(0);
     if (VAL_TAG(a[0])==XS_INT) return xs_int(VAL_INT(a[0])>0?1:VAL_INT(a[0])<0?-1:0);
-    double v=a[0]->f; return xs_int(v>0.0?1:v<0.0?-1:0);
+    double v=num_d(a[0]); return xs_int(v>0.0?1:v<0.0?-1:0);
 }
 static Value *native_math_degrees(Interp *ig, Value **a, int n) {
     (void)ig;
-    double v=(n>0&&VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(n>0&&VAL_TAG(a[0])==XS_INT)?(double)VAL_INT(a[0]):0.0;
+    double v=(n>0?num_d(a[0]):0.0);
     return xs_float(v*180.0/M_PI);
 }
 static Value *native_math_radians(Interp *ig, Value **a, int n) {
     (void)ig;
-    double v=(n>0&&VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(n>0&&VAL_TAG(a[0])==XS_INT)?(double)VAL_INT(a[0]):0.0;
+    double v=(n>0?num_d(a[0]):0.0);
     return xs_float(v*M_PI/180.0);
 }
 static Value *native_math_trunc(Interp *ig, Value **a, int n) {
     (void)ig;
-    double v=(n>0&&VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(n>0&&VAL_TAG(a[0])==XS_INT)?(double)VAL_INT(a[0]):0.0;
+    double v=(n>0?num_d(a[0]):0.0);
     return xs_float(trunc(v));
 }
 static Value *native_math_lerp(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<3) return xs_float(0.0);
-    double av=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
-    double bv=(VAL_TAG(a[1])==XS_FLOAT)?a[1]->f:(double)VAL_INT(a[1]);
-    double tv=(VAL_TAG(a[2])==XS_FLOAT)?a[2]->f:(double)VAL_INT(a[2]);
+    double av=num_d(a[0]);
+    double bv=num_d(a[1]);
+    double tv=num_d(a[2]);
     return xs_float(av+(bv-av)*tv);
 }
 static Value *native_math_clamp(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<3) return xs_float(0.0);
-    double val=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
-    double lo =(VAL_TAG(a[1])==XS_FLOAT)?a[1]->f:(double)VAL_INT(a[1]);
-    double hi =(VAL_TAG(a[2])==XS_FLOAT)?a[2]->f:(double)VAL_INT(a[2]);
+    double val=num_d(a[0]);
+    double lo =num_d(a[1]);
+    double hi =num_d(a[2]);
     if (val<lo) return xs_float(lo);
     if (val>hi) return xs_float(hi);
     return xs_float(val);
@@ -133,34 +149,34 @@ static Value *native_math_clamp(Interp *ig, Value **a, int n) {
 static Value *native_math_atan2(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return xs_float(0.0);
-    double y=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
-    double x=(VAL_TAG(a[1])==XS_FLOAT)?a[1]->f:(double)VAL_INT(a[1]);
+    double y=num_d(a[0]);
+    double x=num_d(a[1]);
     return xs_float(atan2(y,x));
 }
 static Value *native_math_hypot(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return xs_float(0.0);
-    double x=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
-    double y=(VAL_TAG(a[1])==XS_FLOAT)?a[1]->f:(double)VAL_INT(a[1]);
+    double x=num_d(a[0]);
+    double y=num_d(a[1]);
     return xs_float(hypot(x,y));
 }
 static Value *native_math_isnan(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<1) return value_incref(XS_FALSE_VAL);
-    double v=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
+    double v=num_d(a[0]);
     return isnan(v)?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL);
 }
 static Value *native_math_isinf(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<1) return value_incref(XS_FALSE_VAL);
-    double v=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
+    double v=num_d(a[0]);
     return isinf(v)?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL);
 }
 
 #define MATH1_EXTRA(fname, cfunc) \
 static Value *native_math_##fname(Interp *ig, Value **a, int n) { \
     (void)ig; \
-    double v=(n>0&&VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(n>0&&VAL_TAG(a[0])==XS_INT)?(double)VAL_INT(a[0]):0.0; \
+    double v=(n>0?num_d(a[0]):0.0); \
     return xs_float(cfunc(v)); \
 }
 MATH1_EXTRA(asinh_fn, asinh)
@@ -177,15 +193,15 @@ MATH1_EXTRA(lgamma_fn,lgamma)
 static Value *native_math_fmod(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return xs_float(0.0);
-    double x=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
-    double y=(VAL_TAG(a[1])==XS_FLOAT)?a[1]->f:(double)VAL_INT(a[1]);
+    double x=num_d(a[0]);
+    double y=num_d(a[1]);
     return xs_float(fmod(x,y));
 }
 
 static Value *native_math_modf(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<1) return xs_array_new();
-    double x=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
+    double x=num_d(a[0]);
     double ipart;
     double fpart=modf(x,&ipart);
     Value *arr=xs_array_new();
@@ -197,18 +213,18 @@ static Value *native_math_modf(Interp *ig, Value **a, int n) {
 static Value *native_math_copysign(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return xs_float(0.0);
-    double x=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
-    double y=(VAL_TAG(a[1])==XS_FLOAT)?a[1]->f:(double)VAL_INT(a[1]);
+    double x=num_d(a[0]);
+    double y=num_d(a[1]);
     return xs_float(copysign(x,y));
 }
 
 static Value *native_math_isclose(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return value_incref(XS_FALSE_VAL);
-    double x=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
-    double y=(VAL_TAG(a[1])==XS_FLOAT)?a[1]->f:(double)VAL_INT(a[1]);
-    double rel_tol=(n>=3)?((VAL_TAG(a[2])==XS_FLOAT)?a[2]->f:(double)VAL_INT(a[2])):1e-9;
-    double abs_tol=(n>=4)?((VAL_TAG(a[3])==XS_FLOAT)?a[3]->f:(double)VAL_INT(a[3])):0.0;
+    double x=num_d(a[0]);
+    double y=num_d(a[1]);
+    double rel_tol=(n>=3)?(num_d(a[2])):1e-9;
+    double abs_tol=(n>=4)?(num_d(a[3])):0.0;
     double diff=fabs(x-y);
     if (diff<=abs_tol) return value_incref(XS_TRUE_VAL);
     double mx=fabs(x)>fabs(y)?fabs(x):fabs(y);
@@ -218,7 +234,7 @@ static Value *native_math_isclose(Interp *ig, Value **a, int n) {
 static Value *native_math_frexp(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<1) return xs_array_new();
-    double x=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
+    double x=num_d(a[0]);
     int exp_val;
     double mant=frexp(x,&exp_val);
     Value *arr=xs_array_new();
@@ -230,16 +246,16 @@ static Value *native_math_frexp(Interp *ig, Value **a, int n) {
 static Value *native_math_ldexp(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return xs_float(0.0);
-    double x=(VAL_TAG(a[0])==XS_FLOAT)?a[0]->f:(double)VAL_INT(a[0]);
-    int exp_val=(VAL_TAG(a[1])==XS_INT)?(int)VAL_INT(a[1]):(int)a[1]->f;
+    double x=num_d(a[0]);
+    int exp_val=(int)num_i(a[1]);
     return xs_float(ldexp(x,exp_val));
 }
 
 static Value *native_math_comb(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2) return xs_int(0);
-    int64_t nn=(VAL_TAG(a[0])==XS_INT)?VAL_INT(a[0]):(int64_t)a[0]->f;
-    int64_t kk=(VAL_TAG(a[1])==XS_INT)?VAL_INT(a[1]):(int64_t)a[1]->f;
+    int64_t nn=num_i(a[0]);
+    int64_t kk=num_i(a[1]);
     if (kk<0||kk>nn||nn<0) return xs_int(0);
     if (kk>nn-kk) kk=nn-kk;
     int64_t r=1;
@@ -250,36 +266,29 @@ static Value *native_math_comb(Interp *ig, Value **a, int n) {
 static Value *native_math_perm(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<1) return xs_int(0);
-    int64_t nn=(VAL_TAG(a[0])==XS_INT)?VAL_INT(a[0]):(int64_t)a[0]->f;
-    int64_t kk=(n>=2)?((VAL_TAG(a[1])==XS_INT)?VAL_INT(a[1]):(int64_t)a[1]->f):nn;
+    int64_t nn=num_i(a[0]);
+    int64_t kk=(n>=2)?(num_i(a[1])):nn;
     if (kk<0||kk>nn||nn<0) return xs_int(0);
     int64_t r=1;
     for (int64_t j=0;j<kk;j++) r*=(nn-j);
     return xs_int(r);
 }
 
-static double math_to_double(Value *v) {
-    if (VAL_TAG(v)==XS_FLOAT) return v->f;
-    if (VAL_TAG(v)==XS_INT)   return (double)VAL_INT(v);
-    return 0.0;
-}
+static double math_to_double(Value *v) { return num_d(v); }
 
+/* exact for ints, as .sum() and .product() are */
 static Value *native_math_prod(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n<1||VAL_TAG(a[0])!=XS_ARRAY) return xs_float(1.0);
-    XSArray *arr=a[0]->arr;
-    double r=1.0;
-    for (int j=0;j<arr->len;j++) r*=math_to_double(arr->items[j]);
-    return xs_float(r);
+    if (n == 1 && (VAL_TAG(a[0]) == XS_ARRAY || VAL_TAG(a[0]) == XS_TUPLE))
+        return xs_fold_numbers(a[0]->arr->items, a[0]->arr->len, 1, "math.prod()");
+    return xs_fold_numbers(a, n, 1, "math.prod()");
 }
 
 static Value *native_math_sum(Interp *ig, Value **a, int n) {
     (void)ig;
-    if (n<1||VAL_TAG(a[0])!=XS_ARRAY) return xs_float(0.0);
-    XSArray *arr=a[0]->arr;
-    double r=0.0;
-    for (int j=0;j<arr->len;j++) r+=math_to_double(arr->items[j]);
-    return xs_float(r);
+    if (n == 1 && (VAL_TAG(a[0]) == XS_ARRAY || VAL_TAG(a[0]) == XS_TUPLE))
+        return xs_fold_numbers(a[0]->arr->items, a[0]->arr->len, 0, "math.sum()");
+    return xs_fold_numbers(a, n, 0, "math.sum()");
 }
 
 static int args_all_ints(Value **a, int n) {

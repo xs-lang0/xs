@@ -8,6 +8,7 @@ import net
 import time
 
 let PORT = 20000 + time.now_ns() // 1000 % 10000
+let HOST = "127.0.0.1"    -- only this machine: no firewall question
 let base = "http://127.0.0.1:{PORT}"
 
 spawn {
@@ -28,7 +29,7 @@ spawn {
                 }}
             }},
         ],
-    })
+    }, HOST)
 }
 
 fn wait_for_server() {
@@ -62,7 +63,7 @@ assert_eq([await t for t in many], [200, 200, 200, 200, 200])
 
 -- failures say so
 fn kind(f) { try { f() } catch e { e.kind } }
-assert_eq(kind(fn() { http.serve(PORT, fn(req) { "x" }) }), "HttpError")
+assert_eq(kind(fn() { http.serve(PORT, fn(req) { "x" }, HOST) }), "HttpError")
 assert_eq(kind(fn() { http.get("http://127.0.0.1:1/") }), "HttpError")
 assert_eq(kind(fn() { http.get("http://no.such.host.invalid/") }), "HttpError")
 
@@ -76,7 +77,7 @@ assert("127.0.0.1" in net.resolve("127.0.0.1"))
 -- datagrams
 fn free_udp(from) {
     for p in from..from + 500 {
-        let sock = net.udp_bind(p)
+        let sock = net.udp_bind(p, HOST)
         if sock != null { return (sock, p) }
     }
 }

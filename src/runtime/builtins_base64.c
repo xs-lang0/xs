@@ -4,6 +4,7 @@
 #include "runtime/interp.h"
 #include "runtime/builtins.h"
 #include "core/value.h"
+#include "runtime/error.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -40,7 +41,7 @@ static Value *native_b64_decode(Interp *i, Value **a, int n) {
     (void)i;
     if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
     const char *s=a[0]->s; int slen=(int)strlen(s);
-    char *r=xs_malloc(slen); int ri=0;
+    char *r=xs_malloc((size_t)slen+1); int ri=0;
     static const signed char b64_inv[256]={
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
@@ -51,13 +52,30 @@ static Value *native_b64_decode(Interp *i, Value **a, int n) {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
     };
-    for(int j=0;j+3<slen;j+=4){
-        int a0=b64_inv[(unsigned char)s[j]],a1=b64_inv[(unsigned char)s[j+1]];
-        int a2=b64_inv[(unsigned char)s[j+2]],a3=b64_inv[(unsigned char)s[j+3]];
-        if(a0<0||a1<0) break;
-        r[ri++]=(char)((a0<<2)|(a1>>4));
-        if(a2>=0) r[ri++]=(char)((a1<<4)|(a2>>2));
-        if(a3>=0) r[ri++]=(char)((a2<<6)|a3);
+    /* blanks and line breaks are skipped, the = padding may be left out;
+       anything else that isn't base64 is an error, not a shorter result */
+    int q[4], nq = 0, pad = 0;
+    for (int j = 0; j <= slen; j++) {
+        unsigned char c = j < slen ? (unsigned char)s[j] : 0;
+        if (j < slen && (c == ' ' || c == '\n' || c == '\r' || c == '\t')) continue;
+        if (j < slen && c == '=') { pad++; continue; }
+        if (j < slen && (b64_inv[c] < 0 || pad)) {
+            free(r);
+            xs_runtime_error(span_zero(), "ValueError", NULL, "base64.decode: not base64 at offset %d", j);
+            return value_incref(XS_NULL_VAL);
+        }
+        if (j < slen) q[nq++] = b64_inv[c];
+        if (nq == 4 || (j == slen && nq > 0)) {
+            if (nq == 1) {
+                free(r);
+                xs_runtime_error(span_zero(), "ValueError", NULL, "base64.decode: the input ends in the middle of a byte");
+                return value_incref(XS_NULL_VAL);
+            }
+            r[ri++] = (char)((q[0] << 2) | (q[1] >> 4));
+            if (nq > 2) r[ri++] = (char)((q[1] << 4) | (q[2] >> 2));
+            if (nq > 3) r[ri++] = (char)((q[2] << 6) | q[3]);
+            nq = 0;
+        }
     }
     r[ri]='\0'; Value *v2=xs_str(r); free(r); return v2;
 }
