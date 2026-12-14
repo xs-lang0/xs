@@ -1152,6 +1152,13 @@ fn main() {
 
 **Implicit return** applies to the last expression in the block. For early returns, use `return` explicitly.
 
+A function can't be named after a keyword, since a call like `spawn()`
+or `match(x)` would read as the keyword: declaring one is a parse error
+that says so. The few keywords that also work as plain names (`type`,
+`from`, `as`, `export`, `async`, `pub`, `static`, `self`, `super`) are
+fine, and methods can take any keyword, since `obj.spawn()` can't be
+mistaken for anything else.
+
 ### Function Attributes
 
 Decorate functions with `@` or `#[...]` attributes before the `fn` keyword.
@@ -1329,6 +1336,8 @@ fn is_odd(n) {
 ```
 
 Variables aren't hoisted. A function can use a top-level variable declared anywhere in the file, but calling it before that declaration has run is an error ("name is not defined").
+
+Because a function is there from the start, a variable declared above it with the same name would replace it before its own line is even reached, so that's an error too (S0043). A variable declared *after* a function of the same name simply shadows it from that point on, as one `let` shadows another.
 
 ### Tail Calls
 

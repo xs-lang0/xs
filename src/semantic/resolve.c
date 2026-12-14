@@ -205,6 +205,31 @@ static void collect_toplevel(Node *prog, SymTab *st) {
 // pass 2: resolve identifiers
 static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx);
 
+/* Functions are hoisted, so one declared after a variable of the same
+   name in the same block has already been replaced by that variable by
+   the time its line comes round: calling it calls the variable. */
+static void check_fn_after_var(NodeList *stmts, SemaCtx *ctx) {
+    for (int i = 0; i < stmts->len; i++) {
+        Node *f = stmts->items[i];
+        if (!f || VAL_TAG(f) != NODE_FN_DECL || !f->fn_decl.name) continue;
+        for (int j = 0; j < i; j++) {
+            Node *v = stmts->items[j];
+            const char *vn = NULL;
+            if (v && (VAL_TAG(v) == NODE_LET || VAL_TAG(v) == NODE_VAR)) vn = v->let.name;
+            else if (v && VAL_TAG(v) == NODE_CONST) vn = v->const_.name;
+            if (!vn || strcmp(vn, f->fn_decl.name) != 0) continue;
+            Diagnostic *d = diag_new(DIAG_ERROR, DIAG_PHASE_SEMANTIC, "S0043",
+                                     "function `%s` has the name of a variable declared before it",
+                                     f->fn_decl.name);
+            diag_annotate(d, f->span, 1, "this function");
+            diag_annotate(d, v->span, 0, "the variable it would lose to");
+            diag_emit(ctx->diag, d);
+            ctx->n_errors++;
+            break;
+        }
+    }
+}
+
 static void resolve_list(NodeList *nl, SymTab *st, SemaCtx *ctx) {
     if (!nl) return;
     for (int i = 0; i < nl->len; i++) resolve_node(nl->items[i], st, ctx);
@@ -288,6 +313,7 @@ static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx) {
             else if (VAL_TAG(s) == NODE_CONST && s->const_.name)
                 sym_define(st, s->const_.name, SYM_CONST, NULL, s, 0);
         }
+        check_fn_after_var(&n->module_decl.body, ctx);
         resolve_list(&n->module_decl.body, st, ctx);
         scope_pop(st);
         break;
@@ -310,6 +336,7 @@ static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx) {
             else if (VAL_TAG(s) == NODE_ENUM_DECL && s->enum_decl.name)
                 sym_define(st, s->enum_decl.name, SYM_ENUM, NULL, s, 0);
         }
+        check_fn_after_var(&n->block.stmts, ctx);
         resolve_list(&n->block.stmts, st, ctx);
         if (n->block.expr) resolve_node(n->block.expr, st, ctx);
         int nu = 0;
@@ -657,6 +684,7 @@ static void resolve_node(Node *n, SymTab *st, SemaCtx *ctx) {
         break;
 
     case NODE_PROGRAM:
+        check_fn_after_var(&n->program.stmts, ctx);
         for (int i = 0; i < n->program.stmts.len; i++)
             resolve_node(n->program.stmts.items[i], st, ctx);
         break;

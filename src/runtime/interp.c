@@ -581,7 +581,10 @@ void interp_free(Interp *i) {
        closures and their scopes do; the program is over, so empty every
        scope the globals reach to let them all go. Only the main
        interpreter owns them: a spawned one can be sharing its parent's. */
-    if (i == g_current_interp && free_at_exit()) free_reachable_cycles(i->globals);
+    if (i == g_current_interp && free_at_exit()) {
+        free_reachable_cycles(i->globals);
+        ic_reset();   /* the method cache holds what it cached */
+    }
     env_decref(i->env);
     env_decref(i->globals);
     for (int di = 0; di < i->defers.len; di++) env_decref(i->defers.envs[di]);

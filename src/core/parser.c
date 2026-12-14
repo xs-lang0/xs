@@ -4444,6 +4444,23 @@ static Node *parse_stmt(Parser *p) {
             n->expr_stmt.has_semicolon = has_semi;
             return n;
         }
+        /* methods may take keyword names (`obj.match()` reaches them),
+           but a plain function named, say, `spawn` could never be
+           called: `spawn()` is the spawn statement. Only the few
+           keywords that read as names in an expression are let through. */
+        {
+            Token *nt = pp_peek(p, 1);
+            if (nt->kind == TK_STAR) nt = pp_peek(p, 2);
+            TokenKind k = nt->kind;
+            if (k != TK_IDENT && is_ident_or_kw(k) &&
+                k != TK_TYPE && k != TK_EXPORT && k != TK_AS && k != TK_FROM &&
+                k != TK_ASYNC && k != TK_PUB && k != TK_STATIC && k != TK_SELF && k != TK_SUPER) {
+                const char *kw = nt->sval ? nt->sval : token_kind_name(k);
+                parse_error_at(p, nt->span, "P0001",
+                               "`%s` is a keyword, so a function by that name can't be called as `%s()`; "
+                               "name it something else (a method can keep it)", kw, kw);
+            }
+        }
         Node *fn_node = parse_fn_decl(p, is_pub, is_async, fn_is_pure);
         if (fn_node) {
             fn_node->fn_decl.is_test  = fn_is_test;

@@ -1,6 +1,7 @@
 /* inline_cache.c -- polymorphic inline caching for method dispatch. */
 
 #include "optimizer/inline_cache.h"
+#include "core/value.h"
 #include <string.h>
 
 InlineCacheTable g_ic_table;
@@ -8,9 +9,16 @@ static int g_ic_used;
 
 /* A site's entries past its slot_count are never read, so emptying the
    table only takes the counts, and only once something was cached: the
-   2 MB of entries are left as they are. */
+   2 MB of entries are left as they are. Each cached method is held, so
+   it can't be freed under the cache; those are let go here. */
 void ic_reset(void) {
     if (g_ic_used) {
+        for (int s = 0; s < IC_MAX_ENTRIES; s++)
+            for (int i = 0; i < g_ic_table.slot_count[s]; i++) {
+                InlineCacheEntry *e = &g_ic_table.entries[s][i];
+                if (e->cached_method) value_decref(e->cached_method);
+                e->cached_method = NULL;
+            }
         memset(g_ic_table.slot_count, 0, sizeof(g_ic_table.slot_count));
         g_ic_used = 0;
     }
@@ -57,6 +65,8 @@ void ic_update_ex(int site_id, int64_t type_tag, const char *name_ptr,
     for (int i = 0; i < nslots; i++) {
         InlineCacheEntry *e = &g_ic_table.entries[site_id][i];
         if (e->type_tag == type_tag && e->method_name == name_ptr) {
+            value_incref(method);
+            if (e->cached_method) value_decref(e->cached_method);
             e->cached_method = method;
             e->is_module = is_module;
             e->needs_self = needs_self;
@@ -69,7 +79,7 @@ void ic_update_ex(int site_id, int64_t type_tag, const char *name_ptr,
         InlineCacheEntry *e = &g_ic_table.entries[site_id][nslots];
         e->type_tag = type_tag;
         e->method_name = name_ptr;
-        e->cached_method = method;
+        e->cached_method = value_incref(method);
         e->is_module = is_module;
         e->needs_self = needs_self;
         e->hits = 0;
@@ -85,6 +95,8 @@ void ic_update_ex(int site_id, int64_t type_tag, const char *name_ptr,
             }
         }
         InlineCacheEntry *e = &g_ic_table.entries[site_id][min_idx];
+        value_incref(method);
+        if (e->cached_method) value_decref(e->cached_method);
         e->type_tag = type_tag;
         e->method_name = name_ptr;
         e->cached_method = method;

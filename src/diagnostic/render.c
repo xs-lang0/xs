@@ -221,18 +221,6 @@ static void render_diagnostic(Diagnostic *d, const char *source,
                         fprintf(out, " %s", a->label);
                     }
                     fprintf(out, "%s\n", rst);
-
-                    /* Pipe connector for secondary labels */
-                    if (!a->is_primary && a->label && ln == a->span.line &&
-                        a->span.line == a->span.end_line) {
-                        /* Show pipe connector for secondary label */
-                        fprintf(out, " %s%*s |%s ", gray, gw, "", rst);
-                        for (int c = 1; c < ul_start; c++) fputc(' ', out);
-                        fprintf(out, "%s|%s\n", ul_color, rst);
-                        fprintf(out, " %s%*s |%s ", gray, gw, "", rst);
-                        for (int c = 1; c < ul_start; c++) fputc(' ', out);
-                        fprintf(out, "%s%s%s\n", ul_color, a->label, rst);
-                    }
                 }
                 last_rendered_line = ln;
             }

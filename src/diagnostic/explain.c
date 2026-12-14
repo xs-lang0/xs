@@ -571,6 +571,27 @@ static const ErrorExplanation explanations[] = {
         "\n"
         "At least one of the trait or the type must be local.\n"
     },
+    {
+        "S0043",
+        "function named like a variable before it",
+        "Functions are hoisted: they exist before any other code in the\n"
+        "block runs. A variable declared earlier in the same block with\n"
+        "the same name replaces the function when its line runs, so by\n"
+        "the time the function's own line is reached, the name means the\n"
+        "variable and calling it fails.\n"
+        "\n"
+        "Incorrect:\n"
+        "\n"
+        "  let score = 0\n"
+        "  fn score() { return 10 }\n"
+        "  println(score())\n"
+        "\n"
+        "Corrected:\n"
+        "\n"
+        "  let score = 0\n"
+        "  fn bonus_score() { return 10 }\n"
+        "  println(bonus_score())\n"
+    },
 
     {NULL, NULL, NULL}
 };
