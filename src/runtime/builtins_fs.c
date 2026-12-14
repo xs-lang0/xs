@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <errno.h>
 #include <time.h>
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
 #  include <unistd.h>
 #  include <fcntl.h>
 #  include <sys/stat.h>
@@ -43,7 +43,7 @@ static Value *native_fs_read(Interp *ig, Value **a, int n) {
 static Value *native_fs_write(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 2 || VAL_TAG(a[0]) != XS_STR || VAL_TAG(a[1]) != XS_STR) return value_incref(XS_FALSE_VAL);
-    FILE *f = fopen(a[0]->s, "w");
+    FILE *f = fopen(a[0]->s, "wb");
     if (!f) return value_incref(XS_FALSE_VAL);
     fputs(a[1]->s, f); fclose(f);
     return value_incref(XS_TRUE_VAL);
@@ -52,7 +52,7 @@ static Value *native_fs_write(Interp *ig, Value **a, int n) {
 static Value *native_fs_append(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 2 || VAL_TAG(a[0]) != XS_STR || VAL_TAG(a[1]) != XS_STR) return value_incref(XS_FALSE_VAL);
-    FILE *f = fopen(a[0]->s, "a");
+    FILE *f = fopen(a[0]->s, "ab");
     if (!f) return value_incref(XS_FALSE_VAL);
     fputs(a[1]->s, f); fclose(f);
     return value_incref(XS_TRUE_VAL);
@@ -263,7 +263,7 @@ static Value *native_fs_temp_dir(Interp *ig, Value **a, int n) {
 
 static Value *native_fs_temp_file(Interp *ig, Value **a, int n) {
     (void)ig; (void)a; (void)n;
-#ifdef __MINGW32__
+#ifdef _WIN32
     /* mingw: use mkstemp from POSIX layer */
     const char *t = getenv("TMPDIR");
     if (!t) t = getenv("TEMP");
@@ -469,18 +469,33 @@ static Value *native_fs_write_stream(Interp *ig, Value **a, int n) {
 }
 
 /* fs.read_lines(path) - returns array of lines */
+/* what's left of f as an array of lines, however long they are */
+Value *xs_lines_of(FILE *f) {
+    Value *arr = xs_array_new();
+    size_t len = 0, cap = 8192;
+    char *buf = xs_malloc(cap);
+    while (fgets(buf + len, (int)(cap - len), f)) {
+        len += strlen(buf + len);
+        if (len + 1 == cap && buf[len-1] != '\n') {
+            buf = xs_realloc(buf, cap *= 2);
+            continue;
+        }
+        while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r')) len--;
+        buf[len] = '\0';
+        array_take(arr->arr, xs_str(buf));
+        len = 0;
+    }
+    if (len > 0) array_take(arr->arr, xs_str(buf));   /* ended right where the buffer did */
+    free(buf);
+    return arr;
+}
+
 static Value *native_fs_read_lines(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return xs_array_new();
     FILE *f = fopen(a[0]->s, "r");
     if (!f) return xs_array_new();
-    Value *arr = xs_array_new();
-    char buf[8192];
-    while (fgets(buf, sizeof(buf), f)) {
-        int len = (int)strlen(buf);
-        while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r')) buf[--len] = '\0';
-        array_take(arr->arr, xs_str(buf));
-    }
+    Value *arr = xs_lines_of(f);
     fclose(f);
     return arr;
 }
@@ -547,7 +562,7 @@ static Value *native_fs_glob(Interp *ig, Value **a, int n) {
 /* fs.chmod(path, mode) */
 static Value *native_fs_chmod(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     if (n < 2 || VAL_TAG(a[0]) != XS_STR || VAL_TAG(a[1]) != XS_INT) return value_incref(XS_FALSE_VAL);
     return (chmod(a[0]->s, (mode_t)VAL_INT(a[1])) == 0) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL);
 #else
@@ -559,7 +574,7 @@ static Value *native_fs_chmod(Interp *ig, Value **a, int n) {
 /* fs.symlink(target, link_path) */
 static Value *native_fs_symlink(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     if (n < 2 || VAL_TAG(a[0]) != XS_STR || VAL_TAG(a[1]) != XS_STR) return value_incref(XS_FALSE_VAL);
     return (symlink(a[0]->s, a[1]->s) == 0) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL);
 #else
@@ -571,7 +586,7 @@ static Value *native_fs_symlink(Interp *ig, Value **a, int n) {
 /* fs.readlink(path) */
 static Value *native_fs_readlink(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     char buf[4096];
     ssize_t len = readlink(a[0]->s, buf, sizeof(buf) - 1);

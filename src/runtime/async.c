@@ -707,7 +707,7 @@ int async_settle(Value *v, Value **out, Value **err) {
         return 1;
     }
     Value *status = map_get_lit(v->map, "_status");
-    if (!status || VAL_TAG(status) != XS_STR || map_get_lit(v->map, "_task_id")) return 0;
+    if (!status || VAL_TAG(status) != XS_STR) return 0;
     if (strcmp(status->s, "resolved") == 0 || strcmp(status->s, "done") == 0) {
         Value *r = map_get_lit(v->map, "_result");
         *out = value_incref(r ? r : XS_NULL_VAL);

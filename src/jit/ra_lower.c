@@ -761,7 +761,9 @@ IRFunc *ralow_lower(XSProto *proto) {
                 IRVReg entries[IR_MAX_CALL_ARGS];
                 for (int i = npairs * 2 - 1; i >= 0; i--) entries[i] = vstack_pop(&vs);
                 IRVReg d = new_vreg(f);
-                int idx = ir_emit(f, IR_MAKE_MAP, d, -1, -1, npairs, pc);
+                /* a module's map has its own tag, which the VM gives it */
+                int idx = INSTR_A(ins) ? ir_emit(f, IR_VM_STEP, d, -1, -1, 0, pc)
+                                       : ir_emit(f, IR_MAKE_MAP, d, -1, -1, npairs, pc);
                 for (int i = 0; i < npairs * 2; i++) f->insts[idx].call_args[i] = entries[i];
                 vstack_push(&vs, d);
                 break;

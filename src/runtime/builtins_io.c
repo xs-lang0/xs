@@ -10,7 +10,10 @@
 #include <stdint.h>
 #include <time.h>
 #include <errno.h>
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef _WIN32
+#include <conio.h>
+#endif
+#if !defined(_WIN32) && !defined(__wasi__)
 #  include <unistd.h>
 #  include <sys/stat.h>
 #  include <sys/select.h>      /* fd_set / FD_ZERO / FD_SET / select */
@@ -31,10 +34,12 @@ static Value *native_io_read_file(Interp *i, Value **args, int argc) {
     Value *v=xs_str(buf); free(buf); return v;
 }
 
+Value *xs_lines_of(FILE *f);   /* builtins_fs.c */
+
 static Value *native_io_write_file(Interp *i, Value **args, int argc) {
     (void)i;
     if (argc<2||VAL_TAG(args[0])!=XS_STR||VAL_TAG(args[1])!=XS_STR) return value_incref(XS_FALSE_VAL);
-    FILE *f=fopen(args[0]->s,"w");
+    FILE *f=fopen(args[0]->s,"wb");
     if (!f) return value_incref(XS_FALSE_VAL);
     fputs(args[1]->s,f); fclose(f);
     return value_incref(XS_TRUE_VAL);
@@ -59,9 +64,8 @@ static Value *native_io_get_key_nowait(Interp *ig, Value **args, int argc) {
 #if defined(__wasi__)
     (void)timeout_ms;
     return value_incref(XS_NULL_VAL);
-#elif defined(__MINGW32__)
+#elif defined(_WIN32)
     /* Windows: poll with kbhit in a loop */
-    #include <conio.h>
     DWORD deadline = GetTickCount() + (DWORD)timeout_ms;
     while (GetTickCount() < deadline || timeout_ms == 0) {
         if (_kbhit()) {
@@ -109,7 +113,7 @@ static Value *native_io_get_key_nowait(Interp *ig, Value **args, int argc) {
 static Value *native_io_append_file(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_STR) return value_incref(XS_FALSE_VAL);
-    FILE *f=fopen(a[0]->s,"a");
+    FILE *f=fopen(a[0]->s,"ab");
     if (!f) return value_incref(XS_FALSE_VAL);
     fputs(a[1]->s,f); fclose(f);
     return value_incref(XS_TRUE_VAL);
@@ -119,19 +123,13 @@ static Value *native_io_read_lines(Interp *ig, Value **a, int n) {
     if (n<1||VAL_TAG(a[0])!=XS_STR) return value_incref(XS_NULL_VAL);
     FILE *f=fopen(a[0]->s,"r");
     if (!f) return value_incref(XS_NULL_VAL);
-    Value *arr=xs_array_new();
-    char buf[4096];
-    while (fgets(buf,sizeof(buf),f)) {
-        int len=(int)strlen(buf);
-        while (len>0&&(buf[len-1]=='\n'||buf[len-1]=='\r')) buf[--len]='\0';
-        array_take(arr->arr, xs_str(buf));
-    }
+    Value *arr=xs_lines_of(f);
     fclose(f); return arr;
 }
 static Value *native_io_write_lines(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_ARRAY) return value_incref(XS_FALSE_VAL);
-    FILE *f=fopen(a[0]->s,"w");
+    FILE *f=fopen(a[0]->s,"wb");
     if (!f) return value_incref(XS_FALSE_VAL);
     XSArray *arr=a[1]->arr;
     for (int j=0;j<arr->len;j++) {
@@ -298,7 +296,7 @@ static Value *native_io_temp_file(Interp *ig, Value **a, int n) {
     if (!tmpdir) tmpdir = "/tmp";
     char tmpl[4096];
     snprintf(tmpl,sizeof(tmpl),"%s/%sXXXXXX%s",tmpdir,prefix,suffix);
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     int fd;
     if (suffix[0]) {
         #ifdef __APPLE__
@@ -328,7 +326,7 @@ static Value *native_io_temp_dir(Interp *ig, Value **a, int n) {
     if (!tmpdir) tmpdir = "/tmp";
     char tmpl[4096];
     snprintf(tmpl,sizeof(tmpl),"%s/%sXXXXXX",tmpdir,prefix);
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     #ifdef __APPLE__
     extern char *mkdtemp(char *);
 #endif
@@ -363,14 +361,7 @@ static Value *native_io_file_info(Interp *ig, Value **a, int n) {
 /* stdin_lines: read all stdin lines as array */
 static Value *native_io_stdin_lines(Interp *ig, Value **a, int n) {
     (void)ig;(void)a;(void)n;
-    Value *arr=xs_array_new();
-    char buf[4096];
-    while (fgets(buf,sizeof(buf),stdin)) {
-        int len2=(int)strlen(buf);
-        while (len2>0&&(buf[len2-1]=='\n'||buf[len2-1]=='\r')) buf[--len2]='\0';
-        array_take(arr->arr, xs_str(buf));
-    }
-    return arr;
+    return xs_lines_of(stdin);
 }
 
 /* glob: pattern matching for file paths */
@@ -393,7 +384,7 @@ static Value *native_io_glob(Interp *ig, Value **a, int n) {
 static Value *native_io_symlink(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n<2||VAL_TAG(a[0])!=XS_STR||VAL_TAG(a[1])!=XS_STR) return value_incref(XS_FALSE_VAL);
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     return (symlink(a[0]->s,a[1]->s)==0)?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL);
 #else
     return value_incref(XS_FALSE_VAL);

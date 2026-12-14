@@ -718,6 +718,53 @@ static Value *eval_compound_assign(Interp *i, Node *n) {
     return eval_binop(i, &bin);
 }
 
+/* can be evaluated twice and nobody would know */
+static int place_is_plain(Node *n) {
+    if (!n) return 1;
+    switch (VAL_TAG(n)) {
+    case NODE_IDENT: case NODE_LIT_INT: case NODE_LIT_STRING: return 1;
+    case NODE_FIELD: return place_is_plain(n->field.obj);
+    case NODE_INDEX: return place_is_plain(n->index.obj) && place_is_plain(n->index.index);
+    default: return 0;
+    }
+}
+
+/* `f().x += v` and `a[f()] += v`: f runs once. What the target is made of
+   gets names of its own first. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static Value *eval_compound_once(Interp *i, Node *n) {
+    Node *t = n->assign.target;
+    int index = VAL_TAG(t) == NODE_INDEX;
+    Value *obj = EVAL(i, index ? t->index.obj : t->field.obj);
+    if (i->cf.signal) return obj;
+    Value *idx = index ? EVAL(i, t->index.index) : NULL;
+    if (i->cf.signal) { value_decref(obj); return idx ? idx : value_incref(XS_NULL_VAL); }
+    Env *outer = i->env;
+    i->env = env_new(outer);
+    env_define(i->env, "target of =", obj, 0);
+    value_decref(obj);
+    if (idx) { env_define(i->env, "index of =", idx, 0); value_decref(idx); }
+    Node on, in, tn = *t, an = *n;
+    memset(&on, 0, sizeof on);
+    on.tag = NODE_IDENT;
+    on.span = t->span;
+    on.ident.name = "target of =";
+    in = on;
+    in.ident.name = "index of =";
+    if (index) { tn.index.obj = &on; tn.index.index = &in; }
+    else tn.field.obj = &on;
+    an.assign.target = &tn;
+    Value *r = EVAL(i, &an);
+    env_decref(i->env);
+    i->env = outer;
+    while (t && (VAL_TAG(t) == NODE_INDEX || VAL_TAG(t) == NODE_FIELD))
+        t = VAL_TAG(t) == NODE_INDEX ? t->index.obj : t->field.obj;
+    if (t && VAL_TAG(t) == NODE_IDENT) env_notify_reactive(i->env, t->ident.name);
+    return r;
+}
+
 Value *call_value(Interp *i, Value *callee, Value **args, int argc,
                           const char *call_site);
 static int match_pattern(Interp *i, Node *pat, Value *val, Env *env);
@@ -1260,7 +1307,7 @@ Value *call_value(Interp *i, Value *callee, Value **args, int argc,
             return result ? result : value_incref(XS_NULL_VAL);
         }
 #ifdef XSC_ENABLE_VM
-        if (VAL_TAG(callee) == XS_CLOSURE && g_vm_for_invoke) {
+        if (g_vm_for_invoke) {
             Value *result = vm_invoke_public(g_vm_for_invoke, callee, args, argc);
             return result ? result : value_incref(XS_NULL_VAL);
         }
@@ -5448,10 +5495,12 @@ static Value *eval_binop(Interp *i, Node *n) {
                      value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL);
             goto done;
         }
+        if (VAL_TAG(right) == XS_STR) {
         if (op[0]=='<' && op[1]=='=') { result=value_cmp(left,right)<=0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
         if (op[0]=='>' && op[1]=='=') { result=value_cmp(left,right)>=0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
         if (op[0]=='<') { result=value_cmp(left,right)<0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
         if (op[0]=='>') { result=value_cmp(left,right)>0?value_incref(XS_TRUE_VAL):value_incref(XS_FALSE_VAL); goto done; }
+        }
         if (op[0]=='*' && VAL_TAG(right)==XS_INT) {
             int n2 = (int)VAL_INT(right); if (n2<0) n2=0;
             size_t slen=strlen(left->s);
@@ -5460,6 +5509,12 @@ static Value *eval_binop(Interp *i, Node *n) {
             buf[slen*(size_t)n2]='\0';
             result=xs_str_take(buf); goto done;
         }
+    }
+
+    if (VAL_TAG(left) == XS_CHAR && VAL_TAG(right) == XS_CHAR && (op[0]=='<' || op[0]=='>')) {
+        int c = value_cmp(left, right);
+        result = xs_bool(op[1]=='=' ? (op[0]=='<' ? c <= 0 : c >= 0) : (op[0]=='<' ? c < 0 : c > 0));
+        goto done;
     }
 
     /* int * str: same as str * int. Make repetition commutative. */
@@ -6596,7 +6651,10 @@ static Value *eval_await(Interp *i, Node *n) {
     }
     if (VAL_TAG(v) == XS_MAP) {
         Value *tid_val = map_get_lit(v->map, "_task_id");
-        if (tid_val && VAL_TAG(tid_val) == XS_INT) {
+        Value *was = map_get_lit(v->map, "_status");   /* awaited before */
+        int settled = was && VAL_TAG(was) == XS_STR &&
+                      (strcmp(was->s, "done") == 0 || strcmp(was->s, "error") == 0);
+        if (!settled && tid_val && VAL_TAG(tid_val) == XS_INT) {
             int tid = (int)VAL_INT(tid_val);
             int errored = 0;
             Value *err = NULL;
@@ -7009,6 +7067,8 @@ Value *interp_eval(Interp *i, Node *n) {
         Node *target = n->assign.target;
         Value *val;
         if (n->assign.op[0] != '=' || n->assign.op[1] != '\0') {
+            if ((VAL_TAG(target) == NODE_INDEX || VAL_TAG(target) == NODE_FIELD) && !place_is_plain(target))
+                return eval_compound_once(i, n);
             val = eval_compound_assign(i, n);
             if (i->cf.signal) return val;
         } else {

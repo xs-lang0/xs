@@ -22,6 +22,7 @@ typedef struct {
     int         max_errors;      /* stop after this many (default 10) */
     int         panic_mode;      /* in panic mode, suppress new errors until sync */
     int         no_arrow_lambda; /* when set, (expr) => is NOT a lambda */
+    int         in_head;         /* in what an if, while or for has before its block */
     DiagContext *diag;     /* unified diagnostic engine (may be NULL) */
     int         depth;           /* nesting of the construct being parsed */
     /* `type X = ...` in this file: where each body starts. A use of X is

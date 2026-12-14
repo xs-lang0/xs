@@ -980,9 +980,14 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             }
             emit_a(c, OP_LOAD_LOCAL, arr_slot);
         } else {
-            for (int i = 0; i < cnt; i++)
-                compile_node(c, n->lit_array.elems.items[i], 1);
-            emit(c, MAKE_B(OP_MAKE_ARRAY, 0, 0, (uint8_t)(unsigned)cnt));
+            /* the count is a byte: a longer one is put together in pieces */
+            for (int from = 0; from == 0 || from < cnt; from += 255) {
+                int to = cnt - from > 255 ? from + 255 : cnt;
+                for (int i = from; i < to; i++)
+                    compile_node(c, n->lit_array.elems.items[i], 1);
+                emit(c, MAKE_B(OP_MAKE_ARRAY, 0, 0, (uint8_t)(unsigned)(to - from)));
+                if (from) emit(c, MAKE_A(OP_CONCAT, 0, 0));
+            }
         }
         break;
     }
@@ -1718,11 +1723,15 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             }
             emit_a(c, OP_LOAD_LOCAL, map_slot);
         } else {
-            for (int i = 0; i < cnt; i++) {
-                EMIT_KEY(n->lit_map.keys.items[i]);
-                compile_node(c, n->lit_map.vals.items[i], 1);
+            for (int from = 0; from == 0 || from < cnt; from += 255) {
+                int to = cnt - from > 255 ? from + 255 : cnt;
+                for (int i = from; i < to; i++) {
+                    EMIT_KEY(n->lit_map.keys.items[i]);
+                    compile_node(c, n->lit_map.vals.items[i], 1);
+                }
+                emit(c, MAKE_B(OP_MAKE_MAP, 0, 0, (uint8_t)(unsigned)(to - from)));
+                if (from) emit(c, MAKE_A(OP_MAP_MERGE, 0, 0));
             }
-            emit(c, MAKE_B(OP_MAKE_MAP, 0, 0, (uint8_t)(unsigned)cnt));
         }
         #undef EMIT_KEY
         break;
@@ -2424,7 +2433,7 @@ static void compile_node_inner(Compiler *c, Node *n, int want_value) {
             emit_const(c, xs_str(c->current->locals[li].name));
             emit_a(c, OP_LOAD_LOCAL, c->current->locals[li].slot);
         }
-        emit(c, MAKE_B(OP_MAKE_MAP, 0, 0, (uint8_t)(unsigned)n_mod_locals));
+        emit(c, MAKE_B(OP_MAKE_MAP, 1, 0, (uint8_t)(unsigned)n_mod_locals));   /* 1: a module */
 
         scope_end(c);
 

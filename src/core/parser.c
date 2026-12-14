@@ -1118,7 +1118,10 @@ static Node *parse_primary(Parser *p) {
             int is_si = 0;
             int t1_field_ident = is_ident_or_kw(t1->kind);
             if (next->kind == TK_LBRACE) {
-                if (t1->kind == TK_RBRACE) is_si = 1; /* empty */
+                /* empty: the block itself in `while !done {}` */
+                if (t1->kind == TK_RBRACE)
+                    is_si = !(p->in_head && islower((unsigned char)name[0]) && t2->kind != TK_LBRACE &&
+                              t2->kind != TK_RPAREN && t2->kind != TK_COMMA && t2->kind != TK_RBRACKET);
                 else if (t1_field_ident && t2->kind == TK_COLON) is_si = 1;
                 else if (t1->kind == TK_DOTDOT || t1->kind == TK_DOTDOTDOT) is_si = 1;
             }
@@ -3054,10 +3057,18 @@ static Node *parse_pattern_at(Parser *p) {
     return n;
 }
 
+static Node *parse_head(Parser *p) {
+    int was = p->in_head;
+    p->in_head = 1;
+    Node *n = parse_expr(p, 0);
+    p->in_head = was;
+    return n;
+}
+
 static Node *parse_if(Parser *p) {
     Token *kw = pp_expect(p, TK_IF, "expected 'if'");
     Span span = kw->span;
-    Node *cond = parse_expr(p, 0);
+    Node *cond = parse_head(p);
     Node *then = parse_block(p);
 
     NodeList elif_conds = nodelist_new();
@@ -3066,7 +3077,7 @@ static Node *parse_if(Parser *p) {
 
     while (pp_check(p, TK_ELIF)) {
         pp_advance(p);
-        Node *ec = parse_expr(p, 0);
+        Node *ec = parse_head(p);
         Node *et = parse_block(p);
         nodelist_push(&elif_conds, ec);
         nodelist_push(&elif_thens, et);
@@ -3076,7 +3087,7 @@ static Node *parse_if(Parser *p) {
         if (pp_check(p, TK_IF)) {
             /* else if → flatten into elif */
             pp_advance(p); /* consume 'if' */
-            Node *ec = parse_expr(p, 0);
+            Node *ec = parse_head(p);
             Node *et = parse_block(p);
             nodelist_push(&elif_conds, ec);
             nodelist_push(&elif_thens, et);
@@ -3099,7 +3110,7 @@ static Node *parse_if(Parser *p) {
 static Node *parse_while(Parser *p) {
     Token *kw = pp_expect(p, TK_WHILE, "expected 'while'");
     Span span = kw->span;
-    Node *cond = parse_expr(p, 0);
+    Node *cond = parse_head(p);
     Node *body = parse_block(p);
     Node *n = node_new(NODE_WHILE, span);
     n->while_loop.cond  = cond;
@@ -3131,7 +3142,7 @@ static Node *parse_for(Parser *p) {
     Span span = kw->span;
     Node *pat = parse_loop_pattern(p);
     pp_expect(p, TK_IN, "expected 'in'");
-    Node *iter = parse_expr(p, 0);
+    Node *iter = parse_head(p);
     Node *body = parse_block(p);
     Node *n = node_new(NODE_FOR, span);
     n->for_loop.pattern = pat;
@@ -4859,7 +4870,7 @@ static Node *parse_stmt(Parser *p) {
         return n;
     }
 
-    if (tok->kind == TK_TYPE) {
+    if (tok->kind == TK_TYPE && pp_peek(p, 1)->kind != TK_LPAREN) {   /* not a call of type() */
         /* type alias */
         pp_advance(p);
         Token *name_tok = pp_expect(p, TK_IDENT, "expected type name");

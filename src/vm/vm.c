@@ -153,7 +153,10 @@ static int vm_call_kw(VM *vm, int nargs, int nkw);
 static Value *vm_call_wrapped(VM *vm, Value *wrap, Value *self, Value **args, int argc);
 static void vm_not_callable(VM *vm, int argc);
 static Value *vm_construct(VM *vm, Value *cls, Value **args, int argc, uint64_t given);
+static Value *vm_call_wrapped(VM *vm, Value *wrap, Value *self, Value **args, int argc);
 static int proto_min_args(XSProto *p);
+static __attribute__((noinline)) Value *vm_float_op(VM *vm, Value *a, Value *b, const char *op);
+static Value *vm_invoke_other(VM *vm, Value *fn, Value **args, int argc, uint64_t given);
 static Value *vm_method_kw(Interp *ig, Value **a, int n);
 static Value *vm_close_native(Interp *ig, Value **a, int n);
 static Value *vm_eff_arg(Interp *ig, Value **a, int n);
@@ -296,7 +299,7 @@ static Value *vm_len(Interp *interp, Value **args, int argc) {
     if (argc < 1) return xs_int(0);
     Value *v = args[0];
     if (VAL_TAG(v) == XS_ARRAY || VAL_TAG(v) == XS_TUPLE) return xs_int(v->arr->len);
-    if (VAL_TAG(v) == XS_MAP)   return xs_int(v->map->len);
+    if (VAL_TAG(v) == XS_MAP || VAL_TAG(v) == XS_MODULE) return xs_int(v->map->len);
     if (VAL_TAG(v) == XS_STR)   return xs_int(utf8_strlen(v->s, (int)strlen(v->s)));
     if (VAL_TAG(v) == XS_RANGE && v->range) {
         int64_t n = v->range->end - v->range->start + (v->range->inclusive ? 1 : 0);
@@ -1764,7 +1767,7 @@ static Value *vm_invoke_public_given(VM *vm, Value *fn, Value **args, int argc, 
 void vm_grow_stack(VM *vm) {
     int sp_off = (int)(vm->sp - vm->stack);
     /* save frame base offsets before realloc */
-    int base_offs[vm->frame_count];
+    int *base_offs = xs_malloc((size_t)(vm->frame_count + 1) * sizeof(int));
     for (int i = 0; i < vm->frame_count; i++)
         base_offs[i] = (int)(vm->frames[i].base - vm->stack);
     /* Fresh-VM case: stack_cap == 0 doubles to 0. Pick a real minimum. */
@@ -1795,6 +1798,7 @@ void vm_grow_stack(VM *vm) {
         }
     }
     vm->stack_cap = new_cap;
+    free(base_offs);
 }
 
 /* Compiled code stores operands straight into vm->sp, up to a callee and
@@ -2109,13 +2113,61 @@ static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc) {
     return vm_invoke_given(vm, fn, args, argc, 0);
 }
 
+static int num_of(Value *v, double *out) {
+    if (VAL_TAG(v) == XS_INT) *out = (double)VAL_INT(v);
+    else if (VAL_TAG(v) == XS_BIGINT) *out = bigint_to_double(v->bigint);
+    else if (VAL_TAG(v) == XS_FLOAT) *out = v->f;
+    else return 0;
+    return 1;
+}
+
+/* a / b, a % b or a ** b where one is a float, or something that has no
+   such operator */
+static Value *vm_float_op(VM *vm, Value *a, Value *b, const char *op) {
+    double x, y;
+    if (!num_of(a, &x) || !num_of(b, &y)) {
+        xs_runtime_error(vm_current_span(vm), "type mismatch", NULL,
+                         "operator '%s' is not defined for these operands", op);
+        return value_incref(XS_NULL_VAL);
+    }
+    if (op[0] == '%') return xs_numeric_mod(a, b);
+    /* Float division follows IEEE 754: 1.0/0 -> Infinity,
+       0.0/0.0 -> NaN. Only int/int by zero throws. */
+    return xs_float(op[0] == '/' ? x / y : pow(x, y));
+}
+
+/* what a native may be handed besides a function: a class, a set of
+   overloads, a decorated function */
+static Value *vm_invoke_other(VM *vm, Value *fn, Value **args, int argc, uint64_t given) {
+    if (g_xs_pending_throw) return value_incref(XS_NULL_VAL);
+    if (VAL_TAG(fn) == XS_OVERLOAD && fn->overload) {
+        Value *best = NULL;
+        for (int i = 0; i < fn->overload->len; i++) {
+            Value *c = fn->overload->items[i];
+            int max = VAL_TAG(c) == XS_CLOSURE ? c->cl->proto->arity : argc;
+            int min = VAL_TAG(c) == XS_CLOSURE ? proto_min_args(c->cl->proto) : 0;
+            if (argc == max) { best = c; break; }
+            if (argc >= min && argc <= max) best = c;
+        }
+        if (best) return vm_invoke_given(vm, best, args, argc, given);
+        xs_runtime_error(vm_current_span(vm), "no overload matches argument count",
+                         "check the number of arguments",
+                         "called with %d argument(s), no matching overload found", argc);
+    }
+    if ((VAL_TAG(fn) == XS_MAP || VAL_TAG(fn) == XS_MODULE) && fn->map) {
+        if (map_get_lit(fn->map, "_wrap_kind")) return vm_call_wrapped(vm, fn, NULL, args, argc);
+        if (map_get_lit(fn->map, "__fields")) return vm_construct(vm, fn, args, argc, given);
+    }
+    return value_incref(XS_NULL_VAL);
+}
+
 /* given: bit i is set when argument i was passed, for a call by name
    that skipped some (the rest take their defaults); 0 when all were */
 static Value *vm_invoke_given(VM *vm, Value *fn, Value **args, int argc, uint64_t given) {
     if (VAL_TAG(fn) == XS_NATIVE) {
         return fn->native(NULL, args, argc);
     }
-    if (VAL_TAG(fn) != XS_CLOSURE) return value_incref(XS_NULL_VAL);
+    if (VAL_TAG(fn) != XS_CLOSURE) return vm_invoke_other(vm, fn, args, argc, given);
     /* an earlier callback threw: the native's loop has to run out first */
     if (g_xs_pending_throw) return value_incref(XS_NULL_VAL);
 #if defined(__wasm__)
@@ -3685,11 +3737,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             } else if (VAL_TAG(a) == XS_MAP && (r = vm_try_map_op(vm, a, "/", b)) != NULL) {
             } else if (VAL_TAG(b) == XS_MAP && (r = vm_try_map_op(vm, b, "/", a)) != NULL) {
             } else {
-                double bv = VAL_TAG(b)==XS_INT?(double)VAL_INT(b):(VAL_TAG(b)==XS_BIGINT?bigint_to_double(b->bigint):b->f);
-                double av = VAL_TAG(a)==XS_INT?(double)VAL_INT(a):(VAL_TAG(a)==XS_BIGINT?bigint_to_double(a->bigint):a->f);
-                /* Float division follows IEEE 754: 1.0/0 -> Infinity,
-                   0.0/0.0 -> NaN. Only int/int by zero throws. */
-                r = xs_float(av / bv);
+                r = vm_float_op(vm, a, b, "/");
             }
             value_decref(a); value_decref(b); PUSH(r); break;
         }
@@ -3722,7 +3770,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             } else if (VAL_TAG(a) == XS_MAP && (r = vm_try_map_op(vm, a, "%", b)) != NULL) {
             } else if (VAL_TAG(b) == XS_MAP && (r = vm_try_map_op(vm, b, "%", a)) != NULL) {
             } else {
-                r = xs_numeric_mod(a, b);
+                r = vm_float_op(vm, a, b, "%");
             }
             value_decref(a); value_decref(b); PUSH(r); break;
         }
@@ -3735,9 +3783,8 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 Value *r = xs_numeric_pow(a, b);
                 value_decref(a); value_decref(b); PUSH(r);
             } else {
-                double av = VAL_TAG(a)==XS_INT?(double)VAL_INT(a):(VAL_TAG(a)==XS_BIGINT?bigint_to_double(a->bigint):a->f);
-                double bv = VAL_TAG(b)==XS_INT?(double)VAL_INT(b):(VAL_TAG(b)==XS_BIGINT?bigint_to_double(b->bigint):b->f);
-                value_decref(a); value_decref(b); PUSH(xs_float(pow(av,bv)));
+                Value *r = vm_float_op(vm, a, b, "**");
+                value_decref(a); value_decref(b); PUSH(r);
             }
             break;
         }
@@ -3899,7 +3946,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 for (int64_t j = start; j < end; j++)
                     array_push(arr->arr, col->arr->items[j]);
                 r = arr;
-            } else if (VAL_TAG(col)==XS_MAP && (VAL_TAG(idx)==XS_STR
+            } else if ((VAL_TAG(col)==XS_MAP || VAL_TAG(col)==XS_MODULE) && (VAL_TAG(idx)==XS_STR
                                                 || VAL_TAG(idx)==XS_INT
                                                 || VAL_TAG(idx)==XS_BOOL
                                                 || VAL_TAG(idx)==XS_NULL
@@ -4227,6 +4274,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
                 value_decref(k); value_decref(v);
             }
             if (tmp != tmp_s) free(tmp);
+            if (INSTR_A(instr)) m->tag = XS_MODULE;
             PUSH(m); break;
         }
 

@@ -995,7 +995,8 @@ int value_cmp(Value *a, Value *b) {
         if (a->f > db) return  1;
         return 0;
     }
-    if (VAL_TAG(a) == XS_STR && VAL_TAG(b) == XS_STR) {
+    if ((VAL_TAG(a) == XS_STR && VAL_TAG(b) == XS_STR) ||
+        (VAL_TAG(a) == XS_CHAR && VAL_TAG(b) == XS_CHAR)) {
         return strcmp(a->s, b->s);
     }
     if ((VAL_TAG(a) == XS_INT || VAL_TAG(a) == XS_FLOAT) &&

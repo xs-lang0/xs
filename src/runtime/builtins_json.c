@@ -345,7 +345,7 @@ Value *native_io_write_json(Interp *ig, Value **a, int n) {
     char *out=xs_malloc(256); int len2=0,cap=256;
     json_stringify_val(a[1],indent,0,&out,&len2,&cap);
     out[len2]='\0';
-    FILE *f=fopen(a[0]->s,"w");
+    FILE *f=fopen(a[0]->s,"wb");
     if (!f){free(out);return value_incref(XS_FALSE_VAL);}
     fputs(out,f); fputc('\n',f); fclose(f); free(out);
     return value_incref(XS_TRUE_VAL);
