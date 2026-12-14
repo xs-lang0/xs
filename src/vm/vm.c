@@ -168,8 +168,7 @@ static Value *iter_map_item(Value *m, int64_t i, int want_pairs);
 static void vm_trait_apply(Value *cls, Value *trait);
 static __attribute__((noinline)) int vm_await_settled(VM *vm, Value **task);
 static Value *vm_invoke(VM *vm, Value *fn, Value **args, int argc);
-static Value *vm_concat_take(Value *a, Value *b);
-static __attribute__((noinline)) Value *vm_concat_slow(VM *vm, Value *a, Value *b);
+static __attribute__((noinline)) void vm_op_concat(VM *vm);
 
 /* --jit: a call the VM makes to a fn that has compiled code runs that
    code (tier2_run_until drives it, and any frame it hands back, until
@@ -3650,11 +3649,7 @@ static int vm_dispatch(VM *vm, int stop_frame) {
             PUSH(xs_bool(!value_truthy(a)));
             value_decref(a); break;
         }
-        case OP_CONCAT: {
-            Value *b=POP(), *a=POP();
-            PUSH(VAL_TAG(a) == XS_STR && VAL_TAG(b) == XS_STR ? vm_concat_take(a, b) : vm_concat_slow(vm, a, b));
-            break;
-        }
+        case OP_CONCAT: vm_op_concat(vm); break;
 
         // --- comparisons
         /* For instance-shaped maps we try the dunder first (`__eq__`,
@@ -8303,6 +8298,13 @@ static __attribute__((noinline)) Value *vm_concat_slow(VM *vm, Value *a, Value *
     }
     value_decref(a); value_decref(b);
     return r;
+}
+
+/* OP_CONCAT, kept out of vm_dispatch: code added in there costs every
+   loop, whether it uses ++ or not */
+static __attribute__((noinline)) void vm_op_concat(VM *vm) {
+    Value *b = POP(), *a = POP();
+    PUSH(VAL_TAG(a) == XS_STR && VAL_TAG(b) == XS_STR ? vm_concat_take(a, b) : vm_concat_slow(vm, a, b));
 }
 
 /* JIT helper for OP_CONCAT: the same as the VM's, operands given and a
