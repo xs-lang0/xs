@@ -773,7 +773,7 @@ Value *xs_safe_pow(int64_t base, int64_t exp) {
            cleanly (`(-1) ** -3 == -1`, `1 ** -100 == 1`). */
         if (base == 1) return xs_int(1);
         if (base == -1) return xs_int((exp & 1) ? -1 : 1);
-        if (base == 0) return xs_float(1.0/0.0);
+        if (base == 0) return xs_float(INFINITY);
         return xs_float(pow((double)base, (double)exp));
     }
     if (exp == 0) return xs_int(1);

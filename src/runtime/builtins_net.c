@@ -19,31 +19,9 @@
 #include <stdint.h>
 #include <ctype.h>
 #include <errno.h>
-#if !defined(__MINGW32__) && !defined(__wasi__)
-#  include <sys/socket.h>
-#  include <netinet/in.h>
-#  include <netdb.h>
-#  include <arpa/inet.h>
-#  include <fcntl.h>
-#  include <unistd.h>
-#  include <sys/select.h>
-#  include <sys/time.h>
-#  include <netinet/tcp.h>
-#elif defined(_WIN32)
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#endif
+#include "net/sock_compat.h"
 
-/* net */
-#if !defined(__MINGW32__) && !defined(__wasi__)
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <netdb.h>
-#include <arpa/inet.h>
-#include <fcntl.h>
-#endif
-
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
 /* `.invalid` is reserved (RFC 6761) and must never resolve, but a resolver
    with a search domain will happily try `x.invalid.<search>` and a
    wildcard dns answers that. Fail those names before asking. */
@@ -58,25 +36,23 @@ static int net_getaddrinfo(const char *host, const char *port,
 }
 #endif
 
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
 /* The calls that can wait on the network let go of the GIL while they do,
    so other tasks run: one of them may be the server being talked to. */
 #define UNLOCKED(type, name, params, call) \
     static type name params { \
         xs_gil_release(); \
         type r_ = call; \
-        int e_ = errno; \
         xs_gil_acquire(); \
-        errno = e_; \
         return r_; \
     }
 UNLOCKED(int, unlocked_getaddrinfo, (const char *h, const char *p, const struct addrinfo *hints, struct addrinfo **res),
          net_getaddrinfo(h, p, hints, res))
 UNLOCKED(int, unlocked_connect, (int fd, const struct sockaddr *a, socklen_t n), connect(fd, a, n))
-UNLOCKED(ssize_t, unlocked_read, (int fd, void *b, size_t n), read(fd, b, n))
-UNLOCKED(ssize_t, unlocked_write, (int fd, const void *b, size_t n), write(fd, b, n))
+UNLOCKED(ssize_t, unlocked_read, (int fd, void *b, size_t n), sock_recv(fd, b, n))
+UNLOCKED(ssize_t, unlocked_write, (int fd, const void *b, size_t n), sock_send(fd, b, n))
 UNLOCKED(ssize_t, unlocked_recvfrom, (int fd, void *b, size_t n, int f, struct sockaddr *a, socklen_t *l),
-         recvfrom(fd, b, n, f, a, l))
+         recvfrom(fd, (char *)b, n, f, a, l))
 UNLOCKED(int, unlocked_tls_read, (xs_tls_conn *c, void *b, int n), xs_tls_read(c, b, n))
 UNLOCKED(int, unlocked_tls_write, (xs_tls_conn *c, const void *b, int n), xs_tls_write(c, b, n))
 UNLOCKED(xs_tls_conn *, unlocked_tls_connect, (int fd, const char *host), xs_tls_connect(fd, host))
@@ -85,7 +61,7 @@ UNLOCKED(xs_tls_conn *, unlocked_tls_connect, (int fd, const char *host), xs_tls
 
 static Value *native_net_tcp_connect(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 2 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     const char *host = a[0]->s;
     int port = (VAL_TAG(a[1]) == XS_INT) ? (int)VAL_INT(a[1]) : 0;
@@ -117,14 +93,13 @@ static Value *native_net_tcp_connect(Interp *ig, Value **a, int n) {
 
 static Value *native_net_tcp_listen(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 1) return value_incref(XS_NULL_VAL);
     int port = (VAL_TAG(a[0]) == XS_INT) ? (int)VAL_INT(a[0]) : 0;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return value_incref(XS_NULL_VAL);
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    sock_server_port(fd);
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof addr);
@@ -149,7 +124,7 @@ static Value *native_net_tcp_listen(Interp *ig, Value **a, int n) {
 
 static Value *native_net_resolve(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return xs_array_new();
     struct addrinfo hints, *res, *p;
     memset(&hints, 0, sizeof hints);
@@ -231,7 +206,7 @@ static Value *native_net_url_parse(Interp *ig, Value **a, int n) {
 
 /* HTTP client helpers */
 
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
 
 /* Parse a URL into host, port, path. Returns 0 on success, -1 on error. */
 static int http_parse_url(const char *url, char *host, int hostlen,
@@ -585,6 +560,17 @@ static void http_read_chunked(int fd, xs_tls_conn *tls,
     }
 }
 
+static int http_send(int fd, xs_tls_conn *tls, const char *data, size_t len) {
+    if (tls) return unlocked_tls_write(tls, data, (int)len) >= 0;
+    while (len > 0) {
+        ssize_t w = unlocked_write(fd, data, len);
+        if (w <= 0) return 0;
+        data += w;
+        len -= (size_t)w;
+    }
+    return 1;
+}
+
 Value *http_do_request(const char *method, const char *url,
                               XSMap *extra_headers, const char *body,
                               size_t body_len) {
@@ -597,6 +583,8 @@ Value *http_do_request(const char *method, const char *url,
     }
 
     int use_tls = (strncmp(url, "https://", 8) == 0);
+    xs_sock_init();
+    if (!body) body_len = 0;
 
     int fd = -1;
     xs_tls_conn *tls = NULL;
@@ -606,7 +594,7 @@ Value *http_do_request(const char *method, const char *url,
         fd = http_connect(host, port);
         if (fd < 0) {
             xs_runtime_error(span_zero(), "HttpError", NULL,
-                "could not connect to %s:%d", host, port);
+                "could not connect to %s:%d: %s", host, port, xs_sock_error());
             return value_incref(XS_NULL_VAL);
         }
         if (use_tls) {
@@ -672,42 +660,15 @@ Value *http_do_request(const char *method, const char *url,
     /* end of headers */
     httpbuf_append(&req, "\r\n", 2);
 
-    /* send request */
-    if (tls) {
-        if (unlocked_tls_write(tls, req.data, (int)req.len) < 0) {
-            xs_tls_close(tls); httpbuf_free(&req); return value_incref(XS_NULL_VAL);
-        }
-    } else {
-        size_t sent = 0;
-        while (sent < req.len) {
-            ssize_t w = unlocked_write(fd, req.data + sent, req.len - sent);
-            if (w <= 0) { close(fd); httpbuf_free(&req); return value_incref(XS_NULL_VAL); }
-            sent += (size_t)w;
-        }
-    }
+    int sent = http_send(fd, tls, req.data, req.len) &&
+               (body_len == 0 || http_send(fd, tls, body, body_len));
     httpbuf_free(&req);
-
-    /* send body */
-    if (body && body_len > 0) {
-        if (tls) {
-            if (unlocked_tls_write(tls, body, (int)body_len) < 0) {
-                xs_tls_close(tls); return value_incref(XS_NULL_VAL);
-            }
-        } else {
-            size_t sent = 0;
-            while (sent < body_len) {
-                ssize_t w = unlocked_write(fd, body + sent, body_len - sent);
-                if (w <= 0) { close(fd); return value_incref(XS_NULL_VAL); }
-                sent += (size_t)w;
-            }
-        }
-    }
 
     /* read response: headers first, then exactly the body length so we
      * can return the connection to the pool when keep-alive is in play. */
     HttpBuf resp;
     httpbuf_init(&resp);
-    size_t body_offset = http_read_headers(fd, tls, &resp);
+    size_t body_offset = sent ? http_read_headers(fd, tls, &resp) : 0;
     if (body_offset == 0) {
         /* malformed response or read error - if we got it from the pool
          * the server may have closed our half-open conn; fall back to a
@@ -718,6 +679,8 @@ Value *http_do_request(const char *method, const char *url,
         if (from_pool) {
             return http_do_request(method, url, extra_headers, body, body_len);
         }
+        xs_runtime_error(span_zero(), "HttpError", NULL,
+            "%s:%d closed the connection without answering", host, port);
         return value_incref(XS_NULL_VAL);
     }
 
@@ -787,12 +750,12 @@ Value *http_do_request(const char *method, const char *url,
     return result;
 }
 
-#endif /* __MINGW32__ */
+#endif /* XS_HAS_SOCKETS */
 
 /* net.http_get(url) */
 static Value *native_net_http_get(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     return http_do_request("GET", a[0]->s, NULL, NULL, 0);
 #else
@@ -804,7 +767,7 @@ static Value *native_net_http_get(Interp *ig, Value **a, int n) {
 /* net.http_post(url, body, content_type) */
 static Value *native_net_http_post(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 3 || VAL_TAG(a[0]) != XS_STR || VAL_TAG(a[1]) != XS_STR || VAL_TAG(a[2]) != XS_STR)
         return value_incref(XS_NULL_VAL);
 
@@ -826,7 +789,7 @@ static Value *native_net_http_post(Interp *ig, Value **a, int n) {
 /* net.http(method, url, headers_map, body) */
 static Value *native_net_http(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 2 || VAL_TAG(a[0]) != XS_STR || VAL_TAG(a[1]) != XS_STR)
         return value_incref(XS_NULL_VAL);
 
@@ -849,7 +812,7 @@ static Value *native_net_http(Interp *ig, Value **a, int n) {
 /* net.udp_bind(port) */
 static Value *native_net_udp_bind(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 1 || VAL_TAG(a[0]) != XS_INT) return value_incref(XS_NULL_VAL);
     int port = (int)VAL_INT(a[0]);
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -874,7 +837,7 @@ static Value *native_net_udp_bind(Interp *ig, Value **a, int n) {
 /* net.udp_send(sock, host, port, data) */
 static Value *native_net_udp_send(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 4) return value_incref(XS_FALSE_VAL);
     if ((VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE) || VAL_TAG(a[1]) != XS_STR
         || VAL_TAG(a[2]) != XS_INT || VAL_TAG(a[3]) != XS_STR)
@@ -899,7 +862,7 @@ static Value *native_net_udp_send(Interp *ig, Value **a, int n) {
 /* net.udp_recv(sock, max) */
 static Value *native_net_udp_recv(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 1 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE))
         return value_incref(XS_NULL_VAL);
     Value *fdv = map_get(a[0]->map, "fd");
@@ -930,18 +893,14 @@ static Value *native_net_udp_recv(Interp *ig, Value **a, int n) {
 /* net.set_timeout(conn, ms) */
 static Value *native_net_set_timeout(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 2 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE) || VAL_TAG(a[1]) != XS_INT)
         return value_incref(XS_FALSE_VAL);
     Value *fdv = map_get(a[0]->map, "fd");
     if (!fdv || VAL_TAG(fdv) != XS_INT) return value_incref(XS_FALSE_VAL);
     int fd = (int)VAL_INT(fdv);
     int ms = (int)VAL_INT(a[1]);
-    struct timeval tv;
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sock_timeout(fd, ms);
     return value_incref(XS_TRUE_VAL);
 #else
     (void)a; (void)n;
@@ -952,14 +911,13 @@ static Value *native_net_set_timeout(Interp *ig, Value **a, int n) {
 /* net.set_nodelay(conn, bool) */
 static Value *native_net_set_nodelay(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 2 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE))
         return value_incref(XS_FALSE_VAL);
     Value *fdv = map_get(a[0]->map, "fd");
     if (!fdv || VAL_TAG(fdv) != XS_INT) return value_incref(XS_FALSE_VAL);
     int fd = (int)VAL_INT(fdv);
-    int flag = value_truthy(a[1]) ? 1 : 0;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+    sock_option(fd, IPPROTO_TCP, TCP_NODELAY, value_truthy(a[1]) ? 1 : 0);
     return value_incref(XS_TRUE_VAL);
 #else
     (void)a; (void)n;
@@ -970,7 +928,7 @@ static Value *native_net_set_nodelay(Interp *ig, Value **a, int n) {
 /* net.close(conn) */
 static Value *native_net_close(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 1 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE))
         return value_incref(XS_FALSE_VAL);
     Value *fdv = map_get(a[0]->map, "fd");
@@ -987,7 +945,7 @@ static Value *native_net_close(Interp *ig, Value **a, int n) {
 /* net.send(conn, data) / net.recv(conn, max) */
 static Value *native_net_send(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 2 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE) || VAL_TAG(a[1]) != XS_STR)
         return xs_int(-1);
     Value *fdv = map_get(a[0]->map, "fd");
@@ -1002,7 +960,7 @@ static Value *native_net_send(Interp *ig, Value **a, int n) {
 
 static Value *native_net_recv(Interp *ig, Value **a, int n) {
     (void)ig;
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#ifdef XS_HAS_SOCKETS
     if (n < 1 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE))
         return value_incref(XS_NULL_VAL);
     Value *fdv = map_get(a[0]->map, "fd");
@@ -1021,6 +979,9 @@ static Value *native_net_recv(Interp *ig, Value **a, int n) {
 }
 
 Value *make_net_module(void) {
+#ifdef XS_HAS_SOCKETS
+    xs_sock_init();
+#endif
     XSMap *m = map_new();
     map_take(m, "tcp_connect", xs_native(native_net_tcp_connect));
     map_take(m, "tcp_listen",  xs_native(native_net_tcp_listen));

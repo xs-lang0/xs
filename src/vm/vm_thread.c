@@ -222,6 +222,20 @@ Value *vm_spawn_real(VM *parent, Value *closure) {
     return fut;
 }
 
+/* whether any task hasn't finished */
+int vm_tasks_running(void) {
+    if (!g_vm_tasks_mu_init) return 0;
+    int running = 0;
+    xs_mutex_lock(&g_vm_tasks_mu);
+    for (VMThreadTask *t = g_vm_tasks_head; t && !running; t = t->next) {
+        xs_mutex_lock(&t->mu);
+        running = !t->done;
+        xs_mutex_unlock(&t->mu);
+    }
+    xs_mutex_unlock(&g_vm_tasks_mu);
+    return running;
+}
+
 int vm_task_done(int id) {
     vm_tasks_mu_init_once();
     xs_mutex_lock(&g_vm_tasks_mu);

@@ -12,6 +12,21 @@ make release    # -O3, LTO, stripped
 
 You need gcc or clang and GNU make. No other dependencies.
 
+On Windows there's also `build.bat`, for Microsoft's compiler: Visual
+Studio or just its Build Tools, with "Desktop development with C++".
+
+```
+build           :: xs.exe, optimised
+build debug     :: with AddressSanitizer and symbols
+build clean
+```
+
+It force-includes `src/msvc/xs_msvc.h`, which supplies what the source
+takes from gcc and clang (`__attribute__`, the overflow builtins and so
+on), and puts stand-ins for the few Unix headers next to it. New code
+that sticks to what's already used elsewhere needs nothing extra.
+Statement expressions and arrays sized at run time don't exist there.
+
 ## Run the tests
 
 ```

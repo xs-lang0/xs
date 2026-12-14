@@ -20,7 +20,7 @@ static int         g_gil_init_done = 0;
 
 void xs_gil_init(void) {
     if (g_gil_init_done) return;
-#if defined(_WIN32) || defined(__MINGW32__)
+#if defined(_WIN32)
     xs_mutex_init(&g_gil);
 #else
     pthread_mutexattr_t attr;
@@ -239,6 +239,20 @@ future:;
     map_set(fut->map, "_kind", kind);
     value_decref(kind);
     return fut;
+}
+
+/* whether any task hasn't finished */
+int xs_tasks_running(void) {
+    if (!g_tasks_mu_init) return 0;
+    int running = 0;
+    xs_mutex_lock(&g_tasks_mu);
+    for (ThreadTask *t = g_tasks_head; t && !running; t = t->next) {
+        xs_mutex_lock(&t->mu);
+        running = !t->done;
+        xs_mutex_unlock(&t->mu);
+    }
+    xs_mutex_unlock(&g_tasks_mu);
+    return running;
 }
 
 int xs_task_done(int id) {

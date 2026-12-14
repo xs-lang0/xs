@@ -369,7 +369,15 @@ static char *read_file(const char *path) {
             return NULL;
         }
     }
-    FILE *f = fopen(path, "rb");
+    FILE *f;
+#ifdef _WIN32
+    /* no such file there, and msys shells pass on what it links to */
+    if (strcmp(path, "/dev/stdin") == 0 || strcmp(path, "/proc/self/fd/0") == 0) {
+        _setmode(_fileno(stdin), 0x8000);
+        f = stdin;
+    } else
+#endif
+    f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "xs: cannot open '%s'\n", path);
         return NULL;
@@ -688,15 +696,16 @@ static void sigint_handler(int sig) {
 }
 
 extern void vm_drain_tasks(void);
+extern int  vm_tasks_running(void);
+extern int  xs_tasks_running(void);
 
 static void xs_shutdown(void) {
-    /* Wait for any unjoined spawn workers so a fire-and-forget
-       spawn { ... } actually completes before the process exits.
-       (Only VM-backend tasks are drained here. The interp backend
-       shares its Interp with worker threads, so by the time atexit
-       runs the Interp may be partially torn down; joining there
-       would dereference freed state.) */
-    vm_drain_tasks();
+    /* A program that ran to its end has waited for its tasks by now (the
+       run paths in main do that). Getting here with some still going means
+       exit() or panic(): those end the program as it stands, or a server
+       in a task would keep it up for good. The tasks are still using
+       what's below, so it stays. */
+    if (vm_tasks_running() || xs_tasks_running()) return;
     /* Release process-lifetime allocations so leak checkers don't
        flag the pinned value singletons, the GC nodemap, and the int
        recycler freelist. Order matters: drop GC side-tables before
@@ -724,8 +733,28 @@ static void xs_grow_stack(void) {
 
 #ifdef XSC_ENABLE_TRANSPILER
 /* gfx draws through the xs runtime, which a transpiled program doesn't have */
-static int emit_refuses(Node *program, const char *target) {
+static int emit_refuses(Node *program, const char *target, const char *path,
+                        int lenient, int strict) {
     if (!program || VAL_TAG(program) != NODE_PROGRAM) return 0;
+    /* what xs wouldn't run isn't worth translating either */
+    if (!program_has_plugin_use(program)) {
+        char *src = read_file(path);
+        DiagContext *dctx = diag_context_new();
+        if (src) diag_context_add_source(dctx, path, src);
+        diag_context_set_lenient(dctx, lenient);
+        SemaCtx sema;
+        sema_init(&sema, lenient, strict);
+        sema.diag = dctx;
+        int errors = sema_analyze(&sema, program, path);
+        diag_render_all(dctx);
+        sema_free(&sema);
+        diag_context_free(dctx);
+        free(src);
+        if (errors > 0) {
+            fprintf(stderr, "\n%d error%s found.\n", errors, errors > 1 ? "s" : "");
+            return 1;
+        }
+    }
     for (int i = 0; i < program->program.stmts.len; i++) {
         Node *s = program->program.stmts.items[i];
         if (s && VAL_TAG(s) == NODE_IMPORT && s->import.nparts > 0 && s->import.path[0] &&
@@ -1857,7 +1886,7 @@ test_again: ;
 #ifdef XSC_ENABLE_TRANSPILER
             Node *prog = parse_file(src_file, NULL);
             if (!prog) return 1;
-            if (emit_refuses(prog, target_lang)) { node_free(prog); return 1; }
+            if (emit_refuses(prog, target_lang, src_file, 0, 0)) { node_free(prog); return 1; }
             char *out = NULL;
             int wasm_mode = 0;
             if      (strcmp(target_lang, "js")     == 0) out = transpile_js(prog, src_file);
@@ -1865,6 +1894,9 @@ test_again: ;
             else if (strcmp(target_lang, "wasm32") == 0 ||
                      strcmp(target_lang, "wasi")   == 0) wasm_mode = 1;
             else { fprintf(stderr, "xs transpile: unknown target '%s'\n", target_lang); node_free(prog); return 1; }
+#ifdef _WIN32
+            _setmode(_fileno(stdout), 0x8000);
+#endif
             if (wasm_mode) {
                 if (transpile_wasm(prog, src_file, "out.wasm") != 0) {
                     node_free(prog);
@@ -2505,13 +2537,18 @@ run_file:;
 
 #ifdef XSC_ENABLE_TRANSPILER
     if (emit_js || emit_c || emit_wasm) {
-        if (emit_refuses(program, emit_js ? "js" : emit_c ? "c" : "wasm")) {
+        if (emit_refuses(program, emit_js ? "js" : emit_c ? "c" : "wasm", filename, lenient, strict)) {
             node_free(program);
             free(src_for_cache);
             cache_free(g_sema_cache);
             return 1;
         }
         int rc = 0;
+#ifdef _WIN32
+        /* as written: a module with its line feeds turned into CR LF is
+           no module */
+        _setmode(_fileno(stdout), 0x8000);
+#endif
         if (emit_js || emit_c) {
             char *out = NULL;
             if      (emit_js) out = transpile_js(program, filename);

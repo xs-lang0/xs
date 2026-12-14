@@ -4,7 +4,7 @@
 
 #include <stdlib.h>
 
-#if defined(_WIN32) || defined(__MINGW32__)
+#if defined(_WIN32)
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -176,7 +176,7 @@ static inline void xs_thread_sleep_ns(double secs) {
     nanosleep(&ts, NULL);
 }
 
-#endif /* _WIN32 || __MINGW32__ */
+#endif /* _WIN32 */
 
 #define XS_HAS_THREADS 1
 

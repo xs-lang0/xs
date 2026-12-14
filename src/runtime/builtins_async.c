@@ -45,7 +45,7 @@ static Value *native_async_sleep(Interp *ig, Value **a, int n) {
     else if (VAL_TAG(a[0]) == XS_INT) secs = (double)VAL_INT(a[0]);
 #if defined(__wasi__)
     (void)secs; /* no sleep in WASI */
-#elif !defined(__MINGW32__)
+#elif !defined(_WIN32)
     struct timespec ts;
     ts.tv_sec  = (time_t)secs;
     ts.tv_nsec = (long)((secs - (double)ts.tv_sec) * 1e9);

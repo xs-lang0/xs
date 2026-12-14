@@ -176,7 +176,7 @@ static Value *native_crypto_random_bytes(Interp *ig, Value **a, int n) {
     uint8_t *buf = xs_malloc((size_t)count);
 #if defined(__wasi__)
     for (int i=0;i<count;i++) buf[i]=(uint8_t)(rand()&0xff);
-#elif !defined(__MINGW32__)
+#elif !defined(_WIN32)
     FILE *f = fopen("/dev/urandom", "rb");
     if (f) { if (fread(buf, 1, (size_t)count, f) < (size_t)count) { /* partial read ok */ } fclose(f); }
     else { for (int i=0;i<count;i++) buf[i]=(uint8_t)(rand()&0xff); }
@@ -216,7 +216,7 @@ static Value *native_crypto_random_int(Interp *ig, Value **a, int n) {
     uint64_t r;
 #if defined(__wasi__)
     r = (uint64_t)rand();
-#elif !defined(__MINGW32__)
+#elif !defined(_WIN32)
     FILE *f = fopen("/dev/urandom", "rb");
     if (f) { if (fread(&r, sizeof r, 1, f) < 1) { r = (uint64_t)rand(); } fclose(f); }
     else { r = (uint64_t)rand(); }
@@ -244,7 +244,7 @@ static Value *native_crypto_uuid4(Interp *ig, Value **a, int n) {
     uint8_t bytes[16];
 #if defined(__wasi__)
     for (int i=0;i<16;i++) bytes[i]=(uint8_t)(rand()&0xff);
-#elif !defined(__MINGW32__)
+#elif !defined(_WIN32)
     FILE *f = fopen("/dev/urandom", "rb");
     if (f) { if (fread(bytes, 1, 16, f) < 16) { /* partial read ok */ } fclose(f); }
     else { for (int i=0;i<16;i++) bytes[i]=(uint8_t)(rand()&0xff); }

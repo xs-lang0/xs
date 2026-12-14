@@ -91,14 +91,15 @@ Run them yourself with `make bench`; the programs are in [benchmarks/](benchmark
 ## Build from source
 
 ```bash
-make            # ./xs (xs.exe on Windows)
+make            # ./xs
+build           # xs.exe, on Windows with Visual Studio or its Build Tools
 make release    # -O3, LTO, stripped
 make test       # full test suite
 make wasm       # xs.wasm via wasi-sdk (set WASI_SDK)
 make install    # release build into /usr/local/bin
 ```
 
-Needs a C compiler and GNU make, nothing else; TLS comes from the bundled BearSSL. There are also `make ios`, `make android` and `make esp32` targets.
+Needs a C compiler and GNU make, nothing else; TLS comes from the bundled BearSSL. On Windows `build.bat` finds Microsoft's compiler by itself and needs no make; with MinGW, use `make` there too. There are also `make ios`, `make android` and `make esp32` targets.
 
 ## Docs
 

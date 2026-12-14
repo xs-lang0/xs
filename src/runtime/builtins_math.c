@@ -350,8 +350,8 @@ Value *make_math_module(void) {
     MATH_CONST("tau",    2*M_PI);
     MATH_CONST("INF",    HUGE_VAL);
     MATH_CONST("inf",    HUGE_VAL);
-    MATH_CONST("NAN",    0.0/0.0);
-    MATH_CONST("nan",    0.0/0.0);
+    MATH_CONST("NAN",    NAN);
+    MATH_CONST("nan",    NAN);
 #undef MATH_CONST
 
 #define REG(name, fn) map_take(m, name, xs_native(fn))

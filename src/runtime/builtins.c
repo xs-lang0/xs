@@ -53,7 +53,7 @@ void xs_set_user_args(int argc, char **argv) {
     g_xs_user_argc = argc;
     g_xs_user_argv = argv;
 }
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
 #  include <unistd.h>
 #  include <sys/select.h>
 #  include <sys/time.h>
@@ -73,7 +73,7 @@ void xs_set_user_args(int argc, char **argv) {
 #  include <netinet/tcp.h>
 #elif defined(_WIN32) && !defined(__wasi__)
 #  include <windows.h>
-#elif !defined(__MINGW32__)
+#elif !defined(_WIN32)
 #  include <sys/stat.h>
 #  include <errno.h>
 #endif
@@ -1861,7 +1861,7 @@ void stdlib_register(Interp *i) {
         env_define(i->globals, "INF", v, 0); value_decref(v);
     }
     {
-        Value *v = xs_float(0.0/0.0);
+        Value *v = xs_float(NAN);
         env_define(i->globals, "NAN", v, 0); value_decref(v);
     }
 

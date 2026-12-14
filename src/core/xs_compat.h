@@ -2,7 +2,7 @@
 #ifndef XS_COMPAT_H
 #define XS_COMPAT_H
 
-#ifdef __MINGW32__
+#ifdef _WIN32
 #ifndef __USE_MINGW_ANSI_STDIO
 #  define __USE_MINGW_ANSI_STDIO 1
 #endif
@@ -232,6 +232,6 @@ static inline char *xs_strptime(const char *s, const char *fmt, struct tm *tm) {
 #include <dirent.h>
 #include <glob.h>
 #include <sys/stat.h>
-#endif /* __MINGW32__ */
+#endif /* _WIN32 */
 
 #endif /* XS_COMPAT_H */

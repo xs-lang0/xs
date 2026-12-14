@@ -22,7 +22,7 @@
  * the same way. wasi has no TCP at all. */
 #if !defined(__wasi__)
 #define PKG_HAS_REGISTRY_HTTP 1
-#  if !defined(__MINGW32__) && !defined(_WIN32)
+#  if !defined(_WIN32)
 extern Value *http_do_request(const char *method, const char *url,
                               XSMap *extra_headers, const char *body,
                               size_t body_len);

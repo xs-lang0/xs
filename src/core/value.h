@@ -89,10 +89,14 @@ Value  *map_get_hashed(XSMap *m, const char *k, uint32_t h);
 /* map_get for a string literal key: the hash is worked out once per call
    site instead of on every lookup (the runtime's own "__type"-style keys
    are looked up constantly) */
+#if defined(_MSC_VER)
+#define map_get_lit(m, lit) map_get((m), (lit))
+#else
 #define map_get_lit(m, lit) __extension__ ({                    \
         static uint32_t _xs_lit_h; static int _xs_lit_ok;        \
         if (!_xs_lit_ok) { _xs_lit_h = map_hash_key(lit); _xs_lit_ok = 1; } \
         map_get_hashed((m), (lit), _xs_lit_h); })
+#endif
 void    map_set(XSMap *m, const char *k, Value *v);
 /* Convenience for freshly-allocated values: stores into the map (which
  * bumps its own ref) and then drops the caller's +1. Lets stdlib

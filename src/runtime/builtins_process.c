@@ -76,7 +76,7 @@ static Value *native_process_spawn_stdin_write(Interp *ig, Value **a, int n) {
     Value *fdv = map_get(a[0]->map, "_stdin_fd");
     if (!fdv || VAL_TAG(fdv) != XS_INT || VAL_INT(fdv) <= 0) return value_incref(XS_FALSE_VAL);
     if (VAL_TAG(a[1]) != XS_STR) return value_incref(XS_FALSE_VAL);
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     ssize_t w = write((int)VAL_INT(fdv), a[1]->s, strlen(a[1]->s));
     return (w >= 0) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL);
 #else
@@ -84,7 +84,7 @@ static Value *native_process_spawn_stdin_write(Interp *ig, Value **a, int n) {
 #endif
 }
 
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
 static Value *native_process_spawn_stdout_read(Interp *ig, Value **a, int n) {
     (void)ig;
     if (n < 1 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE)) return value_incref(XS_NULL_VAL);
@@ -137,7 +137,7 @@ static Value *native_process_spawn_kill(Interp *ig, Value **a, int n) {
     if (n < 1 || (VAL_TAG(a[0]) != XS_MAP && VAL_TAG(a[0]) != XS_MODULE)) return value_incref(XS_FALSE_VAL);
     Value *pidv = map_get(a[0]->map, "pid");
     if (!pidv || VAL_TAG(pidv) != XS_INT) return value_incref(XS_FALSE_VAL);
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     int sig = SIGTERM;
     if (n >= 2 && VAL_TAG(a[1]) == XS_INT) sig = (int)VAL_INT(a[1]);
     return (kill((pid_t)VAL_INT(pidv), sig) == 0) ? value_incref(XS_TRUE_VAL) : value_incref(XS_FALSE_VAL);
@@ -146,7 +146,7 @@ static Value *native_process_spawn_kill(Interp *ig, Value **a, int n) {
 #endif
 }
 
-#if defined(__MINGW32__)
+#if defined(_WIN32)
 /* Windows spawn via _popen - captures stdout, uses pclose for wait */
 static Value *native_process_spawn_stdout_read_win(Interp *ig, Value **a, int n) {
     (void)ig;
@@ -177,7 +177,7 @@ static Value *native_process_spawn_wait_win(Interp *ig, Value **a, int n) {
 
 static Value *native_process_spawn(Interp *ig, Value **a, int n) {
     (void)ig;
-#if defined(__MINGW32__)
+#if defined(_WIN32)
     if (n < 1 || VAL_TAG(a[0]) != XS_STR) return value_incref(XS_NULL_VAL);
     const char *cmd = a[0]->s;
     char cmdline[4096];
@@ -272,7 +272,7 @@ static Value *native_process_spawn(Interp *ig, Value **a, int n) {
 }
 
 /* process.on_signal(sig_name, callback) */
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
 static Interp *g_signal_interp = NULL;
 static Value  *g_signal_handlers[32] = {0};
 
@@ -288,7 +288,7 @@ static void xs_signal_handler(int sig) {
 #endif
 
 static Value *native_process_on_signal(Interp *ig, Value **a, int n) {
-#if !defined(__MINGW32__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(__wasi__)
     if (n < 2 || !value_is_callable(a[1]))
         return value_incref(XS_FALSE_VAL);
     int sig = -1;

@@ -6,7 +6,7 @@
  * keep their normal headers; on Windows we map close()->closesocket()
  * etc. and ensure WSAStartup ran once before any socket call. */
 
-#if defined(_WIN32) || defined(__MINGW32__)
+#if defined(_WIN32)
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
 #  ifdef errno
@@ -34,8 +34,68 @@ void xs_sock_init(void);
 #  include <sys/select.h>
 #  include <sys/time.h>
 #  include <netinet/tcp.h>
+#  include <errno.h>
 #  define EINTR_LIKE(e)  ((e) == EINTR)
 static inline void xs_sock_init(void) { }
+#endif
+
+/* Sockets are there everywhere but under wasi. */
+#if !defined(__wasi__)
+#  define XS_HAS_SOCKETS 1
+
+#  ifndef MSG_NOSIGNAL
+#    define MSG_NOSIGNAL 0
+#  endif
+
+/* a message for the last socket call that failed */
+const char *xs_sock_error(void);
+
+static inline ssize_t sock_recv(int fd, void *buf, size_t n) {
+#  if defined(_WIN32)
+    return recv((SOCKET)fd, (char *)buf, n > 0x40000000 ? 0x40000000 : (int)n, 0);
+#  else
+    return recv(fd, buf, n, 0);
+#  endif
+}
+
+/* the other end having gone is an error to return, not a SIGPIPE */
+static inline ssize_t sock_send(int fd, const void *buf, size_t n) {
+#  if defined(_WIN32)
+    return send((SOCKET)fd, (const char *)buf, n > 0x40000000 ? 0x40000000 : (int)n, 0);
+#  else
+#    ifdef SO_NOSIGPIPE   /* macOS has no flag for it */
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#    endif
+    return send(fd, buf, n, MSG_NOSIGNAL);
+#  endif
+}
+
+static inline int sock_option(int fd, int level, int name, int value) {
+    return setsockopt(fd, level, name, (const char *)&value, sizeof value);
+}
+
+/* for both directions; 0 waits for as long as it takes */
+static inline void sock_timeout(int fd, int ms) {
+#  if defined(_WIN32)
+    sock_option(fd, SOL_SOCKET, SO_RCVTIMEO, ms);
+    sock_option(fd, SOL_SOCKET, SO_SNDTIMEO, ms);
+#  else
+    struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#  endif
+}
+
+/* Lets a server take its port again right after it stopped. On Windows
+   that's already so, and SO_REUSEADDR would let two programs share it. */
+static inline void sock_server_port(int fd) {
+#  if defined(_WIN32)
+    sock_option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#  else
+    sock_option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#  endif
+}
 #endif
 
 #endif /* XS_SOCK_COMPAT_H */
